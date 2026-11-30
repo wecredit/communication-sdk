@@ -51,6 +51,17 @@ type MessageWrapper struct {
 
 const receiveVisibilitySeconds = int64(300)
 
+// asyncAdmissionShortWait is how long a worker may WaitForCapacity before giving
+// the shared pool back to healthy channels. asyncAdmissionDeferSeconds is the
+// non-zero SQS visibility used instead of Release(0) so saturated-lane messages
+// retry later without an immediate reclaim storm.
+const (
+	asyncAdmissionShortWait    = 2 * time.Second
+	asyncAdmissionDeferSeconds = int64(30)
+)
+
+var errAsyncAdmissionDeferred = errors.New("async admission deferred")
+
 var (
 	visibilityRenewEvery    = 120 * time.Second
 	visibilityRenewJitter   = 15 * time.Second
@@ -160,6 +171,20 @@ func (g *visibilityGuard) Stop() {
 // It is used for buffered shutdown work and panic recovery; normal completion
 // uses Stop because the handler has already deleted or intentionally retained it.
 func (g *visibilityGuard) Release() {
+	g.setVisibility(0, "released", "failed")
+}
+
+// Defer parks an unacknowledged message for seconds without making it immediately
+// visible. Used when an async write lane is above high water so the worker can
+// serve other channel buffers instead of blocking the shared pool.
+func (g *visibilityGuard) Defer(seconds int64) {
+	if seconds < 1 {
+		seconds = 1
+	}
+	g.setVisibility(seconds, "deferred", "defer_failed")
+}
+
+func (g *visibilityGuard) setVisibility(seconds int64, okReason, failReason string) {
 	if g == nil {
 		return
 	}
@@ -170,13 +195,13 @@ func (g *visibilityGuard) Release() {
 		defer cancel()
 		err := changeMessageVisibility(ctx, g.client, &sqs.ChangeMessageVisibilityInput{
 			QueueUrl: aws.String(g.queueURL), ReceiptHandle: g.message.ReceiptHandle,
-			VisibilityTimeout: aws.Int64(0),
+			VisibilityTimeout: aws.Int64(seconds),
 		})
 		if err != nil {
-			metrics.CountByReason("CommWriteVisibilityRelease", g.lane, "failed", 1)
+			metrics.CountByReason("CommWriteVisibilityRelease", g.lane, failReason, 1)
 			return
 		}
-		metrics.CountByReason("CommWriteVisibilityRelease", g.lane, "released", 1)
+		metrics.CountByReason("CommWriteVisibilityRelease", g.lane, okReason, 1)
 	})
 }
 
@@ -499,6 +524,58 @@ func queuePersistenceLane(queueURL string) (string, string) {
 
 func QueuePersistenceLaneForTest(queueURL string) (string, string) {
 	return queuePersistenceLane(queueURL)
+}
+
+// EnsureAsyncAdmissionOrDeferForTest exposes ensureAsyncAdmissionOrDefer for tests.
+func EnsureAsyncAdmissionOrDeferForTest(ctx context.Context, client, channel string, guard *visibilityGuard) error {
+	return ensureAsyncAdmissionOrDefer(ctx, client, channel, guard)
+}
+
+// AsyncAdmissionDeferSecondsForTest returns the deferred visibility used when a
+// lane stays above high water after the short wait.
+func AsyncAdmissionDeferSecondsForTest() int64 { return asyncAdmissionDeferSeconds }
+
+// ensureAsyncAdmissionOrDefer lets a worker proceed when the async write lane
+// can accept. On sustained high water it Defers the SQS message (non-zero
+// visibility) and returns errAsyncAdmissionDeferred so the shared client pool
+// is not pinned on one saturated channel. Release(0) is only used on shutdown.
+//
+// CanAccept is advisory: the Redis capped XADD remains the hard stream limit.
+func ensureAsyncAdmissionOrDefer(ctx context.Context, client, channel string, guard *visibilityGuard) error {
+	if err := persistence.CanAccept(ctx, client, channel); err == nil {
+		return nil
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, asyncAdmissionShortWait)
+	defer cancel()
+	if err := waitForAsyncAdmissionCapacity(waitCtx, client, channel); err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		guard.Release()
+		return ctx.Err()
+	}
+
+	guard.Defer(asyncAdmissionDeferSeconds)
+	utils.Warn(fmt.Sprintf(
+		"async admission deferred client=%s channel=%s visibility_sec=%d",
+		strings.TrimSpace(client), strings.TrimSpace(channel), asyncAdmissionDeferSeconds,
+	))
+	return errAsyncAdmissionDeferred
+}
+
+func waitForAsyncAdmissionCapacity(ctx context.Context, client, channel string) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := persistence.CanAccept(ctx, client, channel); err == nil {
+			return nil
+		}
+		if err := persistence.WaitForCapacity(ctx, client, channel); err != nil {
+			return err
+		}
+	}
 }
 
 func routeMessageToClient(ctx context.Context, msg *sqs.Message, queueURL string, redriveMaxReceiveCount int, guard *visibilityGuard) {
@@ -883,8 +960,10 @@ func startClientWorker(ctx context.Context, poolKey string, handler *ClientRouti
 		}
 		currentVisibility = msgWrapper.Visibility
 		if marketingAsyncActive(msgWrapper.Payload.Client, msgWrapper.Payload.Channel) {
-			if err := persistence.CanAccept(ctx, msgWrapper.Payload.Client, msgWrapper.Payload.Channel); err != nil {
-				msgWrapper.Visibility.Release()
+			// High-water: brief WaitForCapacity, then Defer (not Release(0)) so a
+			// saturated ZapCash lane cannot pin every shared worker and starve
+			// healthy channels, and so SQS does not immediate-reclaim storm.
+			if err := ensureAsyncAdmissionOrDefer(ctx, msgWrapper.Payload.Client, msgWrapper.Payload.Channel, msgWrapper.Visibility); err != nil {
 				currentVisibility = nil
 				if ctx.Err() != nil {
 					return
