@@ -125,7 +125,7 @@ func TestClosingClientBufferReleasesPrefetchedVisibility(t *testing.T) {
 	}
 }
 
-func TestAsyncHighWaterWaitsWithoutReleasingVisibility(t *testing.T) {
+func TestAsyncHighWaterDefersWithoutImmediateRelease(t *testing.T) {
 	old := config.Configs
 	t.Cleanup(func() { config.Configs = old })
 	config.Configs.CommAsyncWriteChannels = "zapcash:whatsapp"
@@ -139,10 +139,10 @@ func TestAsyncHighWaterWaitsWithoutReleasingVisibility(t *testing.T) {
 	t.Cleanup(persistence.SetWriterActiveForTest("zapcash", "whatsapp", true))
 	t.Cleanup(persistence.SetAdmissionVerifyIntervalForTest(10 * time.Millisecond))
 
-	releases := make(chan *sqs.ChangeMessageVisibilityInput, 4)
+	visCalls := make(chan *sqs.ChangeMessageVisibilityInput, 4)
 	restoreVis := services.SetVisibilityHeartbeatForTest(time.Hour, 0,
 		func(_ context.Context, _ *sqs.SQS, input *sqs.ChangeMessageVisibilityInput) error {
-			releases <- input
+			visCalls <- input
 			return nil
 		})
 	t.Cleanup(restoreVis)
@@ -151,19 +151,52 @@ func TestAsyncHighWaterWaitsWithoutReleasingVisibility(t *testing.T) {
 		context.Background(), "zapcash-queue", &sqs.Message{ReceiptHandle: aws.String("receipt")}, "unclassified",
 	)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	err := services.EnsureAsyncAdmissionOrDeferForTest(context.Background(), "zapcash", "whatsapp", wrapper.Visibility)
+	if err == nil {
+		t.Fatal("sustained high water must defer admission")
+	}
+	select {
+	case input := <-visCalls:
+		want := services.AsyncAdmissionDeferSecondsForTest()
+		if aws.Int64Value(input.VisibilityTimeout) != want {
+			t.Fatalf("deferred visibility = %d, want %d (not Release 0)", aws.Int64Value(input.VisibilityTimeout), want)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("sustained high water did not defer visibility")
+	}
+}
+
+func TestAsyncHighWaterProceedsWhenStreamDrainsDuringShortWait(t *testing.T) {
+	old := config.Configs
+	t.Cleanup(func() { config.Configs = old })
+	config.Configs.CommAsyncWriteChannels = "zapcash:whatsapp"
+	config.Configs.CommWriteStreamBudgetOverrides = "zapcash:whatsapp:100"
+
+	fakeRedis := &laneLengthRedis{lengths: map[string]int64{
+		persistence.StreamKey("zapcash", "whatsapp"): 80,
+	}}
+	restoreProducer := persistence.SetProducerForTest(persistence.NewProducer(fakeRedis))
+	t.Cleanup(restoreProducer)
+	t.Cleanup(persistence.SetWriterActiveForTest("zapcash", "whatsapp", true))
+	t.Cleanup(persistence.SetAdmissionVerifyIntervalForTest(10 * time.Millisecond))
+
+	visCalls := make(chan *sqs.ChangeMessageVisibilityInput, 4)
+	restoreVis := services.SetVisibilityHeartbeatForTest(time.Hour, 0,
+		func(_ context.Context, _ *sqs.SQS, input *sqs.ChangeMessageVisibilityInput) error {
+			visCalls <- input
+			return nil
+		})
+	t.Cleanup(restoreVis)
+
+	wrapper := services.MessageWrapperWithVisibilityForTest(
+		context.Background(), "zapcash-queue", &sqs.Message{ReceiptHandle: aws.String("receipt")}, "unclassified",
+	)
+
 	done := make(chan error, 1)
 	go func() {
-		done <- services.WaitForAsyncAdmissionCapacityForTest(ctx, "zapcash", "whatsapp", wrapper.Visibility)
+		done <- services.EnsureAsyncAdmissionOrDeferForTest(context.Background(), "zapcash", "whatsapp", wrapper.Visibility)
 	}()
-
-	select {
-	case input := <-releases:
-		t.Fatalf("high-water wait released visibility early: timeout=%d", aws.Int64Value(input.VisibilityTimeout))
-	case <-time.After(50 * time.Millisecond):
-	}
-
+	time.Sleep(30 * time.Millisecond)
 	fakeRedis.mu.Lock()
 	fakeRedis.lengths[persistence.StreamKey("zapcash", "whatsapp")] = 50
 	fakeRedis.mu.Unlock()
@@ -171,15 +204,14 @@ func TestAsyncHighWaterWaitsWithoutReleasingVisibility(t *testing.T) {
 	select {
 	case err := <-done:
 		if err != nil {
-			t.Fatalf("wait returned %v, want nil after stream drained", err)
+			t.Fatalf("short-wait drain returned %v, want nil", err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("wait did not return after occupancy dropped to resume threshold")
+		t.Fatal("short-wait drain did not return")
 	}
-
 	select {
-	case input := <-releases:
-		t.Fatalf("successful wait must not Release(0); got timeout=%d", aws.Int64Value(input.VisibilityTimeout))
+	case input := <-visCalls:
+		t.Fatalf("successful admit must not change visibility; got timeout=%d", aws.Int64Value(input.VisibilityTimeout))
 	default:
 	}
 	wrapper.Visibility.Stop()
@@ -199,10 +231,10 @@ func TestAsyncHighWaterReleasesVisibilityOnCancel(t *testing.T) {
 	t.Cleanup(persistence.SetWriterActiveForTest("zapcash", "rcs", true))
 	t.Cleanup(persistence.SetAdmissionVerifyIntervalForTest(10 * time.Millisecond))
 
-	releases := make(chan *sqs.ChangeMessageVisibilityInput, 1)
+	visCalls := make(chan *sqs.ChangeMessageVisibilityInput, 1)
 	restoreVis := services.SetVisibilityHeartbeatForTest(time.Hour, 0,
 		func(_ context.Context, _ *sqs.SQS, input *sqs.ChangeMessageVisibilityInput) error {
-			releases <- input
+			visCalls <- input
 			return nil
 		})
 	t.Cleanup(restoreVis)
@@ -214,7 +246,7 @@ func TestAsyncHighWaterReleasesVisibilityOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- services.WaitForAsyncAdmissionCapacityForTest(ctx, "zapcash", "rcs", wrapper.Visibility)
+		done <- services.EnsureAsyncAdmissionOrDeferForTest(ctx, "zapcash", "rcs", wrapper.Visibility)
 	}()
 	time.Sleep(20 * time.Millisecond)
 	cancel()
@@ -222,18 +254,18 @@ func TestAsyncHighWaterReleasesVisibilityOnCancel(t *testing.T) {
 	select {
 	case err := <-done:
 		if err == nil {
-			t.Fatal("canceled wait returned nil")
+			t.Fatal("canceled admit returned nil")
 		}
 	case <-time.After(time.Second):
-		t.Fatal("canceled wait did not return")
+		t.Fatal("canceled admit did not return")
 	}
 	select {
-	case input := <-releases:
+	case input := <-visCalls:
 		if aws.Int64Value(input.VisibilityTimeout) != 0 {
 			t.Fatalf("shutdown release visibility = %d, want 0", aws.Int64Value(input.VisibilityTimeout))
 		}
 	case <-time.After(time.Second):
-		t.Fatal("canceled wait did not Release(0)")
+		t.Fatal("canceled admit did not Release(0)")
 	}
 }
 
