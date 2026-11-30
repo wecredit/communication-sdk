@@ -31,7 +31,7 @@ const (
 var pinnacleRCSTemplateIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
 var ivrVoiceIDPattern = regexp.MustCompile(`^[0-9]{1,20}$`)
 var whatsappAppIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
-var whatsappWABANumberPattern = regexp.MustCompile(`^[0-9]{10,15}$`)
+var whatsappScientificNotationPattern = regexp.MustCompile(`^[+-]?[0-9]+(?:\.[0-9]+)?[eE][+-]?[0-9]+$`)
 
 var (
 	ErrTemplateNotFound   = errors.New("template not found")
@@ -131,8 +131,8 @@ func ValidateTemplateStructure(template apiModels.Templatedetails) error {
 			return errors.New("App ID must contain only letters, digits, underscores, or hyphens; scientific notation is not supported")
 		}
 
-		if wabaNumber := strings.TrimSpace(template.WabaNumber); wabaNumber != "" && !whatsappWABANumberPattern.MatchString(wabaNumber) {
-			return errors.New("WABA Number must contain 10 to 15 digits, including the country code")
+		if wabaNumber := strings.TrimSpace(template.WabaNumber); whatsappScientificNotationPattern.MatchString(wabaNumber) {
+			return errors.New("WABA Number must be the exact identifier, not spreadsheet scientific notation")
 		}
 	}
 
