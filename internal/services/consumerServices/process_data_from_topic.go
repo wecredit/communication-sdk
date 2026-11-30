@@ -501,6 +501,31 @@ func QueuePersistenceLaneForTest(queueURL string) (string, string) {
 	return queuePersistenceLane(queueURL)
 }
 
+// WaitForAsyncAdmissionCapacityForTest exposes waitForAsyncAdmissionCapacity for tests.
+func WaitForAsyncAdmissionCapacityForTest(ctx context.Context, client, channel string, guard *visibilityGuard) error {
+	return waitForAsyncAdmissionCapacity(ctx, client, channel, guard)
+}
+
+// waitForAsyncAdmissionCapacity blocks while the async write lane is above high
+// water. Visibility stays with the worker (renewed by the guard) so SQS drain
+// can resume as soon as writers free stream capacity — never Release(0) on a
+// shared queue just because admission paused.
+func waitForAsyncAdmissionCapacity(ctx context.Context, client, channel string, guard *visibilityGuard) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			guard.Release()
+			return err
+		}
+		if err := persistence.CanAccept(ctx, client, channel); err == nil {
+			return nil
+		}
+		if err := persistence.WaitForCapacity(ctx, client, channel); err != nil {
+			guard.Release()
+			return err
+		}
+	}
+}
+
 func routeMessageToClient(ctx context.Context, msg *sqs.Message, queueURL string, redriveMaxReceiveCount int, guard *visibilityGuard) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -883,8 +908,11 @@ func startClientWorker(ctx context.Context, poolKey string, handler *ClientRouti
 		}
 		currentVisibility = msgWrapper.Visibility
 		if marketingAsyncActive(msgWrapper.Payload.Client, msgWrapper.Payload.Channel) {
-			if err := persistence.CanAccept(ctx, msgWrapper.Payload.Client, msgWrapper.Payload.Channel); err != nil {
-				msgWrapper.Visibility.Release()
+			// High-water must backpressure without Release(0). On the shared ZapCash
+			// queue a release loop reclaims forever and SQS deletes stop while recv
+			// climbs (2026-11-30). Hold visibility and wait until writers drain the
+			// stream to the resume threshold, then process + delete.
+			if err := waitForAsyncAdmissionCapacity(ctx, msgWrapper.Payload.Client, msgWrapper.Payload.Channel, msgWrapper.Visibility); err != nil {
 				currentVisibility = nil
 				if ctx.Err() != nil {
 					return

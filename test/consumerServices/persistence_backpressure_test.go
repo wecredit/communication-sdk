@@ -125,6 +125,118 @@ func TestClosingClientBufferReleasesPrefetchedVisibility(t *testing.T) {
 	}
 }
 
+func TestAsyncHighWaterWaitsWithoutReleasingVisibility(t *testing.T) {
+	old := config.Configs
+	t.Cleanup(func() { config.Configs = old })
+	config.Configs.CommAsyncWriteChannels = "zapcash:whatsapp"
+	config.Configs.CommWriteStreamBudgetOverrides = "zapcash:whatsapp:100"
+
+	fakeRedis := &laneLengthRedis{lengths: map[string]int64{
+		persistence.StreamKey("zapcash", "whatsapp"): 80,
+	}}
+	restoreProducer := persistence.SetProducerForTest(persistence.NewProducer(fakeRedis))
+	t.Cleanup(restoreProducer)
+	t.Cleanup(persistence.SetWriterActiveForTest("zapcash", "whatsapp", true))
+	t.Cleanup(persistence.SetAdmissionVerifyIntervalForTest(10 * time.Millisecond))
+
+	releases := make(chan *sqs.ChangeMessageVisibilityInput, 4)
+	restoreVis := services.SetVisibilityHeartbeatForTest(time.Hour, 0,
+		func(_ context.Context, _ *sqs.SQS, input *sqs.ChangeMessageVisibilityInput) error {
+			releases <- input
+			return nil
+		})
+	t.Cleanup(restoreVis)
+
+	wrapper := services.MessageWrapperWithVisibilityForTest(
+		context.Background(), "zapcash-queue", &sqs.Message{ReceiptHandle: aws.String("receipt")}, "unclassified",
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- services.WaitForAsyncAdmissionCapacityForTest(ctx, "zapcash", "whatsapp", wrapper.Visibility)
+	}()
+
+	select {
+	case input := <-releases:
+		t.Fatalf("high-water wait released visibility early: timeout=%d", aws.Int64Value(input.VisibilityTimeout))
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	fakeRedis.mu.Lock()
+	fakeRedis.lengths[persistence.StreamKey("zapcash", "whatsapp")] = 50
+	fakeRedis.mu.Unlock()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("wait returned %v, want nil after stream drained", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("wait did not return after occupancy dropped to resume threshold")
+	}
+
+	select {
+	case input := <-releases:
+		t.Fatalf("successful wait must not Release(0); got timeout=%d", aws.Int64Value(input.VisibilityTimeout))
+	default:
+	}
+	wrapper.Visibility.Stop()
+}
+
+func TestAsyncHighWaterReleasesVisibilityOnCancel(t *testing.T) {
+	old := config.Configs
+	t.Cleanup(func() { config.Configs = old })
+	config.Configs.CommAsyncWriteChannels = "zapcash:rcs"
+	config.Configs.CommWriteStreamBudgetOverrides = "zapcash:rcs:100"
+
+	fakeRedis := &laneLengthRedis{lengths: map[string]int64{
+		persistence.StreamKey("zapcash", "rcs"): 90,
+	}}
+	restoreProducer := persistence.SetProducerForTest(persistence.NewProducer(fakeRedis))
+	t.Cleanup(restoreProducer)
+	t.Cleanup(persistence.SetWriterActiveForTest("zapcash", "rcs", true))
+	t.Cleanup(persistence.SetAdmissionVerifyIntervalForTest(10 * time.Millisecond))
+
+	releases := make(chan *sqs.ChangeMessageVisibilityInput, 1)
+	restoreVis := services.SetVisibilityHeartbeatForTest(time.Hour, 0,
+		func(_ context.Context, _ *sqs.SQS, input *sqs.ChangeMessageVisibilityInput) error {
+			releases <- input
+			return nil
+		})
+	t.Cleanup(restoreVis)
+
+	wrapper := services.MessageWrapperWithVisibilityForTest(
+		context.Background(), "zapcash-queue", &sqs.Message{ReceiptHandle: aws.String("receipt")}, "unclassified",
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- services.WaitForAsyncAdmissionCapacityForTest(ctx, "zapcash", "rcs", wrapper.Visibility)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("canceled wait returned nil")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled wait did not return")
+	}
+	select {
+	case input := <-releases:
+		if aws.Int64Value(input.VisibilityTimeout) != 0 {
+			t.Fatalf("shutdown release visibility = %d, want 0", aws.Int64Value(input.VisibilityTimeout))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled wait did not Release(0)")
+	}
+}
+
 func TestPausedDedicatedLanePreventsReceiveAndDoesNotBlockOtherLane(t *testing.T) {
 	old := config.Configs
 	t.Cleanup(func() { config.Configs = old })
