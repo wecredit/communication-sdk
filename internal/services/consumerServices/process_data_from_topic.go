@@ -2662,6 +2662,8 @@ func repairZapCashSealedChannelAudits(ctx context.Context, data sdkModels.CommAp
 }
 
 func repairZapCashSealedPushAudits(ctx context.Context, data sdkModels.CommApiRequestBody, input map[string]interface{}, redisTxn, redisErr string, accepted bool) bool {
+	input = zapCashPushRepairInputAudit(data, input)
+
 	outputs, rebuildErr := push.RebuildTerminalOutputAudits(data)
 	if rebuildErr != nil {
 		utils.Error(fmt.Errorf("[Client:%s CommId:%s] PUSH sealed redelivery rebuild failed: %v", data.Client, data.CommId, rebuildErr))
@@ -2709,6 +2711,37 @@ func repairZapCashSealedPushAudits(ctx context.Context, data sdkModels.CommApiRe
 	}
 
 	return true
+}
+
+// zapCashPushRepairInputAudit projects the generic request DB map onto the
+// columns supported by Core.PushInputAuditTable. Sealed-message repair starts
+// before normal PUSH routing, so its source map contains unrelated request
+// columns such as Mobile and AzureIdempotencyKey.
+func zapCashPushRepairInputAudit(data sdkModels.CommApiRequestBody, source map[string]interface{}) map[string]interface{} {
+	templateName := mapString(source, "TemplateName")
+	if templateName == "" {
+		templateName = strings.TrimSpace(data.TemplateReference)
+	}
+
+	vendor := mapString(source, "Vendor")
+	if vendor == "" {
+		vendor = strings.TrimSpace(data.Vendor)
+	}
+	if vendor == "" {
+		vendor = "FCM"
+	}
+
+	return map[string]interface{}{
+		"CommId":       strings.TrimSpace(data.CommId),
+		"EventId":      strings.TrimSpace(data.EventId),
+		"Client":       strings.TrimSpace(data.Client),
+		"ProcessName":  strings.TrimSpace(data.ProcessName),
+		"Stage":        data.Stage,
+		"Vendor":       vendor,
+		"TemplateName": templateName,
+		"DeviceCount":  len(data.DeviceTokens),
+		"CreatedOn":    time.Now().UTC(),
+	}
 }
 
 // persistZapCashPushOutputAuditsSync inserts every token Output row once, then
