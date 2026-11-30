@@ -51,6 +51,17 @@ type MessageWrapper struct {
 
 const receiveVisibilitySeconds = int64(300)
 
+// asyncAdmissionShortWait is how long a worker may WaitForCapacity before giving
+// the shared pool back to healthy channels. asyncAdmissionDeferSeconds is the
+// non-zero SQS visibility used instead of Release(0) so saturated-lane messages
+// retry later without an immediate reclaim storm.
+const (
+	asyncAdmissionShortWait    = 2 * time.Second
+	asyncAdmissionDeferSeconds = int64(30)
+)
+
+var errAsyncAdmissionDeferred = errors.New("async admission deferred")
+
 var (
 	visibilityRenewEvery    = 120 * time.Second
 	visibilityRenewJitter   = 15 * time.Second
@@ -160,6 +171,20 @@ func (g *visibilityGuard) Stop() {
 // It is used for buffered shutdown work and panic recovery; normal completion
 // uses Stop because the handler has already deleted or intentionally retained it.
 func (g *visibilityGuard) Release() {
+	g.setVisibility(0, "released", "failed")
+}
+
+// Defer parks an unacknowledged message for seconds without making it immediately
+// visible. Used when an async write lane is above high water so the worker can
+// serve other channel buffers instead of blocking the shared pool.
+func (g *visibilityGuard) Defer(seconds int64) {
+	if seconds < 1 {
+		seconds = 1
+	}
+	g.setVisibility(seconds, "deferred", "defer_failed")
+}
+
+func (g *visibilityGuard) setVisibility(seconds int64, okReason, failReason string) {
 	if g == nil {
 		return
 	}
@@ -170,13 +195,13 @@ func (g *visibilityGuard) Release() {
 		defer cancel()
 		err := changeMessageVisibility(ctx, g.client, &sqs.ChangeMessageVisibilityInput{
 			QueueUrl: aws.String(g.queueURL), ReceiptHandle: g.message.ReceiptHandle,
-			VisibilityTimeout: aws.Int64(0),
+			VisibilityTimeout: aws.Int64(seconds),
 		})
 		if err != nil {
-			metrics.CountByReason("CommWriteVisibilityRelease", g.lane, "failed", 1)
+			metrics.CountByReason("CommWriteVisibilityRelease", g.lane, failReason, 1)
 			return
 		}
-		metrics.CountByReason("CommWriteVisibilityRelease", g.lane, "released", 1)
+		metrics.CountByReason("CommWriteVisibilityRelease", g.lane, okReason, 1)
 	})
 }
 
@@ -499,6 +524,58 @@ func queuePersistenceLane(queueURL string) (string, string) {
 
 func QueuePersistenceLaneForTest(queueURL string) (string, string) {
 	return queuePersistenceLane(queueURL)
+}
+
+// EnsureAsyncAdmissionOrDeferForTest exposes ensureAsyncAdmissionOrDefer for tests.
+func EnsureAsyncAdmissionOrDeferForTest(ctx context.Context, client, channel string, guard *visibilityGuard) error {
+	return ensureAsyncAdmissionOrDefer(ctx, client, channel, guard)
+}
+
+// AsyncAdmissionDeferSecondsForTest returns the deferred visibility used when a
+// lane stays above high water after the short wait.
+func AsyncAdmissionDeferSecondsForTest() int64 { return asyncAdmissionDeferSeconds }
+
+// ensureAsyncAdmissionOrDefer lets a worker proceed when the async write lane
+// can accept. On sustained high water it Defers the SQS message (non-zero
+// visibility) and returns errAsyncAdmissionDeferred so the shared client pool
+// is not pinned on one saturated channel. Release(0) is only used on shutdown.
+//
+// CanAccept is advisory: the Redis capped XADD remains the hard stream limit.
+func ensureAsyncAdmissionOrDefer(ctx context.Context, client, channel string, guard *visibilityGuard) error {
+	if err := persistence.CanAccept(ctx, client, channel); err == nil {
+		return nil
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, asyncAdmissionShortWait)
+	defer cancel()
+	if err := waitForAsyncAdmissionCapacity(waitCtx, client, channel); err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		guard.Release()
+		return ctx.Err()
+	}
+
+	guard.Defer(asyncAdmissionDeferSeconds)
+	utils.Warn(fmt.Sprintf(
+		"async admission deferred client=%s channel=%s visibility_sec=%d",
+		strings.TrimSpace(client), strings.TrimSpace(channel), asyncAdmissionDeferSeconds,
+	))
+	return errAsyncAdmissionDeferred
+}
+
+func waitForAsyncAdmissionCapacity(ctx context.Context, client, channel string) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := persistence.CanAccept(ctx, client, channel); err == nil {
+			return nil
+		}
+		if err := persistence.WaitForCapacity(ctx, client, channel); err != nil {
+			return err
+		}
+	}
 }
 
 func routeMessageToClient(ctx context.Context, msg *sqs.Message, queueURL string, redriveMaxReceiveCount int, guard *visibilityGuard) {
@@ -883,8 +960,10 @@ func startClientWorker(ctx context.Context, poolKey string, handler *ClientRouti
 		}
 		currentVisibility = msgWrapper.Visibility
 		if marketingAsyncActive(msgWrapper.Payload.Client, msgWrapper.Payload.Channel) {
-			if err := persistence.CanAccept(ctx, msgWrapper.Payload.Client, msgWrapper.Payload.Channel); err != nil {
-				msgWrapper.Visibility.Release()
+			// High-water: brief WaitForCapacity, then Defer (not Release(0)) so a
+			// saturated ZapCash lane cannot pin every shared worker and starve
+			// healthy channels, and so SQS does not immediate-reclaim storm.
+			if err := ensureAsyncAdmissionOrDefer(ctx, msgWrapper.Payload.Client, msgWrapper.Payload.Channel, msgWrapper.Visibility); err != nil {
 				currentVisibility = nil
 				if ctx.Err() != nil {
 					return
@@ -1177,7 +1256,11 @@ func handleIVR(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 	if result.DeferredPersist {
 		if err := enqueueZapCashCoreAudits(ctx, data, result.InputAudit, result.OutputAudit); err != nil {
 			utils.Error(fmt.Errorf("[Client:%s CommId:%s] IVR async audit enqueue failed: %v", data.Client, data.CommId, err))
-			return true, false
+			// Cutoff / not-sent / provider-reject set DeleteMessage so a full
+			// zapcash:ivr write stream cannot hold the SQS receipt overnight.
+			if !result.DeleteMessage {
+				return true, false
+			}
 		}
 		deleted, delErr := deleteMessage(ctx, sqsClient, queueURL, msg, data)
 		if !deleted {
@@ -1203,36 +1286,38 @@ func handlePush(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClien
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
 	}
 
+	asyncCore := zapCashCoreAsyncActive(data.Client, data.Channel)
 	result, err := push.Send(ctx, data)
 	if err != nil {
 		utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] PUSH processing failed: %w",
 			data.Client, data.CommId, data.EventId, err))
 	}
 
-	// A redelivery owns the claim. Record whatever this worker finished, then
-	// leave Redis and the SQS message alone so that owner can delete them.
+	// A redelivery owns the claim. Persist audits first, then note terminals so a
+	// busy/failed insert can still retry FreshOutputAudits on the next receive.
 	if result.Superseded {
-		writePushAudits(data.Client, result)
-		if noteErr := push.NoteFreshTerminals(data, result.FreshOutputAudits); noteErr != nil {
-			utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] PUSH terminal note failed: %w",
-				data.Client, data.CommId, data.EventId, noteErr))
+		if writeErr := writePushAuditsDurable(data, result); writeErr != nil {
+			utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] PUSH superseded audit write failed: %w",
+				data.Client, data.CommId, data.EventId, writeErr))
+			return false, false
 		}
+
+		_ = notePushFreshTerminals(data, result.FreshOutputAudits)
 		return false, false
 	}
 
-	// Remember devices that already reached FCM before deciding the SQS delete.
-	// A note failure must not finish an unfinished batch: tokens that never
-	// reached FCM stay on the queue for retry.
-	if noteErr := push.NoteFreshTerminals(data, result.FreshOutputAudits); noteErr != nil {
-		utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] PUSH terminal note failed: %w",
-			data.Client, data.CommId, data.EventId, noteErr))
-	}
-
-	// Same as WhatsApp and RCS: the audit write is log-only and does not keep
-	// the SQS message. An unfinished token batch stays so the remaining devices
-	// can be retried.
-	writePushAudits(data.Client, result)
+	// Unfinished token batches stay on the queue. Durable sync write then note so
+	// retries never mark tokens whose audits were dropped as busy/failed.
 	if !PushAttemptDeletesSQS(result) {
+		if writeErr := writePushAuditsDurable(data, result); writeErr != nil {
+			utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] PUSH unfinished audit write failed: %w",
+				data.Client, data.CommId, data.EventId, writeErr))
+			// Keep the blank claim so redelivery retries FreshOutputAudits without
+			// re-hitting FCM for tokens already accepted on this attempt.
+			return result.Processed, false
+		}
+
+		_ = notePushFreshTerminals(data, result.FreshOutputAudits)
 		releaseOwnedEventClaim(ctx, data, queueURL)
 		return result.Processed, false
 	}
@@ -1244,12 +1329,50 @@ func handlePush(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClien
 		}
 	}
 
+	if asyncCore {
+		// Note before enqueue so sealed redelivery can rebuild every token even
+		// when the stream is paused. Hold ACK if notes fail — partial notes would
+		// drop unaudited tokens from RebuildTerminalOutputAudits.
+		if noteErr := notePushFreshTerminals(data, result.FreshOutputAudits); noteErr != nil {
+			return result.Processed, false
+		}
+		if enqueueErr := enqueueZapCashPushAudits(ctx, data, result); enqueueErr != nil {
+			utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] PUSH async audit enqueue failed: %v",
+				data.Client, data.CommId, data.EventId, enqueueErr))
+			return result.Processed, false
+		}
+
+		deleted, deleteErr := deleteMessage(ctx, sqsClient, queueURL, msg, data)
+		if deleteErr != nil {
+			utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] failed to delete terminal PUSH message: %w",
+				data.Client, data.CommId, data.EventId, deleteErr))
+		}
+
+		return result.Processed, deleted
+	}
+
+	if writeErr := writePushAuditsDurable(data, result); writeErr != nil {
+		utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] PUSH terminal audit write failed: %w",
+			data.Client, data.CommId, data.EventId, writeErr))
+		return result.Processed, false
+	}
+
+	_ = notePushFreshTerminals(data, result.FreshOutputAudits)
 	deleted, deleteErr := deleteMessage(ctx, sqsClient, queueURL, msg, data)
 	if deleteErr != nil {
 		utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] failed to delete terminal PUSH message: %w",
 			data.Client, data.CommId, data.EventId, deleteErr))
 	}
 	return result.Processed, deleted
+}
+
+func notePushFreshTerminals(data sdkModels.CommApiRequestBody, outputs []map[string]interface{}) error {
+	if noteErr := push.NoteFreshTerminals(data, outputs); noteErr != nil {
+		utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] PUSH terminal note failed: %w",
+			data.Client, data.CommId, data.EventId, noteErr))
+		return noteErr
+	}
+	return nil
 }
 
 // ZapCashPushClaimSeal is the outer EventId outcome for a finished PUSH attempt.
@@ -1282,16 +1405,29 @@ func sealZapCashPushClaim(data sdkModels.CommApiRequestBody, queueURL, transacti
 	return channelHelper.UpdateRedisErrorMessage(data, errorMessage)
 }
 
-// writePushAudits records PUSH input and output rows the same way WhatsApp and
-// RCS record theirs. InsertRow logs a busy or failed insert and returns. The
-// caller still deletes a finished SQS message.
-func writePushAudits(client string, result push.Result) {
+// writePushAuditsDurable records PUSH input/output with InsertRowSync so a busy
+// or failed write is visible to the caller. Callers must note terminals only
+// after this returns nil, otherwise retries replay noted tokens and skip audits.
+// Input is marked in Redis after a successful insert so a later async Core record
+// skips re-inserting it when some tokens were already sync-written.
+func writePushAuditsDurable(data sdkModels.CommApiRequestBody, result push.Result) error {
 	if result.InputAudit != nil && result.Replayed == 0 && len(result.FreshOutputAudits) > 0 {
-		database.InsertRow(client, config.Configs.PushInputAuditTable, result.InputAudit)
+		if err := database.InsertRowSync(data.Client, config.Configs.PushInputAuditTable, result.InputAudit); err != nil {
+			return err
+		}
+		if err := channelHelper.MarkChannelAuditSideWritten(data, redis.AuditSideInput); err != nil {
+			utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] PUSH input audit written but Redis mark failed: %w",
+				data.Client, data.CommId, data.EventId, err))
+		}
 	}
+
 	for _, output := range result.FreshOutputAudits {
-		database.InsertRow(client, config.Configs.PushOutputTable, output)
+		if err := database.InsertRowSync(data.Client, config.Configs.PushOutputTable, output); err != nil {
+			return err
+		}
 	}
+
+	return nil
 }
 
 // PushAttemptDeletesSQS is true when this PUSH attempt is finished.
@@ -2343,11 +2479,59 @@ func releaseZapCashClaimIfUnsent(data sdkModels.CommApiRequestBody, queueURL str
 
 func zapCashCoreAsyncActive(client, channel string) bool {
 	switch strings.ToUpper(strings.TrimSpace(channel)) {
-	case variables.RCS, variables.WhatsApp, variables.IVR:
+	case variables.RCS, variables.WhatsApp, variables.IVR, variables.PUSH:
 		return marketingAsyncActive(client, channel)
 	default:
 		return false
 	}
+}
+
+func enqueueZapCashPushAudits(ctx context.Context, data sdkModels.CommApiRequestBody, result push.Result) error {
+	// Prefer Fresh so tokens already sync-written on an unfinished attempt are not
+	// duplicated. Fall back to OutputAudits for sealed repair (rebuild fills Fresh).
+	outputs := result.FreshOutputAudits
+	if len(outputs) == 0 {
+		outputs = result.OutputAudits
+	}
+
+	input := result.InputAudit
+	if result.Replayed > 0 {
+		// Earlier unfinished attempt already inserted Input via writePushAuditsDurable.
+		input = nil
+	}
+
+	terminal, err := channelHelper.GetRedisTerminalResult(data)
+	if err != nil {
+		return fmt.Errorf("read sealed zapcash push terminal: %w", err)
+	}
+
+	record, err := persistence.ZapCashPushCoreRecord(data, input, outputs, terminal)
+	if errors.Is(err, persistence.ErrMissingHitAt) {
+		hitAt := time.Now()
+		txn, errMsg := ZapCashPushClaimSeal(result)
+		outcome := "rejected"
+		if txn != "" {
+			outcome = "submitted"
+		}
+
+		if sealErr := channelHelper.SealRedisTerminalResult(data, txn, txn, outcome, errMsg, hitAt); sealErr != nil {
+			return fmt.Errorf("seal zapcash push terminal timestamp: %w", sealErr)
+		}
+
+		terminal.HitAt = hitAt.UTC().Format(time.RFC3339Nano)
+		terminal.TransactionId = firstNonBlankPersistenceValue(terminal.TransactionId, txn)
+		terminal.ProviderMessageID = firstNonBlankPersistenceValue(terminal.ProviderMessageID, txn)
+		terminal.Outcome = outcome
+		terminal.ErrorMessage = firstNonBlankPersistenceValue(terminal.ErrorMessage, errMsg)
+		record, err = persistence.ZapCashPushCoreRecord(data, result.InputAudit, outputs, terminal)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	_, err = persistence.EnqueueDurably(ctx, record)
+	return err
 }
 
 func logHeldSQSAckForAudits(data sdkModels.CommApiRequestBody, channel string, inputErr, outputErr error) {
@@ -2439,6 +2623,11 @@ func repairZapCashSealedChannelAudits(ctx context.Context, data sdkModels.CommAp
 	}
 	dbMappedData["CommId"] = data.CommId
 	accepted := zapCashSealedClaimAccepted(redisTxn, redisErr)
+
+	if strings.EqualFold(strings.TrimSpace(data.Channel), variables.PUSH) {
+		return repairZapCashSealedPushAudits(ctx, data, dbMappedData, redisTxn, redisErr, accepted)
+	}
+
 	outputRow := map[string]interface{}{
 		"CommId":          data.CommId,
 		"Vendor":          data.Vendor,
@@ -2472,6 +2661,83 @@ func repairZapCashSealedChannelAudits(ctx context.Context, data sdkModels.CommAp
 	return true
 }
 
+func repairZapCashSealedPushAudits(ctx context.Context, data sdkModels.CommApiRequestBody, input map[string]interface{}, redisTxn, redisErr string, accepted bool) bool {
+	outputs, rebuildErr := push.RebuildTerminalOutputAudits(data)
+	if rebuildErr != nil {
+		utils.Error(fmt.Errorf("[Client:%s CommId:%s] PUSH sealed redelivery rebuild failed: %v", data.Client, data.CommId, rebuildErr))
+		return false
+	}
+	if len(outputs) == 0 {
+		// Fall back only when Redis has no per-token notes (legacy failures).
+		outcome := "failed_final"
+		if accepted {
+			outcome = "submitted"
+		}
+		errorCode := redisErr
+		if strings.TrimSpace(redisErr) == "" && accepted {
+			errorCode = "redelivery audit repair"
+		}
+		outputs = []map[string]interface{}{{
+			"CommId": data.CommId, "Vendor": data.Vendor, "EventId": data.EventId,
+			"Outcome": outcome, "ProviderMessageId": redisTxn, "ErrorCode": errorCode,
+		}}
+	}
+
+	if zapCashCoreAsyncActive(data.Client, data.Channel) {
+		if err := enqueueZapCashPushAudits(ctx, data, push.Result{
+			InputAudit:        input,
+			FreshOutputAudits: outputs,
+			OutputAudits:      outputs,
+		}); err != nil {
+			utils.Error(fmt.Errorf("[Client:%s CommId:%s] PUSH sealed redelivery async audit enqueue failed: %v", data.Client, data.CommId, err))
+			return false
+		}
+
+		return true
+	}
+
+	inputTable, outputTable := zapCashChannelAuditTables(data.Channel)
+	if inputTable == "" || outputTable == "" {
+		return true
+	}
+
+	inputErr := channelHelper.PersistZapCashAuditIfNeeded(data, inputTable, redis.AuditSideInput, input)
+	outputErr := persistZapCashPushOutputAuditsSync(data, outputTable, outputs)
+	if database.HoldSQSAckAfterAcceptedAudits(accepted, inputErr, outputErr) {
+		logHeldSQSAckForAudits(data, data.Channel, inputErr, outputErr)
+		return false
+	}
+
+	return true
+}
+
+// persistZapCashPushOutputAuditsSync inserts every token Output row once, then
+// stamps a single outputAuditWritten flag. Per-row PersistZapCashAuditIfNeeded
+// would mark after the first token and skip the rest.
+func persistZapCashPushOutputAuditsSync(data sdkModels.CommApiRequestBody, outputTable string, outputs []map[string]interface{}) error {
+	if len(outputs) == 0 {
+		return nil
+	}
+
+	redisKey := channelHelper.GenerateRedisKeyForRequest(data)
+	written, err := redis.IsAuditSideWritten(redis.RDB, config.Configs.CommIdempotentKey, redisKey, redis.AuditSideOutput)
+	if err != nil {
+		return err
+	}
+
+	if written {
+		return nil
+	}
+
+	for _, output := range outputs {
+		if err := database.InsertRowSync(data.Client, outputTable, output); err != nil {
+			return err
+		}
+	}
+
+	return channelHelper.MarkChannelAuditSideWritten(data, redis.AuditSideOutput)
+}
+
 // zapCashSealedClaimAccepted is true when the sealed Redis claim records a
 // provider accept (transaction id, or IVR's txn-less ivr_accepted marker).
 func zapCashSealedClaimAccepted(redisTxn, redisErr string) bool {
@@ -2500,6 +2766,8 @@ func zapCashChannelAuditTables(channel string) (inputTable, outputTable string) 
 		return config.Configs.SdkWhatsappInputTable, config.Configs.WhatsappOutputTable
 	case variables.IVR:
 		return config.Configs.SdkIvrInputTable, config.Configs.IvrOutputTable
+	case variables.PUSH:
+		return config.Configs.PushInputAuditTable, config.Configs.PushOutputTable
 	default:
 		return "", ""
 	}
