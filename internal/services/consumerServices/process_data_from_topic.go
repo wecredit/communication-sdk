@@ -1217,27 +1217,28 @@ func handlePush(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClien
 	// A redelivery owns the claim. Persist audits first, then note terminals so a
 	// busy/failed insert can still retry FreshOutputAudits on the next receive.
 	if result.Superseded {
-		if writeErr := writePushAuditsDurable(data.Client, result); writeErr != nil {
+		if writeErr := writePushAuditsDurable(data, result); writeErr != nil {
 			utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] PUSH superseded audit write failed: %w",
 				data.Client, data.CommId, data.EventId, writeErr))
 			return false, false
 		}
 
-		notePushFreshTerminals(data, result.FreshOutputAudits)
+		_ = notePushFreshTerminals(data, result.FreshOutputAudits)
 		return false, false
 	}
 
 	// Unfinished token batches stay on the queue. Durable sync write then note so
 	// retries never mark tokens whose audits were dropped as busy/failed.
 	if !PushAttemptDeletesSQS(result) {
-		if writeErr := writePushAuditsDurable(data.Client, result); writeErr != nil {
+		if writeErr := writePushAuditsDurable(data, result); writeErr != nil {
 			utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] PUSH unfinished audit write failed: %w",
 				data.Client, data.CommId, data.EventId, writeErr))
-			releaseOwnedEventClaim(ctx, data, queueURL)
+			// Keep the blank claim so redelivery retries FreshOutputAudits without
+			// re-hitting FCM for tokens already accepted on this attempt.
 			return result.Processed, false
 		}
 
-		notePushFreshTerminals(data, result.FreshOutputAudits)
+		_ = notePushFreshTerminals(data, result.FreshOutputAudits)
 		releaseOwnedEventClaim(ctx, data, queueURL)
 		return result.Processed, false
 	}
@@ -1250,12 +1251,13 @@ func handlePush(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClien
 	}
 
 	if asyncCore {
-		enqueueErr := enqueueZapCashPushAudits(ctx, data, result)
-		// Note after the enqueue attempt so sealed redelivery can rebuild
-		// per-token TokenFingerprint/Outcome rows via Redis (FreshOutputAudits
-		// are gone once this worker returns).
-		notePushFreshTerminals(data, result.FreshOutputAudits)
-		if enqueueErr != nil {
+		// Note before enqueue so sealed redelivery can rebuild every token even
+		// when the stream is paused. Hold ACK if notes fail — partial notes would
+		// drop unaudited tokens from RebuildTerminalOutputAudits.
+		if noteErr := notePushFreshTerminals(data, result.FreshOutputAudits); noteErr != nil {
+			return result.Processed, false
+		}
+		if enqueueErr := enqueueZapCashPushAudits(ctx, data, result); enqueueErr != nil {
 			utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] PUSH async audit enqueue failed: %v",
 				data.Client, data.CommId, data.EventId, enqueueErr))
 			return result.Processed, false
@@ -1270,13 +1272,13 @@ func handlePush(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClien
 		return result.Processed, deleted
 	}
 
-	if writeErr := writePushAuditsDurable(data.Client, result); writeErr != nil {
+	if writeErr := writePushAuditsDurable(data, result); writeErr != nil {
 		utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] PUSH terminal audit write failed: %w",
 			data.Client, data.CommId, data.EventId, writeErr))
 		return result.Processed, false
 	}
 
-	notePushFreshTerminals(data, result.FreshOutputAudits)
+	_ = notePushFreshTerminals(data, result.FreshOutputAudits)
 	deleted, deleteErr := deleteMessage(ctx, sqsClient, queueURL, msg, data)
 	if deleteErr != nil {
 		utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] failed to delete terminal PUSH message: %w",
@@ -1285,11 +1287,13 @@ func handlePush(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClien
 	return result.Processed, deleted
 }
 
-func notePushFreshTerminals(data sdkModels.CommApiRequestBody, outputs []map[string]interface{}) {
+func notePushFreshTerminals(data sdkModels.CommApiRequestBody, outputs []map[string]interface{}) error {
 	if noteErr := push.NoteFreshTerminals(data, outputs); noteErr != nil {
 		utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] PUSH terminal note failed: %w",
 			data.Client, data.CommId, data.EventId, noteErr))
+		return noteErr
 	}
+	return nil
 }
 
 // ZapCashPushClaimSeal is the outer EventId outcome for a finished PUSH attempt.
@@ -1325,15 +1329,21 @@ func sealZapCashPushClaim(data sdkModels.CommApiRequestBody, queueURL, transacti
 // writePushAuditsDurable records PUSH input/output with InsertRowSync so a busy
 // or failed write is visible to the caller. Callers must note terminals only
 // after this returns nil, otherwise retries replay noted tokens and skip audits.
-func writePushAuditsDurable(client string, result push.Result) error {
+// Input is marked in Redis after a successful insert so a later async Core record
+// skips re-inserting it when some tokens were already sync-written.
+func writePushAuditsDurable(data sdkModels.CommApiRequestBody, result push.Result) error {
 	if result.InputAudit != nil && result.Replayed == 0 && len(result.FreshOutputAudits) > 0 {
-		if err := database.InsertRowSync(client, config.Configs.PushInputAuditTable, result.InputAudit); err != nil {
+		if err := database.InsertRowSync(data.Client, config.Configs.PushInputAuditTable, result.InputAudit); err != nil {
 			return err
+		}
+		if err := channelHelper.MarkChannelAuditSideWritten(data, redis.AuditSideInput); err != nil {
+			utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] PUSH input audit written but Redis mark failed: %w",
+				data.Client, data.CommId, data.EventId, err))
 		}
 	}
 
 	for _, output := range result.FreshOutputAudits {
-		if err := database.InsertRowSync(client, config.Configs.PushOutputTable, output); err != nil {
+		if err := database.InsertRowSync(data.Client, config.Configs.PushOutputTable, output); err != nil {
 			return err
 		}
 	}
@@ -2398,9 +2408,17 @@ func zapCashCoreAsyncActive(client, channel string) bool {
 }
 
 func enqueueZapCashPushAudits(ctx context.Context, data sdkModels.CommApiRequestBody, result push.Result) error {
+	// Prefer Fresh so tokens already sync-written on an unfinished attempt are not
+	// duplicated. Fall back to OutputAudits for sealed repair (rebuild fills Fresh).
 	outputs := result.FreshOutputAudits
 	if len(outputs) == 0 {
 		outputs = result.OutputAudits
+	}
+
+	input := result.InputAudit
+	if result.Replayed > 0 {
+		// Earlier unfinished attempt already inserted Input via writePushAuditsDurable.
+		input = nil
 	}
 
 	terminal, err := channelHelper.GetRedisTerminalResult(data)
@@ -2408,7 +2426,7 @@ func enqueueZapCashPushAudits(ctx context.Context, data sdkModels.CommApiRequest
 		return fmt.Errorf("read sealed zapcash push terminal: %w", err)
 	}
 
-	record, err := persistence.ZapCashPushCoreRecord(data, result.InputAudit, outputs, terminal)
+	record, err := persistence.ZapCashPushCoreRecord(data, input, outputs, terminal)
 	if errors.Is(err, persistence.ErrMissingHitAt) {
 		hitAt := time.Now()
 		txn, errMsg := ZapCashPushClaimSeal(result)
