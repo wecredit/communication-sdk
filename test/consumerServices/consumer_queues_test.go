@@ -46,6 +46,24 @@ func TestConsumerQueueURLs(t *testing.T) {
 	if len(got) != 3 || got[2] != "https://sqs.example/wecredit-whatsapp" {
 		t.Fatalf("WhatsApp queue missing: %#v", got)
 	}
+
+	config.Configs.AwsZapCashQueueUrl = "https://sqs.example/zapcash"
+	config.Configs.AwsZapCashWhatsappQueueUrl = "https://sqs.example/zapcash-wa"
+	config.Configs.AwsZapCashRcsQueueUrl = "https://sqs.example/zapcash-rcs"
+	config.Configs.AwsZapCashIvrQueueUrl = "https://sqs.example/zapcash-ivr"
+	config.Configs.AwsZapCashPushQueueUrl = "https://sqs.example/zapcash-push"
+	got = services.ConsumerQueueURLs()
+	if len(got) != 8 {
+		t.Fatalf("ZapCash channel queues missing: %#v", got)
+	}
+	zapURLs := services.ZapCashDirectQueueURLs()
+	if len(zapURLs) != 5 {
+		t.Fatalf("ZapCashDirectQueueURLs = %#v, want 5", zapURLs)
+	}
+	client, channel := services.QueuePersistenceLaneForTest("https://sqs.example/zapcash-wa")
+	if client != "zapcash" || channel != "whatsapp" {
+		t.Fatalf("WA lane = %s:%s", client, channel)
+	}
 }
 
 func TestValidateConsumerQueueURLsRejectsZapCashLegacyCollision(t *testing.T) {
@@ -95,8 +113,37 @@ func TestValidateConsumerQueueURLsRejectsZapCashLegacyCollision(t *testing.T) {
 	config.Configs.AwsWeCreditSmsQueueUrl = "https://sqs.example/sms"
 	config.Configs.AwsWeCreditWhatsappQueueUrl = "https://sqs.example/whatsapp"
 	config.Configs.AwsZapCashQueueUrl = "https://sqs.example/zapcash"
+	config.Configs.AwsZapCashWhatsappQueueUrl = ""
+	config.Configs.AwsZapCashRcsQueueUrl = ""
+	config.Configs.AwsZapCashIvrQueueUrl = ""
+	config.Configs.AwsZapCashPushQueueUrl = ""
 	if err := services.ValidateConsumerQueueURLs(); err != nil {
 		t.Fatalf("rejected distinct queue URLs: %v", err)
+	}
+}
+
+func TestValidateConsumerQueueURLsRejectsSharedEqualsChannel(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
+
+	shared := "https://sqs.example/zapcash-shared"
+	config.Configs = models.Config{
+		AwsZapCashQueueUrl:         shared,
+		AwsZapCashWhatsappQueueUrl: shared,
+	}
+	if err := services.ValidateConsumerQueueURLs(); err == nil {
+		t.Fatal("accepted AWS_ZAPCASH_QUEUE_URL equal to AWS_ZAPCASH_WHATSAPP_QUEUE_URL")
+	}
+
+	config.Configs.AwsZapCashWhatsappQueueUrl = "https://sqs.example/zapcash-wa"
+	config.Configs.AwsZapCashRcsQueueUrl = shared
+	if err := services.ValidateConsumerQueueURLs(); err == nil {
+		t.Fatal("accepted AWS_ZAPCASH_QUEUE_URL equal to AWS_ZAPCASH_RCS_QUEUE_URL")
+	}
+
+	config.Configs.AwsZapCashRcsQueueUrl = "https://sqs.example/zapcash-rcs"
+	if err := services.ValidateConsumerQueueURLs(); err != nil {
+		t.Fatalf("rejected distinct shared vs channel URLs: %v", err)
 	}
 }
 
@@ -221,10 +268,27 @@ func TestZapCashDirectInputAuditTableLeavesHandlerChannelsAlone(t *testing.T) {
 	}
 }
 
+func TestShouldForceAckSealedZapCash(t *testing.T) {
+	msg := &sqs.Message{Attributes: map[string]*string{
+		"ApproximateReceiveCount": aws.String("9"),
+	}}
+	if !services.ShouldForceAckSealedZapCash(msg, 10) {
+		t.Fatal("receiveCount 9 of 10 must force-ACK")
+	}
+	if services.ShouldForceAckSealedZapCash(msg, 11) {
+		t.Fatal("receiveCount 9 of 11 must still hold")
+	}
+	msg.Attributes["ApproximateReceiveCount"] = aws.String("1")
+	if services.ShouldForceAckSealedZapCash(msg, 10) {
+		t.Fatal("early receives must not force-ACK")
+	}
+}
+
 func TestLenderEventClaimAppliesToPushOnEveryQueue(t *testing.T) {
 	prev := config.Configs
 	t.Cleanup(func() { config.Configs = prev })
 	config.Configs.AwsZapCashQueueUrl = "https://sqs.example/zapcash"
+	config.Configs.AwsZapCashWhatsappQueueUrl = "https://sqs.example/zapcash-wa"
 
 	pushMsg := sdkModels.CommApiRequestBody{Channel: variables.PUSH}
 	whatsapp := sdkModels.CommApiRequestBody{Channel: variables.WhatsApp}
@@ -236,6 +300,9 @@ func TestLenderEventClaimAppliesToPushOnEveryQueue(t *testing.T) {
 	}
 	if !services.LenderEventClaimApplies(whatsapp, "https://sqs.example/zapcash") {
 		t.Fatal("WhatsApp on the ZapCash queue must claim EventId")
+	}
+	if !services.LenderEventClaimApplies(whatsapp, "https://sqs.example/zapcash-wa") {
+		t.Fatal("WhatsApp on the dedicated ZapCash WA queue must claim EventId")
 	}
 	marketing := sdkModels.CommApiRequestBody{Channel: variables.WhatsApp, Source: "marketing", SourceRowId: 9}
 	if services.LenderEventClaimApplies(marketing, "https://sqs.example/zapcash") {

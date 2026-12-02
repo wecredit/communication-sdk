@@ -483,8 +483,14 @@ func ValidateCommWriteWorkerOverrides(raw string) error {
 	return nil
 }
 
-// CommWriteWorkerCount resolves one supported lane. Blank configuration is
-// deliberately backward-compatible with the original single writer.
+// defaultZapCashCommWriteWorkers is used when COMM_WRITE_WORKER_OVERRIDES omits a
+// ZapCash lane. A single writer (~17 entries/s) cannot clear morning WA/RCS
+// streams before the next slot; 4 stays within the validated 1–8 cap.
+const defaultZapCashCommWriteWorkers = 4
+
+// CommWriteWorkerCount resolves one supported lane. Blank configuration keeps
+// WeCredit on a single writer; ZapCash lanes default to
+// defaultZapCashCommWriteWorkers so AppConfig omission cannot silently starve drain.
 func CommWriteWorkerCount(raw, client, channel string) (int, error) {
 	if err := ValidateCommWriteWorkerOverrides(raw); err != nil {
 		return 0, err
@@ -501,6 +507,12 @@ func CommWriteWorkerCount(raw, client, channel string) (int, error) {
 		if lane == want {
 			workers, _ := strconv.Atoi(strings.TrimSpace(parts[2]))
 			return workers, nil
+		}
+	}
+
+	if strings.EqualFold(strings.TrimSpace(client), "zapcash") {
+		if _, ok := supportedCommWriteWorkerLanes[want]; ok {
+			return defaultZapCashCommWriteWorkers, nil
 		}
 	}
 
