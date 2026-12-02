@@ -21,9 +21,12 @@ const (
 const sqlStatementTimeout = 30 * time.Second
 
 const (
-	smsBatchLimit           = 140
-	whatsappBatchLimit      = 70
-	zapCashCoreBatchLimit   = 50
+	smsBatchLimit      = 140
+	whatsappBatchLimit = 70
+	// zapCashCoreBatchLimit is the Redis XREAD/XAUTOCLAIM ceiling per writer
+	// tick. 80 keeps morning WA/RCS drain ahead of ~17/s single-worker lag while
+	// insertCoreAuditBatch still chunks under the 2100-parameter safety cap.
+	zapCashCoreBatchLimit   = 80
 	smsColumnCount          = 13
 	whatsappColumnCount     = 21
 	sqlServerParameterLimit = 2100
@@ -121,26 +124,29 @@ func writeZapCashCore(ctx context.Context, db *gorm.DB, records []Record) error 
 		}
 
 		writtenSides := map[string]bool{}
+		if field != "" {
+			// One HGET per claim covers Input+Output; avoid N round-trips per CommId.
+			claim, err := commredis.GetTerminalResult(commredis.RDB, config.Configs.CommIdempotentKey, field)
+			if err != nil {
+				return fmt.Errorf("check Core audit markers for %s: %w", field, err)
+			}
+
+			writtenSides[AuditSideInput] = commredis.AuditSideWritten(claim, AuditSideInput)
+			writtenSides[AuditSideOutput] = commredis.AuditSideWritten(claim, AuditSideOutput)
+		}
+
 		for _, side := range sides {
 			if side.row == nil {
 				continue
 			}
-			if field != "" {
-				if _, seen := writtenSides[side.name]; !seen {
-					written, err := commredis.IsAuditSideWritten(commredis.RDB, config.Configs.CommIdempotentKey, field, side.name)
-					if err != nil {
-						return fmt.Errorf("check Core audit marker %s/%s: %w", field, side.name, err)
-					}
-
-					writtenSides[side.name] = written
-				}
-
-				if writtenSides[side.name] {
-					continue
-				}
+			if field != "" && writtenSides[side.name] {
+				continue
 			}
 
 			side.row["CommId"] = record.CommID
+			// Async writers insert after send; stamp CreatedOn from sealed HitAt
+			// so Core day windows match vendor accept time, not SQL flush time.
+			side.row["CreatedOn"] = record.HitAt
 			rowsByTable[side.table] = append(rowsByTable[side.table], side.row)
 			marksByTable[side.table] = append(marksByTable[side.table], auditMark{field: field, side: side.name})
 		}

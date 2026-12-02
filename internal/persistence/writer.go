@@ -84,6 +84,10 @@ type Runtime struct {
 	wg    sync.WaitGroup
 	ready map[string]bool
 	mu    sync.RWMutex
+	// ownedClientCounts tracks how many writer leases this process currently
+	// holds per client. Used with hostname affinity so Marketing and ZapCash
+	// writers prefer different ECS tasks under dual-task scale.
+	ownedClientCounts map[string]int
 }
 
 type BusinessLockRedis interface {
@@ -117,14 +121,39 @@ func ReleaseBusinessLockForTest(ctx context.Context, client BusinessLockRedis, k
 	return releaseBusinessLock(ctx, client, key, token)
 }
 
-var defaultRuntime = &Runtime{ready: make(map[string]bool)}
+var defaultRuntime = &Runtime{
+	ready:             make(map[string]bool),
+	ownedClientCounts: make(map[string]int),
+}
+
+// preferredWriteClientAffinity picks a stable client preference from hostname so
+// two ECS tasks tend to split Marketing vs ZapCash writer leases instead of one
+// task owning every lane (observed 2 Dec: one host held zap WA+RCS + wc WA).
+func preferredWriteClientAffinity() string {
+	host, err := os.Hostname()
+	if err != nil || strings.TrimSpace(host) == "" {
+		host = "unknown"
+	}
+
+	sum := sha256.Sum256([]byte(host))
+	if sum[0]%2 == 0 {
+		return "zapcash"
+	}
+
+	return "wecredit"
+}
 
 // Start prepares one Redis-backed write lane per enabled client/channel. Every
 // comm-sdk task runs a lease contender, but only one task may hold a lane lease
 // at a time. ECS scale-out therefore does not multiply SQL write concurrency.
 func Start(ctx context.Context) error {
 	ConfigureProducer()
-	runtime := &Runtime{ctx: ctx, redis: commredis.RDB, ready: make(map[string]bool)}
+	runtime := &Runtime{
+		ctx:               ctx,
+		redis:             commredis.RDB,
+		ready:             make(map[string]bool),
+		ownedClientCounts: make(map[string]int),
+	}
 	defaultRuntime = runtime
 	if err := validateRequestedAsyncConfiguration(); err != nil {
 		return err
@@ -241,20 +270,118 @@ func (r *Runtime) runLeaseContender(stream, lane, mapper string) {
 	leaseKey := leaseKey(lane)
 	ticker := time.NewTicker(writerLeaseRetry)
 	defer ticker.Stop()
+	preferClient := preferredWriteClientAffinity()
+	laneClient := strings.SplitN(lane, ":", 2)[0]
+	nextCrossClientTry := time.Time{}
 
 	for {
+		if r.shouldDeferLeaseAttempt(laneClient, preferClient, &nextCrossClientTry) {
+			select {
+			case <-r.ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			continue
+		}
+
 		acquired, err := r.redis.SetNX(r.ctx, leaseKey, token, writerLeaseTTL).Result()
 		if err != nil && !errors.Is(err, context.Canceled) {
 			utils.Error(fmt.Errorf("commwrite lease acquire lane=%s: %w", lane, err))
 		}
 		if acquired {
+			r.noteLeaseAcquired(laneClient)
 			r.runLeasedWriter(stream, lane, mapper, leaseKey, token)
+			r.noteLeaseReleased(laneClient)
 		}
 		select {
 		case <-r.ctx.Done():
 			return
 		case <-ticker.C:
 		}
+	}
+}
+
+// shouldDeferLeaseAttempt keeps a task on its preferred client while it already
+// holds that client's leases. Cross-client grabs are only retried periodically
+// so an orphaned opposite-client lane can still recover if the peer task dies.
+func (r *Runtime) shouldDeferLeaseAttempt(laneClient, preferClient string, nextCrossClientTry *time.Time) bool {
+	if r == nil {
+		return false
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.ownedClientCounts == nil {
+		return false
+	}
+
+	if laneClient == preferClient {
+		// Prefer not to also hold the opposite client while busy on prefer.
+		return false
+	}
+
+	if r.ownedClientCounts[preferClient] == 0 && r.ownedClientCounts[laneClient] == 0 {
+		// Idle on prefer: still delay non-prefer slightly so the peer task that
+		// prefers this client can win first.
+		if nextCrossClientTry.IsZero() || time.Now().Before(*nextCrossClientTry) {
+			if nextCrossClientTry.IsZero() {
+				*nextCrossClientTry = time.Now().Add(writerLeaseTTL)
+			}
+
+			return true
+		}
+
+		*nextCrossClientTry = time.Now().Add(writerLeaseTTL)
+		return false
+	}
+
+	if r.ownedClientCounts[preferClient] > 0 {
+		if nextCrossClientTry.IsZero() || time.Now().Before(*nextCrossClientTry) {
+			if nextCrossClientTry.IsZero() {
+				*nextCrossClientTry = time.Now().Add(3 * writerLeaseTTL)
+			}
+
+			return true
+		}
+
+		*nextCrossClientTry = time.Now().Add(3 * writerLeaseTTL)
+		return false
+	}
+
+	return false
+}
+
+func (r *Runtime) noteLeaseAcquired(client string) {
+	if r == nil {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ownedClientCounts == nil {
+		r.ownedClientCounts = make(map[string]int)
+	}
+
+	r.ownedClientCounts[client]++
+}
+
+func (r *Runtime) noteLeaseReleased(client string) {
+	if r == nil {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ownedClientCounts == nil {
+		return
+	}
+
+	if r.ownedClientCounts[client] > 0 {
+		r.ownedClientCounts[client]--
+	}
+
+	if r.ownedClientCounts[client] == 0 {
+		delete(r.ownedClientCounts, client)
 	}
 }
 
@@ -775,11 +902,29 @@ func (r *Runtime) emitStreamMetrics(ctx context.Context, stream, lane string) {
 		utils.Error(fmt.Errorf("commwrite metric read failed lane=%s length=%v poison=%v pending=%v range=%v", lane, lengthErr, poisonErr, pendingErr, rangeErr))
 		return
 	}
+	// Idle lanes (drained overnight after 21:00 IST through morning) still hold a
+	// lease and would otherwise emit five EMF INFO lines every minute for free.
+	// Skip CloudWatch ingestion when there is nothing left to observe.
+	if !shouldEmitCommWriteStreamMetrics(length, pending.Count, poisonLength) {
+		return
+	}
+
 	metrics.GaugeByChannel("CommWriteStreamLength", "Count", parts[0], parts[1], float64(length))
 	metrics.GaugeByChannel("CommWritePendingCount", "Count", parts[0], parts[1], float64(pending.Count))
 	metrics.GaugeByChannel("CommWritePoisonCount", "Count", parts[0], parts[1], float64(poisonLength))
 	metrics.GaugeByChannel("CommWriteOldestEntryAgeSeconds", "Seconds", parts[0], parts[1], oldestAge)
 	metrics.GaugeByChannel("CommWriteWriterPresent", "Count", parts[0], parts[1], 1)
+}
+
+// shouldEmitCommWriteStreamMetrics is true when any backlog remains on the
+// primary stream, its PEL, or the poison stream.
+func shouldEmitCommWriteStreamMetrics(length, pending, poison int64) bool {
+	return length > 0 || pending > 0 || poison > 0
+}
+
+// ShouldEmitCommWriteStreamMetricsForTest exposes idle EMF skip for unit tests.
+func ShouldEmitCommWriteStreamMetricsForTest(length, pending, poison int64) bool {
+	return shouldEmitCommWriteStreamMetrics(length, pending, poison)
 }
 
 func writerConsumerName(lane, instance string, worker int) string {

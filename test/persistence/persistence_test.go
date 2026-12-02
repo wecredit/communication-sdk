@@ -539,8 +539,8 @@ func TestZapCashCoreRecordEncodesInputAndOutputJSON(t *testing.T) {
 	if !strings.Contains(record.InputJSON, "WC-rcs-1") || !strings.Contains(record.OutputJSON, "txn-9") {
 		t.Fatalf("json payload missing: input=%q output=%q", record.InputJSON, record.OutputJSON)
 	}
-	if persistence.BatchLimit(record.Mapper) != 50 {
-		t.Fatalf("batch limit = %d, want 50", persistence.BatchLimit(record.Mapper))
+	if persistence.BatchLimit(record.Mapper) != 80 {
+		t.Fatalf("batch limit = %d, want 80", persistence.BatchLimit(record.Mapper))
 	}
 	lock := persistence.BusinessLockKeyForTest("zapcash:rcs", record)
 	if !strings.Contains(lock, "WC-rcs-1") {
@@ -559,6 +559,29 @@ func TestZapCashAsyncEnabledRequiresFlagAndBudget(t *testing.T) {
 	config.Configs.CommWriteStreamBudgetOverrides = ""
 	if persistence.AsyncEnabled("zapcash", "rcs") {
 		t.Fatal("async write must stay off without a verified stream budget")
+	}
+}
+
+func TestShouldEmitCommWriteStreamMetricsSkipsIdleLane(t *testing.T) {
+	cases := []struct {
+		name            string
+		length, pending, poison int64
+		want            bool
+	}{
+		{name: "fully drained", want: false},
+		{name: "stream backlog", length: 1, want: true},
+		{name: "pending only", pending: 3, want: true},
+		{name: "poison only", poison: 2, want: true},
+		{name: "mixed backlog", length: 10, pending: 1, poison: 1, want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := persistence.ShouldEmitCommWriteStreamMetricsForTest(tc.length, tc.pending, tc.poison)
+			if got != tc.want {
+				t.Fatalf("ShouldEmitCommWriteStreamMetricsForTest(%d,%d,%d)=%v want %v",
+					tc.length, tc.pending, tc.poison, got, tc.want)
+			}
+		})
 	}
 }
 

@@ -44,6 +44,12 @@ func TestCommWriteWorkerOverrides(t *testing.T) {
 	if workers, err := config.CommWriteWorkerCount("", "wecredit", "whatsapp"); err != nil || workers != 1 {
 		t.Fatalf("default workers=%d err=%v, want 1", workers, err)
 	}
+	if workers, err := config.CommWriteWorkerCount("", "zapcash", "whatsapp"); err != nil || workers != 4 {
+		t.Fatalf("default zapcash WhatsApp workers=%d err=%v, want 4", workers, err)
+	}
+	if workers, err := config.CommWriteWorkerCount("", "zapcash", "rcs"); err != nil || workers != 4 {
+		t.Fatalf("default zapcash RCS workers=%d err=%v, want 4", workers, err)
+	}
 	if workers, err := config.CommWriteWorkerCount("wecredit:whatsapp:2,wecredit:sms:1", "wecredit", "whatsapp"); err != nil || workers != 2 {
 		t.Fatalf("WhatsApp workers=%d err=%v, want 2", workers, err)
 	}
