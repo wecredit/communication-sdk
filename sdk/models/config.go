@@ -74,9 +74,16 @@ type Config struct {
 	// Deprecated for WeCredit SMS isolation — kept only as optional SNS fallback if queue URL is empty.
 	AwsWeCreditSmsTopicArn string `envconfig:"AWS_WECREDIT_SMS_TOPIC_ARN"`
 	AwsQueueUrl            string `envconfig:"AWS_QUEUE_URL"`
-	// ZapCash single-hop: set this to the existing ZapCash queue URL.
+	// ZapCash single-hop: legacy shared queue (SMS/email + dual-read drain).
 	AwsZapCashQueueUrl string `envconfig:"AWS_ZAPCASH_QUEUE_URL"`
-	AwsErrorQueueUrl   string `envconfig:"AWS_COMM_ERROR_QUEUE_URL"`
+	// Per-channel ZapCash queues isolate WA/RCS/IVR/PUSH admission storms.
+	// When set, SDK polls them alongside AWS_ZAPCASH_QUEUE_URL until the shared
+	// queue is drained and retired.
+	AwsZapCashWhatsappQueueUrl string `envconfig:"AWS_ZAPCASH_WHATSAPP_QUEUE_URL"`
+	AwsZapCashRcsQueueUrl      string `envconfig:"AWS_ZAPCASH_RCS_QUEUE_URL"`
+	AwsZapCashIvrQueueUrl      string `envconfig:"AWS_ZAPCASH_IVR_QUEUE_URL"`
+	AwsZapCashPushQueueUrl     string `envconfig:"AWS_ZAPCASH_PUSH_QUEUE_URL"`
+	AwsErrorQueueUrl           string `envconfig:"AWS_COMM_ERROR_QUEUE_URL"`
 
 	// ZapCash monitoring copies ride the existing SNS -> shared SQS path.
 	ZapCashMonitoringEnabled  string `envconfig:"ZAPCASH_MONITORING_ENABLED" default:"false"`

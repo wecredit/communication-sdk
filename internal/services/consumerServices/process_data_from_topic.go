@@ -251,7 +251,7 @@ const (
 
 func ConsumerQueueURLs() []string {
 	seen := make(map[string]struct{})
-	urls := make([]string, 0, 3)
+	urls := make([]string, 0, 8)
 	add := func(raw string) {
 		u := strings.TrimSpace(raw)
 		if u == "" {
@@ -267,33 +267,93 @@ func ConsumerQueueURLs() []string {
 	add(config.Configs.AwsQueueUrl)
 	// WeCredit SMS SQS-direct publish target (validate-client + Send).
 	add(config.Configs.AwsWeCreditSmsQueueUrl)
-	// ZapCash SQS-direct publish target.
+	// ZapCash SQS-direct publish targets (legacy shared + per-channel).
 	add(config.Configs.AwsZapCashQueueUrl)
+	add(config.Configs.AwsZapCashWhatsappQueueUrl)
+	add(config.Configs.AwsZapCashRcsQueueUrl)
+	add(config.Configs.AwsZapCashIvrQueueUrl)
+	add(config.Configs.AwsZapCashPushQueueUrl)
 	// WeCredit + TrustFin WhatsApp SQS-direct staging target.
 	add(config.Configs.AwsWeCreditWhatsappQueueUrl)
+	return urls
+}
+
+// ZapCashDirectQueueURLs lists every configured ZapCash consumer URL (shared +
+// per-channel). Used for EventId claim routing and dual-read cutover.
+func ZapCashDirectQueueURLs() []string {
+	seen := make(map[string]struct{})
+	urls := make([]string, 0, 5)
+	add := func(raw string) {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			return
+		}
+		if _, ok := seen[u]; ok {
+			return
+		}
+		seen[u] = struct{}{}
+		urls = append(urls, u)
+	}
+
+	add(config.Configs.AwsZapCashQueueUrl)
+	add(config.Configs.AwsZapCashWhatsappQueueUrl)
+	add(config.Configs.AwsZapCashRcsQueueUrl)
+	add(config.Configs.AwsZapCashIvrQueueUrl)
+	add(config.Configs.AwsZapCashPushQueueUrl)
 	return urls
 }
 
 // ValidateConsumerQueueURLs rejects queue configurations whose distinct
 // message contracts cannot be determined from the received queue URL.
 func ValidateConsumerQueueURLs() error {
-	zapCashQueueURL := strings.TrimSpace(config.Configs.AwsZapCashQueueUrl)
-	if zapCashQueueURL == "" {
+	zapCashURLs := ZapCashDirectQueueURLs()
+	if len(zapCashURLs) == 0 {
 		return nil
 	}
-	for _, collision := range []struct {
+	for _, zapURL := range zapCashURLs {
+		for _, collision := range []struct {
+			envName string
+			url     string
+		}{
+			{"AWS_QUEUE_URL", config.Configs.AwsQueueUrl},
+			{"AWS_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsWeCreditSmsQueueUrl},
+			{"AWS_WECREDIT_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditWhatsappQueueUrl},
+		} {
+			other := strings.TrimSpace(collision.url)
+			if other != "" && other == zapURL {
+				return fmt.Errorf("ZapCash queue URL %s must differ from %s", zapURL, collision.envName)
+			}
+		}
+	}
+
+	// Shared ZapCash must also differ from each per-channel URL: equal values
+	// dedupe to one poller and queuePersistenceLane assigns that channel's
+	// admission lane, so high_water on WA/RCS/IVR/PUSH would block mixed traffic.
+	channelURLs := []struct {
 		envName string
 		url     string
 	}{
-		{"AWS_QUEUE_URL", config.Configs.AwsQueueUrl},
-		{"AWS_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsWeCreditSmsQueueUrl},
-		{"AWS_WECREDIT_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditWhatsappQueueUrl},
-	} {
-		other := strings.TrimSpace(collision.url)
-		if other != "" && other == zapCashQueueURL {
-			return fmt.Errorf("AWS_ZAPCASH_QUEUE_URL must differ from %s", collision.envName)
-		}
+		{"AWS_ZAPCASH_QUEUE_URL", config.Configs.AwsZapCashQueueUrl},
+		{"AWS_ZAPCASH_WHATSAPP_QUEUE_URL", config.Configs.AwsZapCashWhatsappQueueUrl},
+		{"AWS_ZAPCASH_RCS_QUEUE_URL", config.Configs.AwsZapCashRcsQueueUrl},
+		{"AWS_ZAPCASH_IVR_QUEUE_URL", config.Configs.AwsZapCashIvrQueueUrl},
+		{"AWS_ZAPCASH_PUSH_QUEUE_URL", config.Configs.AwsZapCashPushQueueUrl},
 	}
+
+	seen := make(map[string]string)
+	for _, entry := range channelURLs {
+		u := strings.TrimSpace(entry.url)
+		if u == "" {
+			continue
+		}
+
+		if other, ok := seen[u]; ok {
+			return fmt.Errorf("%s must differ from %s", entry.envName, other)
+		}
+
+		seen[u] = entry.envName
+	}
+
 	return nil
 }
 
@@ -373,10 +433,16 @@ func parseRedriveMaxReceiveCountValue(raw json.RawMessage) (int, error) {
 	return asNumber, nil
 }
 
-// PrepareConsumerQueues validates queue URLs and redrive policies for WhatsApp.
+// PrepareConsumerQueues validates queue URLs and redrive policies for WhatsApp
+// and ZapCash direct queues (force-ACK uses maxReceiveCount−1).
 func PrepareConsumerQueues(client sqsQueueAttributesAPI, queueURLs []string, whatsappQueueURL string) []ConsumerQueueRuntime {
 	runtimes := make([]ConsumerQueueRuntime, 0, len(queueURLs))
 	whatsappQueueURL = strings.TrimSpace(whatsappQueueURL)
+	zapCashURLs := make(map[string]struct{})
+	for _, z := range ZapCashDirectQueueURLs() {
+		zapCashURLs[z] = struct{}{}
+	}
+
 	for _, rawURL := range queueURLs {
 		url := strings.TrimSpace(rawURL)
 		if url == "" {
@@ -394,12 +460,50 @@ func PrepareConsumerQueues(client sqsQueueAttributesAPI, queueURLs []string, wha
 
 			runtime.RedriveMaxReceiveCount = maxReceiveCount
 			utils.Info(fmt.Sprintf("validated WhatsApp SQS redrive policy maxReceiveCount=%d", maxReceiveCount))
+		} else if _, isZap := zapCashURLs[url]; isZap {
+			maxReceiveCount, err := LoadWhatsappRedriveMaxReceiveCount(client, url)
+			if err != nil {
+				// Do not disable ZapCash consume; force-ACK falls back to 10.
+				utils.Warn(fmt.Sprintf("ZapCash queue %s redrive policy unavailable: %v; force-ACK default maxReceiveCount=10", url, err))
+				runtime.RedriveMaxReceiveCount = 10
+			} else {
+				runtime.RedriveMaxReceiveCount = maxReceiveCount
+				utils.Info(fmt.Sprintf("validated ZapCash SQS redrive policy queue=%s maxReceiveCount=%d", url, maxReceiveCount))
+			}
 		}
 
 		runtimes = append(runtimes, runtime)
 	}
 
 	return runtimes
+}
+
+// ShouldForceAckSealedZapCash is true at maxReceiveCount−1 so a sealed claim with
+// unfinished Core audit repair deletes SQS instead of burning into the DLQ.
+func ShouldForceAckSealedZapCash(msg *sqs.Message, redriveMaxReceiveCount int) bool {
+	if redriveMaxReceiveCount < 1 {
+		redriveMaxReceiveCount = 10
+	}
+
+	if redriveMaxReceiveCount < 2 {
+		return false
+	}
+
+	return approximateReceiveCount(msg) >= redriveMaxReceiveCount-1
+}
+
+// logForceAckSealedZapCashNearDLQ meters DLQ-containment force-ACKs. Sealed
+// accepts can leave Core Input/Output permanently missing until repair/backfill.
+func logForceAckSealedZapCashNearDLQ(msg *sqs.Message, data sdkModels.CommApiRequestBody, reason string, redriveMaxReceiveCount int) {
+	if redriveMaxReceiveCount < 1 {
+		redriveMaxReceiveCount = 10
+	}
+	utils.Warn(fmt.Sprintf(
+		"[Client:%s CommId:%s Channel:%s] force-ACK sealed near DLQ threshold reason=%s receiveCount=%d maxReceiveCount=%d (Core audit may be missing; repair/backfill required)",
+		data.Client, data.CommId, data.Channel, reason,
+		approximateReceiveCount(msg), redriveMaxReceiveCount,
+	))
+	metrics.ValueByChannel("ZapCashForceAckNearDLQ", "Count", data.Client, data.Channel, 1)
 }
 
 // ConsumerService long-polls every configured SDK work queue and routes into shared
@@ -519,6 +623,19 @@ func queuePersistenceLane(queueURL string) (string, string) {
 	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsWeCreditWhatsappQueueUrl) {
 		return "wecredit", "whatsapp"
 	}
+	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsZapCashWhatsappQueueUrl) {
+		return "zapcash", "whatsapp"
+	}
+	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsZapCashRcsQueueUrl) {
+		return "zapcash", "rcs"
+	}
+	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsZapCashIvrQueueUrl) {
+		return "zapcash", "ivr"
+	}
+	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsZapCashPushQueueUrl) {
+		return "zapcash", "push"
+	}
+	// Shared ZapCash queue mixes channels; admission stays per-message in handlers.
 	return "", ""
 }
 
@@ -982,20 +1099,11 @@ func startClientWorker(ctx context.Context, poolKey string, handler *ClientRouti
 			strings.ToUpper(strings.TrimSpace(msgWrapper.Payload.Channel)),
 			float64(time.Since(startedAt).Milliseconds()),
 		)
-		// Note: Message deletion is handled inside processMessage and channel handlers
-		// Only delete here if processMessage explicitly indicates it should be deleted
-		// but wasn't already deleted (e.g., on fatal errors)
-		if !isMessageProcessed {
-			// If message processing failed and wasn't deleted, we need to decide:
-			// - If it's a transient error, don't delete (let it retry)
-			// - If it's a permanent error, delete to prevent infinite retries
-			// For now, we let SQS handle retries via visibility timeout
-			utils.Debug(fmt.Sprintf("[Pool:%s] Message processing returned false, will retry after visibility timeout", poolKey))
-		} else if isMessageProcessed && !deleted {
-			deleted, err := deleteMessage(ctx, sqsClient, msgWrapper.QueueURL, msgWrapper.Message, msgWrapper.Payload)
-			if !deleted {
-				utils.Error(fmt.Errorf("failed to delete message after processing failed: %v", err))
-			}
+		// processMessage owns SQS deletion. deleted=false is hold-ACK (async
+		// enqueue fail, audit hold, unfinished PUSH, sealed repair) — visibility
+		// timeout retries. Never delete here on (true, false); that ACKed audits away.
+		if !deleted {
+			utils.Debug(fmt.Sprintf("[Pool:%s] Message hold-ACK (processed=%v deleted=false); retry after visibility timeout", poolKey, isMessageProcessed))
 		}
 	}
 }
@@ -1154,7 +1262,10 @@ func processMessage(ctx context.Context, sqsClient *sqs.SQS, queueURL string, ms
 			// before ACK. Blank in-flight duplicates still delete immediately.
 			if !marketingRedisClaimBlank(redisTxn, redisErr) {
 				if !repairZapCashSealedChannelAudits(ctx, data, dbMappedData, redisTxn, redisErr) {
-					return true, false
+					if !ShouldForceAckSealedZapCash(msg, msgWrapper.RedriveMaxReceiveCount) {
+						return true, false
+					}
+					logForceAckSealedZapCashNearDLQ(msg, data, "sealed_repair", msgWrapper.RedriveMaxReceiveCount)
 				}
 			}
 			deleted, delErr := deleteMessage(ctx, sqsClient, queueURL, msg, data)
@@ -1196,7 +1307,7 @@ func processMessage(ctx context.Context, sqsClient *sqs.SQS, queueURL string, ms
 		isMessageProcessed, deleted := handleWhatsapp(ctx, data, dbMappedData, sqsClient, queueURL, msg, msgWrapper.RedriveMaxReceiveCount)
 		return isMessageProcessed, deleted
 	case variables.RCS:
-		isMessageProcessed, deleted := handleRCS(ctx, data, dbMappedData, sqsClient, queueURL, msg)
+		isMessageProcessed, deleted := handleRCS(ctx, data, dbMappedData, sqsClient, queueURL, msg, msgWrapper.RedriveMaxReceiveCount)
 		return isMessageProcessed, deleted
 	case variables.SMS:
 		isMessageProcessed, deleted := handleSMS(ctx, data, dbMappedData, sqsClient, queueURL, msg)
@@ -1205,10 +1316,10 @@ func processMessage(ctx context.Context, sqsClient *sqs.SQS, queueURL string, ms
 		isMessageProcessed, deleted := handleEmail(ctx, data, dbMappedData, sqsClient, queueURL, msg)
 		return isMessageProcessed, deleted
 	case variables.PUSH:
-		isMessageProcessed, deleted := handlePush(ctx, data, sqsClient, queueURL, msg)
+		isMessageProcessed, deleted := handlePush(ctx, data, sqsClient, queueURL, msg, msgWrapper.RedriveMaxReceiveCount)
 		return isMessageProcessed, deleted
 	case variables.IVR:
-		return handleIVR(ctx, data, dbMappedData, sqsClient, queueURL, msg)
+		return handleIVR(ctx, data, dbMappedData, sqsClient, queueURL, msg, msgWrapper.RedriveMaxReceiveCount)
 	default:
 		utils.Error(fmt.Errorf("[Client:%s CommId:%s] invalid channel: %s", data.Client, data.CommId, data.Channel))
 		// Delete invalid messages to prevent unnecessary retries
@@ -1221,7 +1332,7 @@ func processMessage(ctx context.Context, sqsClient *sqs.SQS, queueURL string, ms
 	}
 }
 
-func handleIVR(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedData map[string]interface{}, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {
+func handleIVR(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedData map[string]interface{}, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redriveMaxReceiveCount int) (bool, bool) {
 	if !AssignVendor(&data) {
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
 	}
@@ -1243,7 +1354,10 @@ func handleIVR(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 		}
 
 		if !repairZapCashSealedChannelAudits(ctx, data, dbMappedData, redisTxn, redisErr) {
-			return true, false
+			if !ShouldForceAckSealedZapCash(msg, redriveMaxReceiveCount) {
+				return true, false
+			}
+			logForceAckSealedZapCashNearDLQ(msg, data, "ivr_sealed_repair", redriveMaxReceiveCount)
 		}
 
 		deleted, delErr := deleteMessage(ctx, sqsClient, queueURL, msg, data)
@@ -1258,8 +1372,11 @@ func handleIVR(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 			utils.Error(fmt.Errorf("[Client:%s CommId:%s] IVR async audit enqueue failed: %v", data.Client, data.CommId, err))
 			// Cutoff / not-sent / provider-reject set DeleteMessage so a full
 			// zapcash:ivr write stream cannot hold the SQS receipt overnight.
-			if !result.DeleteMessage {
+			if !result.DeleteMessage && !ShouldForceAckSealedZapCash(msg, redriveMaxReceiveCount) {
 				return true, false
+			}
+			if !result.DeleteMessage {
+				logForceAckSealedZapCashNearDLQ(msg, data, "ivr_enqueue_fail", redriveMaxReceiveCount)
 			}
 		}
 		deleted, delErr := deleteMessage(ctx, sqsClient, queueURL, msg, data)
@@ -1281,7 +1398,7 @@ func handleIVR(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 	return true, deleted
 }
 
-func handlePush(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {
+func handlePush(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redriveMaxReceiveCount int) (bool, bool) {
 	if !AssignVendor(&data) {
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
 	}
@@ -1334,12 +1451,17 @@ func handlePush(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClien
 		// when the stream is paused. Hold ACK if notes fail — partial notes would
 		// drop unaudited tokens from RebuildTerminalOutputAudits.
 		if noteErr := notePushFreshTerminals(data, result.FreshOutputAudits); noteErr != nil {
-			return result.Processed, false
-		}
-		if enqueueErr := enqueueZapCashPushAudits(ctx, data, result); enqueueErr != nil {
+			if !ShouldForceAckSealedZapCash(msg, redriveMaxReceiveCount) {
+				return result.Processed, false
+			}
+			logForceAckSealedZapCashNearDLQ(msg, data, "push_note_fail", redriveMaxReceiveCount)
+		} else if enqueueErr := enqueueZapCashPushAudits(ctx, data, result); enqueueErr != nil {
 			utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] PUSH async audit enqueue failed: %v",
 				data.Client, data.CommId, data.EventId, enqueueErr))
-			return result.Processed, false
+			if !ShouldForceAckSealedZapCash(msg, redriveMaxReceiveCount) {
+				return result.Processed, false
+			}
+			logForceAckSealedZapCashNearDLQ(msg, data, "push_enqueue_fail", redriveMaxReceiveCount)
 		}
 
 		deleted, deleteErr := deleteMessage(ctx, sqsClient, queueURL, msg, data)
@@ -1354,7 +1476,10 @@ func handlePush(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClien
 	if writeErr := writePushAuditsDurable(data, result); writeErr != nil {
 		utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] PUSH terminal audit write failed: %w",
 			data.Client, data.CommId, data.EventId, writeErr))
-		return result.Processed, false
+		if !ShouldForceAckSealedZapCash(msg, redriveMaxReceiveCount) {
+			return result.Processed, false
+		}
+		logForceAckSealedZapCashNearDLQ(msg, data, "push_sync_audit_fail", redriveMaxReceiveCount)
 	}
 
 	_ = notePushFreshTerminals(data, result.FreshOutputAudits)
@@ -1503,8 +1628,11 @@ func handleWhatsapp(ctx context.Context, data sdkModels.CommApiRequestBody, dbMa
 		if asyncCore && isMessageProcessed {
 			if enqueueErr := enqueueZapCashCoreAudits(ctx, data, inputAudit, outputRow); enqueueErr != nil {
 				utils.Error(fmt.Errorf("[Client:%s CommId:%s] WhatsApp async audit enqueue failed: %v", data.Client, data.CommId, enqueueErr))
-				releaseZapCashClaimIfUnsent(data, queueURL, wpResult.Accepted)
-				return isMessageProcessed, false
+				if !(wpResult.Accepted && ShouldForceAckSealedZapCash(msg, redriveMaxReceiveCount)) {
+					releaseZapCashClaimIfUnsent(data, queueURL, wpResult.Accepted)
+					return isMessageProcessed, false
+				}
+				logForceAckSealedZapCashNearDLQ(msg, data, "whatsapp_enqueue_fail", redriveMaxReceiveCount)
 			}
 
 			deleted, delErr = deleteMessage(ctx, sqsClient, queueURL, msg, data)
@@ -1519,9 +1647,12 @@ func handleWhatsapp(ctx context.Context, data sdkModels.CommApiRequestBody, dbMa
 		outputErr := persistWhatsappOutputAudit(data, outputRow, zapCashClient)
 		if isMessageProcessed {
 			if zapCashClient && database.HoldSQSAckAfterAcceptedAudits(wpResult.Accepted, inputErr, outputErr) {
-				logHeldSQSAckForAudits(data, "WhatsApp", inputErr, outputErr)
-				releaseZapCashClaimIfUnsent(data, queueURL, wpResult.Accepted)
-				return isMessageProcessed, false
+				if !ShouldForceAckSealedZapCash(msg, redriveMaxReceiveCount) {
+					logHeldSQSAckForAudits(data, "WhatsApp", inputErr, outputErr)
+					releaseZapCashClaimIfUnsent(data, queueURL, wpResult.Accepted)
+					return isMessageProcessed, false
+				}
+				logForceAckSealedZapCashNearDLQ(msg, data, "whatsapp_audit_hold", redriveMaxReceiveCount)
 			}
 
 			deleted, delErr = deleteMessage(ctx, sqsClient, queueURL, msg, data)
@@ -1553,8 +1684,11 @@ func handleWhatsapp(ctx context.Context, data sdkModels.CommApiRequestBody, dbMa
 		if isMessageProcessed {
 			if err := enqueueZapCashCoreAudits(ctx, data, inputAudit, outputRow); err != nil {
 				utils.Error(fmt.Errorf("[Client:%s CommId:%s] WhatsApp async audit enqueue failed: %v", data.Client, data.CommId, err))
-				releaseZapCashClaimIfUnsent(data, queueURL, wpResult.Accepted)
-				return isMessageProcessed, false
+				if !(wpResult.Accepted && ShouldForceAckSealedZapCash(msg, redriveMaxReceiveCount)) {
+					releaseZapCashClaimIfUnsent(data, queueURL, wpResult.Accepted)
+					return isMessageProcessed, false
+				}
+				logForceAckSealedZapCashNearDLQ(msg, data, "whatsapp_enqueue_fail", redriveMaxReceiveCount)
 			}
 
 			deleted, err = deleteMessage(ctx, sqsClient, queueURL, msg, data)
@@ -1572,9 +1706,12 @@ func handleWhatsapp(ctx context.Context, data sdkModels.CommApiRequestBody, dbMa
 	outputErr := persistWhatsappOutputAudit(data, outputRow, zapCashClient)
 	if isMessageProcessed {
 		if zapCashClient && database.HoldSQSAckAfterAcceptedAudits(wpResult.Accepted, inputErr, outputErr) {
-			logHeldSQSAckForAudits(data, "WhatsApp", inputErr, outputErr)
-			releaseZapCashClaimIfUnsent(data, queueURL, wpResult.Accepted)
-			return isMessageProcessed, false
+			if !ShouldForceAckSealedZapCash(msg, redriveMaxReceiveCount) {
+				logHeldSQSAckForAudits(data, "WhatsApp", inputErr, outputErr)
+				releaseZapCashClaimIfUnsent(data, queueURL, wpResult.Accepted)
+				return isMessageProcessed, false
+			}
+			logForceAckSealedZapCashNearDLQ(msg, data, "whatsapp_audit_hold", redriveMaxReceiveCount)
 		}
 
 		deleted, err = deleteMessage(ctx, sqsClient, queueURL, msg, data)
@@ -1838,7 +1975,7 @@ func HandleMarketingWhatsappWithDependencies(data sdkModels.CommApiRequestBody, 
 	return true, deleted
 }
 
-func handleRCS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedData map[string]interface{}, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {
+func handleRCS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedData map[string]interface{}, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redriveMaxReceiveCount int) (bool, bool) {
 	var deleted bool
 	var delErr error
 	if !AssignVendor(&data) {
@@ -1868,8 +2005,11 @@ func handleRCS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 		if asyncCore && isMessageProcessed {
 			if enqueueErr := enqueueZapCashCoreAudits(ctx, data, dbMappedData, rcsResult.OutputAudit); enqueueErr != nil {
 				utils.Error(fmt.Errorf("[Client:%s CommId:%s] RCS async audit enqueue failed: %v", data.Client, data.CommId, enqueueErr))
-				releaseZapCashClaimIfUnsent(data, queueURL, rcsResult.Accepted)
-				return isMessageProcessed, false
+				if !(rcsResult.Accepted && ShouldForceAckSealedZapCash(msg, redriveMaxReceiveCount)) {
+					releaseZapCashClaimIfUnsent(data, queueURL, rcsResult.Accepted)
+					return isMessageProcessed, false
+				}
+				logForceAckSealedZapCashNearDLQ(msg, data, "rcs_enqueue_fail", redriveMaxReceiveCount)
 			}
 
 			deleted, delErr = deleteMessage(ctx, sqsClient, queueURL, msg, data)
@@ -1884,9 +2024,12 @@ func handleRCS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 		outputErr := persistRcsOutputAudit(data, rcsResult, zapCashClient)
 		if isMessageProcessed {
 			if zapCashClient && database.HoldSQSAckAfterAcceptedAudits(rcsResult.Accepted, inputErr, outputErr) {
-				logHeldSQSAckForAudits(data, "RCS", inputErr, outputErr)
-				releaseZapCashClaimIfUnsent(data, queueURL, rcsResult.Accepted)
-				return isMessageProcessed, false
+				if !ShouldForceAckSealedZapCash(msg, redriveMaxReceiveCount) {
+					logHeldSQSAckForAudits(data, "RCS", inputErr, outputErr)
+					releaseZapCashClaimIfUnsent(data, queueURL, rcsResult.Accepted)
+					return isMessageProcessed, false
+				}
+				logForceAckSealedZapCashNearDLQ(msg, data, "rcs_audit_hold", redriveMaxReceiveCount)
 			}
 
 			deleted, delErr = deleteMessage(ctx, sqsClient, queueURL, msg, data)
@@ -1919,8 +2062,11 @@ func handleRCS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 		if isMessageProcessed {
 			if enqueueErr := enqueueZapCashCoreAudits(ctx, data, dbMappedData, rcsResult.OutputAudit); enqueueErr != nil {
 				utils.Error(fmt.Errorf("[Client:%s CommId:%s] RCS async audit enqueue failed: %v", data.Client, data.CommId, enqueueErr))
-				releaseZapCashClaimIfUnsent(data, queueURL, rcsResult.Accepted)
-				return isMessageProcessed, false
+				if !(rcsResult.Accepted && ShouldForceAckSealedZapCash(msg, redriveMaxReceiveCount)) {
+					releaseZapCashClaimIfUnsent(data, queueURL, rcsResult.Accepted)
+					return isMessageProcessed, false
+				}
+				logForceAckSealedZapCashNearDLQ(msg, data, "rcs_enqueue_fail", redriveMaxReceiveCount)
 			}
 
 			deleted, err = deleteMessage(ctx, sqsClient, queueURL, msg, data)
@@ -1938,9 +2084,12 @@ func handleRCS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 	outputErr := persistRcsOutputAudit(data, rcsResult, zapCashClient)
 	if isMessageProcessed {
 		if zapCashClient && database.HoldSQSAckAfterAcceptedAudits(rcsResult.Accepted, inputErr, outputErr) {
-			logHeldSQSAckForAudits(data, "RCS", inputErr, outputErr)
-			releaseZapCashClaimIfUnsent(data, queueURL, rcsResult.Accepted)
-			return isMessageProcessed, false
+			if !ShouldForceAckSealedZapCash(msg, redriveMaxReceiveCount) {
+				logHeldSQSAckForAudits(data, "RCS", inputErr, outputErr)
+				releaseZapCashClaimIfUnsent(data, queueURL, rcsResult.Accepted)
+				return isMessageProcessed, false
+			}
+			logForceAckSealedZapCashNearDLQ(msg, data, "rcs_audit_hold", redriveMaxReceiveCount)
 		}
 
 		deleted, err = deleteMessage(ctx, sqsClient, queueURL, msg, data)
@@ -2423,8 +2572,16 @@ func isMarketingSMSDispatch(data sdkModels.CommApiRequestBody) bool {
 }
 
 func isZapCashDirectQueue(queueURL string) bool {
-	z := strings.TrimSpace(config.Configs.AwsZapCashQueueUrl)
-	return z != "" && strings.TrimSpace(queueURL) == z
+	queueURL = strings.TrimSpace(queueURL)
+	if queueURL == "" {
+		return false
+	}
+	for _, z := range ZapCashDirectQueueURLs() {
+		if queueURL == z {
+			return true
+		}
+	}
+	return false
 }
 
 // LenderEventClaimApplies is the EventId claim in front of a channel handler.
