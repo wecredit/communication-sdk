@@ -562,6 +562,24 @@ func TestZapCashAsyncEnabledRequiresFlagAndBudget(t *testing.T) {
 	}
 }
 
+func TestStampZapCashCoreCreatedOnUsesHitAt(t *testing.T) {
+	hitAt := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	row := map[string]interface{}{
+		"CommId":    "WC-1",
+		"CreatedOn": time.Date(2026, 12, 2, 18, 0, 0, 0, time.UTC),
+	}
+	persistence.StampZapCashCoreCreatedOnForTest(row, hitAt)
+	got, ok := row["CreatedOn"].(time.Time)
+	if !ok || !got.Equal(hitAt) {
+		t.Fatalf("CreatedOn = %v (%T), want HitAt %v", row["CreatedOn"], row["CreatedOn"], hitAt)
+	}
+
+	persistence.StampZapCashCoreCreatedOnForTest(row, time.Time{})
+	if !row["CreatedOn"].(time.Time).Equal(hitAt) {
+		t.Fatal("zero HitAt must not overwrite CreatedOn")
+	}
+}
+
 func TestShouldEmitCommWriteStreamMetricsSkipsIdleLane(t *testing.T) {
 	cases := []struct {
 		name            string

@@ -326,6 +326,7 @@ func (r *Runtime) shouldDeferLeaseAttempt(laneClient, preferClient string, nextC
 		if nextCrossClientTry.IsZero() || time.Now().Before(*nextCrossClientTry) {
 			if nextCrossClientTry.IsZero() {
 				*nextCrossClientTry = time.Now().Add(writerLeaseTTL)
+				logWriteLeaseDefer(laneClient, preferClient, writerLeaseTTL)
 			}
 
 			return true
@@ -339,6 +340,7 @@ func (r *Runtime) shouldDeferLeaseAttempt(laneClient, preferClient string, nextC
 		if nextCrossClientTry.IsZero() || time.Now().Before(*nextCrossClientTry) {
 			if nextCrossClientTry.IsZero() {
 				*nextCrossClientTry = time.Now().Add(3 * writerLeaseTTL)
+				logWriteLeaseDefer(laneClient, preferClient, 3*writerLeaseTTL)
 			}
 
 			return true
@@ -349,6 +351,14 @@ func (r *Runtime) shouldDeferLeaseAttempt(laneClient, preferClient string, nextC
 	}
 
 	return false
+}
+
+func logWriteLeaseDefer(laneClient, preferClient string, deferFor time.Duration) {
+	utils.Warn(fmt.Sprintf(
+		"commwrite lease defer lane_client=%s prefer=%s for=%s (peer affinity / recovery delay)",
+		laneClient, preferClient, deferFor,
+	))
+	metrics.ValueByChannel("CommWriteLeaseDefer", "Count", laneClient, "lease", 1)
 }
 
 func (r *Runtime) noteLeaseAcquired(client string) {
@@ -904,7 +914,9 @@ func (r *Runtime) emitStreamMetrics(ctx context.Context, stream, lane string) {
 	}
 	// Idle lanes (drained overnight after 21:00 IST through morning) still hold a
 	// lease and would otherwise emit five EMF INFO lines every minute for free.
-	// Skip CloudWatch ingestion when there is nothing left to observe.
+	// Skip CloudWatch ingestion when there is nothing left to observe. On-call:
+	// overnight gaps in CommWriteWriterPresent / length gauges are expected when
+	// length=pending=poison=0 — the writer lease is still held (WEC-44).
 	if !shouldEmitCommWriteStreamMetrics(length, pending.Count, poisonLength) {
 		return
 	}

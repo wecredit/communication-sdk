@@ -113,8 +113,37 @@ func TestValidateConsumerQueueURLsRejectsZapCashLegacyCollision(t *testing.T) {
 	config.Configs.AwsWeCreditSmsQueueUrl = "https://sqs.example/sms"
 	config.Configs.AwsWeCreditWhatsappQueueUrl = "https://sqs.example/whatsapp"
 	config.Configs.AwsZapCashQueueUrl = "https://sqs.example/zapcash"
+	config.Configs.AwsZapCashWhatsappQueueUrl = ""
+	config.Configs.AwsZapCashRcsQueueUrl = ""
+	config.Configs.AwsZapCashIvrQueueUrl = ""
+	config.Configs.AwsZapCashPushQueueUrl = ""
 	if err := services.ValidateConsumerQueueURLs(); err != nil {
 		t.Fatalf("rejected distinct queue URLs: %v", err)
+	}
+}
+
+func TestValidateConsumerQueueURLsRejectsSharedEqualsChannel(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
+
+	shared := "https://sqs.example/zapcash-shared"
+	config.Configs = models.Config{
+		AwsZapCashQueueUrl:         shared,
+		AwsZapCashWhatsappQueueUrl: shared,
+	}
+	if err := services.ValidateConsumerQueueURLs(); err == nil {
+		t.Fatal("accepted AWS_ZAPCASH_QUEUE_URL equal to AWS_ZAPCASH_WHATSAPP_QUEUE_URL")
+	}
+
+	config.Configs.AwsZapCashWhatsappQueueUrl = "https://sqs.example/zapcash-wa"
+	config.Configs.AwsZapCashRcsQueueUrl = shared
+	if err := services.ValidateConsumerQueueURLs(); err == nil {
+		t.Fatal("accepted AWS_ZAPCASH_QUEUE_URL equal to AWS_ZAPCASH_RCS_QUEUE_URL")
+	}
+
+	config.Configs.AwsZapCashRcsQueueUrl = "https://sqs.example/zapcash-rcs"
+	if err := services.ValidateConsumerQueueURLs(); err != nil {
+		t.Fatalf("rejected distinct shared vs channel URLs: %v", err)
 	}
 }
 

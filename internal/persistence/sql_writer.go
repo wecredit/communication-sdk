@@ -78,6 +78,20 @@ func dedupeRecords(records []Record) []Record {
 	return result
 }
 
+// stampZapCashCoreCreatedOn sets Core Input/Output CreatedOn from sealed HitAt
+// (not SQL flush time) so day windows match vendor accept time.
+func stampZapCashCoreCreatedOn(row map[string]interface{}, hitAt time.Time) {
+	if row == nil || hitAt.IsZero() {
+		return
+	}
+	row["CreatedOn"] = hitAt
+}
+
+// StampZapCashCoreCreatedOnForTest exposes CreatedOn=HitAt stamping for tests.
+func StampZapCashCoreCreatedOnForTest(row map[string]interface{}, hitAt time.Time) {
+	stampZapCashCoreCreatedOn(row, hitAt)
+}
+
 func writeZapCashCore(ctx context.Context, db *gorm.DB, records []Record) error {
 	if len(records) > zapCashCoreBatchLimit {
 		return fmt.Errorf("ZapCash Core persistence batch exceeds limit %d", zapCashCoreBatchLimit)
@@ -146,7 +160,7 @@ func writeZapCashCore(ctx context.Context, db *gorm.DB, records []Record) error 
 			side.row["CommId"] = record.CommID
 			// Async writers insert after send; stamp CreatedOn from sealed HitAt
 			// so Core day windows match vendor accept time, not SQL flush time.
-			side.row["CreatedOn"] = record.HitAt
+			stampZapCashCoreCreatedOn(side.row, record.HitAt)
 			rowsByTable[side.table] = append(rowsByTable[side.table], side.row)
 			marksByTable[side.table] = append(marksByTable[side.table], auditMark{field: field, side: side.name})
 		}
