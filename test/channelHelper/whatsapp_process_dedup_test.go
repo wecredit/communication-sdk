@@ -79,6 +79,37 @@ func TestFlaggedWhatsappEmptyProcessAndRedisError(t *testing.T) {
 	}
 }
 
+func TestLegacyMarketingClaimField(t *testing.T) {
+	client, stub := newDedupRedis(t)
+	sms := sdkModels.CommApiRequestBody{
+		EventId: "marketing-7", Client: "wecredit", Channel: "SMS", Mobile: "7014850582", ProcessName: "Offer",
+	}
+	if _, ok := channelHelper.LegacyMarketingClaimField(client, sms); ok {
+		t.Fatal("no dedup key yet must not expose a legacy field")
+	}
+
+	stub.set(channelHelper.GenerateMarketingCampaignDedupKey(sms), "marketing-7")
+	if field, ok := channelHelper.LegacyMarketingClaimField(client, sms); !ok || field != "marketing-7" {
+		t.Fatalf("own dedup key = %q, %v", field, ok)
+	}
+
+	stub.set(channelHelper.GenerateMarketingCampaignDedupKey(sms), "marketing-8")
+	if _, ok := channelHelper.LegacyMarketingClaimField(client, sms); ok {
+		t.Fatal("dedup key owned by another event must not expose a legacy field")
+	}
+
+	flagged := flaggedRow("marketing-9", "Offer", "7014850582")
+	stub.set(channelHelper.GenerateWhatsappProcessDedupKey("Offer", "7014850582"), "marketing-9")
+	if field, ok := channelHelper.LegacyMarketingClaimField(client, flagged); !ok || field != "marketing-9" {
+		t.Fatalf("flagged process key = %q, %v", field, ok)
+	}
+
+	other := sdkModels.CommApiRequestBody{EventId: "query-campaign-1", Channel: "SMS", Mobile: "7014850582"}
+	if _, ok := channelHelper.LegacyMarketingClaimField(client, other); ok {
+		t.Fatal("non-marketing EventId must not use a legacy field")
+	}
+}
+
 func TestCampaignDuplicateMessage(t *testing.T) {
 	unflagged := flaggedRow("marketing-1", "Offer", "7014850582")
 	unflagged.IsFollowUpMessage = 0

@@ -3059,6 +3059,19 @@ func claimOrSkipMarketingDispatch(data sdkModels.CommApiRequestBody) (skipSend, 
 		return false, false, "", "", err
 	}
 
+	// A send finished before channel-scoped keys lives under the bare EventId.
+	if !exists {
+		if legacyField, ok := channelHelper.LegacyMarketingClaimField(redis.RDB, data); ok {
+			legacyExists, legacyTxn, legacyErr, getErr := redis.GetMobileDataFromRedis(config.Configs.CommIdempotentKey, legacyField, redis.RDB)
+			if getErr != nil {
+				return false, false, "", "", getErr
+			}
+			if legacyExists && (strings.TrimSpace(legacyTxn) != "" || strings.TrimSpace(legacyErr) != "") {
+				return true, false, legacyTxn, legacyErr, nil
+			}
+		}
+	}
+
 	if exists {
 		errLower := strings.ToLower(strings.TrimSpace(errMsg))
 		if strings.TrimSpace(txn) == "" && strings.Contains(errLower, "shouldhitvendor is off") && channelHelper.ShouldHitVendor(data.Client, data.Channel) {
