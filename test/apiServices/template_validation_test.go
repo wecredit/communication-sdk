@@ -100,6 +100,15 @@ func TestValidateTemplateStructure(t *testing.T) {
 			input: apiModels.Templatedetails{Process: "P", Client: "c", Channel: "WHATSAPP", Vendor: "V", TemplateName: "welcome"},
 		},
 		{
+			name:  "whatsapp accepts opaque WABA identifier",
+			input: apiModels.Templatedetails{Process: "P", Client: "c", Channel: "WHATSAPP", Vendor: "V", TemplateName: "welcome", WabaNumber: "waba-1"},
+		},
+		{
+			name:    "whatsapp rejects WABA number in spreadsheet scientific notation",
+			input:   apiModels.Templatedetails{Process: "P", Client: "c", Channel: "WHATSAPP", Vendor: "V", TemplateName: "welcome", WabaNumber: "9.18527E+11"},
+			wantErr: "not spreadsheet scientific notation",
+		},
+		{
 			name:  "valid push template",
 			input: apiModels.Templatedetails{Process: "P", Client: "c", Channel: "PUSH", Vendor: "FCM", Stage: &stage, TemplateName: "offer", TemplateHeader: "Offer ready", TemplateText: "Open the app"},
 		},

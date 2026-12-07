@@ -125,6 +125,150 @@ func TestClosingClientBufferReleasesPrefetchedVisibility(t *testing.T) {
 	}
 }
 
+func TestAsyncHighWaterDefersWithoutImmediateRelease(t *testing.T) {
+	old := config.Configs
+	t.Cleanup(func() { config.Configs = old })
+	config.Configs.CommAsyncWriteChannels = "zapcash:whatsapp"
+	config.Configs.CommWriteStreamBudgetOverrides = "zapcash:whatsapp:100"
+
+	fakeRedis := &laneLengthRedis{lengths: map[string]int64{
+		persistence.StreamKey("zapcash", "whatsapp"): 80,
+	}}
+	restoreProducer := persistence.SetProducerForTest(persistence.NewProducer(fakeRedis))
+	t.Cleanup(restoreProducer)
+	t.Cleanup(persistence.SetWriterActiveForTest("zapcash", "whatsapp", true))
+	t.Cleanup(persistence.SetAdmissionVerifyIntervalForTest(10 * time.Millisecond))
+
+	visCalls := make(chan *sqs.ChangeMessageVisibilityInput, 4)
+	restoreVis := services.SetVisibilityHeartbeatForTest(time.Hour, 0,
+		func(_ context.Context, _ *sqs.SQS, input *sqs.ChangeMessageVisibilityInput) error {
+			visCalls <- input
+			return nil
+		})
+	t.Cleanup(restoreVis)
+
+	wrapper := services.MessageWrapperWithVisibilityForTest(
+		context.Background(), "zapcash-queue", &sqs.Message{ReceiptHandle: aws.String("receipt")}, "unclassified",
+	)
+
+	err := services.EnsureAsyncAdmissionOrDeferForTest(context.Background(), "zapcash", "whatsapp", wrapper.Visibility)
+	if err == nil {
+		t.Fatal("sustained high water must defer admission")
+	}
+	select {
+	case input := <-visCalls:
+		want := services.AsyncAdmissionDeferSecondsForTest()
+		if aws.Int64Value(input.VisibilityTimeout) != want {
+			t.Fatalf("deferred visibility = %d, want %d (not Release 0)", aws.Int64Value(input.VisibilityTimeout), want)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("sustained high water did not defer visibility")
+	}
+}
+
+func TestAsyncHighWaterProceedsWhenStreamDrainsDuringShortWait(t *testing.T) {
+	old := config.Configs
+	t.Cleanup(func() { config.Configs = old })
+	config.Configs.CommAsyncWriteChannels = "zapcash:whatsapp"
+	config.Configs.CommWriteStreamBudgetOverrides = "zapcash:whatsapp:100"
+
+	fakeRedis := &laneLengthRedis{lengths: map[string]int64{
+		persistence.StreamKey("zapcash", "whatsapp"): 80,
+	}}
+	restoreProducer := persistence.SetProducerForTest(persistence.NewProducer(fakeRedis))
+	t.Cleanup(restoreProducer)
+	t.Cleanup(persistence.SetWriterActiveForTest("zapcash", "whatsapp", true))
+	t.Cleanup(persistence.SetAdmissionVerifyIntervalForTest(10 * time.Millisecond))
+
+	visCalls := make(chan *sqs.ChangeMessageVisibilityInput, 4)
+	restoreVis := services.SetVisibilityHeartbeatForTest(time.Hour, 0,
+		func(_ context.Context, _ *sqs.SQS, input *sqs.ChangeMessageVisibilityInput) error {
+			visCalls <- input
+			return nil
+		})
+	t.Cleanup(restoreVis)
+
+	wrapper := services.MessageWrapperWithVisibilityForTest(
+		context.Background(), "zapcash-queue", &sqs.Message{ReceiptHandle: aws.String("receipt")}, "unclassified",
+	)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- services.EnsureAsyncAdmissionOrDeferForTest(context.Background(), "zapcash", "whatsapp", wrapper.Visibility)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	fakeRedis.mu.Lock()
+	fakeRedis.lengths[persistence.StreamKey("zapcash", "whatsapp")] = 50
+	fakeRedis.mu.Unlock()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("short-wait drain returned %v, want nil", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("short-wait drain did not return")
+	}
+	select {
+	case input := <-visCalls:
+		t.Fatalf("successful admit must not change visibility; got timeout=%d", aws.Int64Value(input.VisibilityTimeout))
+	default:
+	}
+	wrapper.Visibility.Stop()
+}
+
+func TestAsyncHighWaterReleasesVisibilityOnCancel(t *testing.T) {
+	old := config.Configs
+	t.Cleanup(func() { config.Configs = old })
+	config.Configs.CommAsyncWriteChannels = "zapcash:rcs"
+	config.Configs.CommWriteStreamBudgetOverrides = "zapcash:rcs:100"
+
+	fakeRedis := &laneLengthRedis{lengths: map[string]int64{
+		persistence.StreamKey("zapcash", "rcs"): 90,
+	}}
+	restoreProducer := persistence.SetProducerForTest(persistence.NewProducer(fakeRedis))
+	t.Cleanup(restoreProducer)
+	t.Cleanup(persistence.SetWriterActiveForTest("zapcash", "rcs", true))
+	t.Cleanup(persistence.SetAdmissionVerifyIntervalForTest(10 * time.Millisecond))
+
+	visCalls := make(chan *sqs.ChangeMessageVisibilityInput, 1)
+	restoreVis := services.SetVisibilityHeartbeatForTest(time.Hour, 0,
+		func(_ context.Context, _ *sqs.SQS, input *sqs.ChangeMessageVisibilityInput) error {
+			visCalls <- input
+			return nil
+		})
+	t.Cleanup(restoreVis)
+
+	wrapper := services.MessageWrapperWithVisibilityForTest(
+		context.Background(), "zapcash-queue", &sqs.Message{ReceiptHandle: aws.String("receipt")}, "unclassified",
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- services.EnsureAsyncAdmissionOrDeferForTest(ctx, "zapcash", "rcs", wrapper.Visibility)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("canceled admit returned nil")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled admit did not return")
+	}
+	select {
+	case input := <-visCalls:
+		if aws.Int64Value(input.VisibilityTimeout) != 0 {
+			t.Fatalf("shutdown release visibility = %d, want 0", aws.Int64Value(input.VisibilityTimeout))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled admit did not Release(0)")
+	}
+}
+
 func TestPausedDedicatedLanePreventsReceiveAndDoesNotBlockOtherLane(t *testing.T) {
 	old := config.Configs
 	t.Cleanup(func() { config.Configs = old })

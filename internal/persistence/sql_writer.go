@@ -21,9 +21,12 @@ const (
 const sqlStatementTimeout = 30 * time.Second
 
 const (
-	smsBatchLimit           = 140
-	whatsappBatchLimit      = 70
-	zapCashCoreBatchLimit   = 50
+	smsBatchLimit      = 140
+	whatsappBatchLimit = 70
+	// zapCashCoreBatchLimit is the Redis XREAD/XAUTOCLAIM ceiling per writer
+	// tick. 80 keeps morning WA/RCS drain ahead of ~17/s single-worker lag while
+	// insertCoreAuditBatch still chunks under the 2100-parameter safety cap.
+	zapCashCoreBatchLimit   = 80
 	smsColumnCount          = 13
 	whatsappColumnCount     = 21
 	sqlServerParameterLimit = 2100
@@ -48,7 +51,7 @@ func writeRecords(ctx context.Context, db *gorm.DB, records []Record) error {
 		return writeMarketingSMS(ctx, db, deduped)
 	case MapperMarketingWhatsapp:
 		return writeMarketingWhatsapp(ctx, db, deduped)
-	case MapperZapCashRcsCore, MapperZapCashWhatsappCore, MapperZapCashIvrCore:
+	case MapperZapCashRcsCore, MapperZapCashWhatsappCore, MapperZapCashIvrCore, MapperZapCashPushCore:
 		return writeZapCashCore(ctx, db, deduped)
 	default:
 		return fmt.Errorf("unsupported persistence mapper %q", deduped[0].Mapper)
@@ -75,6 +78,20 @@ func dedupeRecords(records []Record) []Record {
 	return result
 }
 
+// stampZapCashCoreCreatedOn sets Core Input/Output CreatedOn from sealed HitAt
+// (not SQL flush time) so day windows match vendor accept time.
+func stampZapCashCoreCreatedOn(row map[string]interface{}, hitAt time.Time) {
+	if row == nil || hitAt.IsZero() {
+		return
+	}
+	row["CreatedOn"] = hitAt
+}
+
+// StampZapCashCoreCreatedOnForTest exposes CreatedOn=HitAt stamping for tests.
+func StampZapCashCoreCreatedOnForTest(row map[string]interface{}, hitAt time.Time) {
+	stampZapCashCoreCreatedOn(row, hitAt)
+}
+
 func writeZapCashCore(ctx context.Context, db *gorm.DB, records []Record) error {
 	if len(records) > zapCashCoreBatchLimit {
 		return fmt.Errorf("ZapCash Core persistence batch exceeds limit %d", zapCashCoreBatchLimit)
@@ -93,34 +110,57 @@ func writeZapCashCore(ctx context.Context, db *gorm.DB, records []Record) error 
 		if err != nil {
 			return fmt.Errorf("decode input audit: %w", err)
 		}
-		output, err := unmarshalAuditMap(record.OutputJSON)
+		outputs, err := unmarshalAuditMaps(record.OutputJSON)
 		if err != nil {
 			return fmt.Errorf("decode output audit: %w", err)
 		}
-		for _, side := range []struct {
+
+		field := strings.TrimSpace(record.AuditKey)
+		if field == "" {
+			field = strings.TrimSpace(record.EventID)
+		}
+
+		type sideRow struct {
 			table, name string
 			row         map[string]interface{}
-		}{
-			{inputTable, AuditSideInput, input}, {outputTable, AuditSideOutput, output},
-		} {
+		}
+
+		sides := make([]sideRow, 0, 1+len(outputs))
+		if input != nil {
+			sides = append(sides, sideRow{table: inputTable, name: AuditSideInput, row: input})
+		}
+
+		for _, output := range outputs {
+			if output == nil {
+				continue
+			}
+			sides = append(sides, sideRow{table: outputTable, name: AuditSideOutput, row: output})
+		}
+
+		writtenSides := map[string]bool{}
+		if field != "" {
+			// One HGET per claim covers Input+Output; avoid N round-trips per CommId.
+			claim, err := commredis.GetTerminalResult(commredis.RDB, config.Configs.CommIdempotentKey, field)
+			if err != nil {
+				return fmt.Errorf("check Core audit markers for %s: %w", field, err)
+			}
+
+			writtenSides[AuditSideInput] = commredis.AuditSideWritten(claim, AuditSideInput)
+			writtenSides[AuditSideOutput] = commredis.AuditSideWritten(claim, AuditSideOutput)
+		}
+
+		for _, side := range sides {
 			if side.row == nil {
 				continue
 			}
-			field := strings.TrimSpace(record.AuditKey)
-			if field == "" {
-				field = strings.TrimSpace(record.EventID)
-			}
-			if field != "" {
-				written, err := commredis.IsAuditSideWritten(commredis.RDB, config.Configs.CommIdempotentKey, field, side.name)
-				if err != nil {
-					return fmt.Errorf("check Core audit marker %s/%s: %w", field, side.name, err)
-				}
-				if written {
-					continue
-				}
+			if field != "" && writtenSides[side.name] {
+				continue
 			}
 
 			side.row["CommId"] = record.CommID
+			// Async writers insert after send; stamp CreatedOn from sealed HitAt
+			// so Core day windows match vendor accept time, not SQL flush time.
+			stampZapCashCoreCreatedOn(side.row, record.HitAt)
 			rowsByTable[side.table] = append(rowsByTable[side.table], side.row)
 			marksByTable[side.table] = append(marksByTable[side.table], auditMark{field: field, side: side.name})
 		}
@@ -166,6 +206,13 @@ func zapCashCoreTables(mapper string) (inputTable, outputTable string, err error
 			return "", "", err
 		}
 		outputTable, err = approvedTable(config.Configs.IvrOutputTable)
+		return inputTable, outputTable, err
+	case MapperZapCashPushCore:
+		inputTable, err = approvedTable(config.Configs.PushInputAuditTable)
+		if err != nil {
+			return "", "", err
+		}
+		outputTable, err = approvedTable(config.Configs.PushOutputTable)
 		return inputTable, outputTable, err
 	default:
 		return "", "", fmt.Errorf("unsupported zapcash core mapper %q", mapper)
@@ -238,9 +285,10 @@ func executeBatch(parent context.Context, db *gorm.DB, query string, args []inte
 	})
 }
 
-// Core rows are inserted directly (without a per-row transaction) in one
-// multi-VALUES statement per audit table. The async stream record remains
-// pending if the statement fails, so the existing bounded retry/reclaim path applies.
+// Core rows are inserted in multi-VALUES chunks sized by expanded-row parameter
+// count (PUSH fans one stream record into many token outputs). Chunks share one
+// transaction so a mid-batch failure does not leave unmarked partial inserts.
+// The async stream record remains pending if the statement fails.
 func insertCoreAuditBatch(parent context.Context, db *gorm.DB, table string, rows []map[string]interface{}) error {
 	if len(rows) == 0 {
 		return nil
@@ -255,24 +303,58 @@ func insertCoreAuditBatch(parent context.Context, db *gorm.DB, table string, row
 	for column := range columnSet {
 		columns = append(columns, column)
 	}
-
 	sort.Strings(columns)
-	values := make([]string, 0, len(rows))
-	args := make([]interface{}, 0, len(rows)*len(columns))
-	for _, row := range rows {
-		placeholders := make([]string, len(columns))
-		for i, column := range columns {
-			placeholders[i] = "?"
-			args = append(args, row[column])
-		}
 
-		values = append(values, "("+strings.Join(placeholders, ",")+")")
-	}
-
-	query := fmt.Sprintf("INSERT INTO %s (%s) VALUES %s", table, strings.Join(columns, ","), strings.Join(values, ","))
+	chunkSize := coreAuditBatchRowLimit(len(columns))
 	ctx, cancel := context.WithTimeout(parent, sqlStatementTimeout)
 	defer cancel()
-	return db.WithContext(ctx).Exec(query, args...).Error
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < len(rows); start += chunkSize {
+			end := start + chunkSize
+			if end > len(rows) {
+				end = len(rows)
+			}
+
+			chunk := rows[start:end]
+			values := make([]string, 0, len(chunk))
+			args := make([]interface{}, 0, len(chunk)*len(columns))
+			for _, row := range chunk {
+				placeholders := make([]string, len(columns))
+				for i, column := range columns {
+					placeholders[i] = "?"
+					args = append(args, row[column])
+				}
+				values = append(values, "("+strings.Join(placeholders, ",")+")")
+			}
+			query := fmt.Sprintf("INSERT INTO %s (%s) VALUES %s", table, strings.Join(columns, ","), strings.Join(values, ","))
+			if err := tx.Exec(query, args...).Error; err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+}
+
+// coreAuditBatchRowLimit caps rows so each INSERT stays under the 2,100-parameter
+// budget used by Marketing SMS/WhatsApp writers (safe for MySQL Core too when
+// PUSH expands one CommId into many token rows).
+func coreAuditBatchRowLimit(columnCount int) int {
+	if columnCount < 1 {
+		return 1
+	}
+
+	limit := sqlServerParameterLimit / columnCount
+	if limit < 1 {
+		return 1
+	}
+
+	return limit
+}
+
+// CoreAuditBatchRowLimitForTest exposes the insert chunk size for black-box tests.
+func CoreAuditBatchRowLimitForTest(columnCount int) int {
+	return coreAuditBatchRowLimit(columnCount)
 }
 
 // BatchLimit exposes the stable per-mapper read/write ceiling for startup and
@@ -281,7 +363,7 @@ func BatchLimit(mapper string) int64 {
 	switch mapper {
 	case MapperMarketingSMS:
 		return smsBatchLimit
-	case MapperZapCashRcsCore, MapperZapCashWhatsappCore, MapperZapCashIvrCore:
+	case MapperZapCashRcsCore, MapperZapCashWhatsappCore, MapperZapCashIvrCore, MapperZapCashPushCore:
 		return zapCashCoreBatchLimit
 	default:
 		return whatsappBatchLimit
@@ -292,8 +374,10 @@ func BatchParameterCount(mapper string) int {
 	switch mapper {
 	case MapperMarketingSMS:
 		return smsBatchLimit * smsColumnCount
-	case MapperZapCashRcsCore, MapperZapCashWhatsappCore, MapperZapCashIvrCore:
-		return zapCashCoreBatchLimit
+	case MapperZapCashRcsCore, MapperZapCashWhatsappCore, MapperZapCashIvrCore, MapperZapCashPushCore:
+		// Core writers chunk by expanded rows × columns; the record batch ceiling
+		// stays zapCashCoreBatchLimit and each INSERT stays ≤2100 parameters.
+		return sqlServerParameterLimit
 	default:
 		return whatsappBatchLimit * whatsappColumnCount
 	}
