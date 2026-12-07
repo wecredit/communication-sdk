@@ -153,6 +153,26 @@ func campaignDedupValueMatches(rdb *goredis.Client, key, eventID string) bool {
 	return err == nil && strings.TrimSpace(existing) == eventID
 }
 
+// LegacyMarketingClaimField is the bare marketing-{id} field written before
+// claims were scoped by channel. It is returned only when this channel's own
+// campaign dedup key already belongs to the event, so another channel's claim
+// that shared the id is never adopted. Remove after one daily FlushAll cycle
+// past the scoped-key deploy.
+func LegacyMarketingClaimField(rdb *goredis.Client, data sdkModels.CommApiRequestBody) (string, bool) {
+	if !IsMarketingCampaignRequest(data) {
+		return "", false
+	}
+
+	eventID := strings.TrimSpace(data.EventId)
+	if campaignDedupValueMatches(rdb, GenerateMarketingCampaignDedupKey(data), eventID) ||
+		(SkipsWeCreditWhatsappMobileDayCap(data) &&
+			campaignDedupValueMatches(rdb, GenerateWhatsappProcessDedupKey(data.ProcessName, data.Mobile), eventID)) {
+		return eventID, true
+	}
+
+	return "", false
+}
+
 // GenerateRedisKey creates the legacy Redis field: mobile_CHANNEL_stageInt.
 // Prefer GenerateRedisKeyForRequest for new call sites.
 func GenerateRedisKey(mobile, channel string, stage float64) string {
@@ -162,13 +182,21 @@ func GenerateRedisKey(mobile, channel string, stage float64) string {
 // GenerateRedisKeyForRequest builds the Redis idempotency field for a send attempt.
 //
 // Priority:
-//  1. EventId (marketing dispatch durable identity) — unique per CommMarketingInput row
+//  1. EventId (durable send identity); marketing-{id} adds _CHANNEL
 //  2. TemplateReference + process + mobile — template-keyed sends without EventId
 //  3. Legacy mobile_CHANNEL_stageInt — ZapCash / CreditSea nurture journeys
+//
+// marketing-{id} is the row Id of a per-channel input table (CommMarketingInput,
+// CommWhatsappMarketingInput) with its own IDENTITY sequence, so the same id can
+// name an SMS row and a WhatsApp row on the same day.
 //
 // CommId is intentionally not used here: it follows WC-<CLIENT>-UUID-ts like other lenders.
 func GenerateRedisKeyForRequest(data sdkModels.CommApiRequestBody) string {
 	if id := strings.TrimSpace(data.EventId); id != "" {
+		channel := strings.ToUpper(strings.TrimSpace(data.Channel))
+		if IsMarketingCampaignRequest(data) && channel != "" {
+			return id + "_" + channel
+		}
 		return id
 	}
 	if ref := strings.TrimSpace(data.TemplateReference); ref != "" {
