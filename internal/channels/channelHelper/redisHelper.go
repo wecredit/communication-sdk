@@ -153,6 +153,26 @@ func campaignDedupValueMatches(rdb *goredis.Client, key, eventID string) bool {
 	return err == nil && strings.TrimSpace(existing) == eventID
 }
 
+// LegacyMarketingClaimField is the bare marketing-{id} field written before
+// claims were scoped by channel. It is returned only when this channel's own
+// campaign dedup key already belongs to the event, so another channel's claim
+// that shared the id is never adopted. Remove after one daily FlushAll cycle
+// past the scoped-key deploy.
+func LegacyMarketingClaimField(rdb *goredis.Client, data sdkModels.CommApiRequestBody) (string, bool) {
+	if !IsMarketingCampaignRequest(data) {
+		return "", false
+	}
+
+	eventID := strings.TrimSpace(data.EventId)
+	if campaignDedupValueMatches(rdb, GenerateMarketingCampaignDedupKey(data), eventID) ||
+		(SkipsWeCreditWhatsappMobileDayCap(data) &&
+			campaignDedupValueMatches(rdb, GenerateWhatsappProcessDedupKey(data.ProcessName, data.Mobile), eventID)) {
+		return eventID, true
+	}
+
+	return "", false
+}
+
 // GenerateRedisKey creates the legacy Redis field: mobile_CHANNEL_stageInt.
 // Prefer GenerateRedisKeyForRequest for new call sites.
 func GenerateRedisKey(mobile, channel string, stage float64) string {
