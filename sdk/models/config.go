@@ -202,9 +202,12 @@ type Config struct {
 	// Sinch Whatsapp CreditSea  Variables
 	CreditSeaSinchWhatsappUsername string `envconfig:"SINCH_CREDITSEA_API_USERNAME"`
 	CreditSeaSinchWhatsappPassword string `envconfig:"SINCH_CREDITSEA_API_PASSWORD"`
+
 	// TrustFin marketing WhatsApp (never falls back to WeCredit Sinch credentials).
-	TrustfinSinchWhatsappUsername string `envconfig:"SINCH_TRUSTFIN_API_USERNAME"`
-	TrustfinSinchWhatsappPassword string `envconfig:"SINCH_TRUSTFIN_API_PASSWORD"`
+	TrustfinSinchWhatsappGrantType string `envconfig:"SINCH_TRUSTFIN_API_GRANT_TYPE"`
+	TrustfinSinchWhatsappClientId  string `envconfig:"SINCH_TRUSTFIN_API_CLIENT_ID"`
+	TrustfinSinchWhatsappUsername  string `envconfig:"SINCH_TRUSTFIN_API_USERNAME"`
+	TrustfinSinchWhatsappPassword  string `envconfig:"SINCH_TRUSTFIN_API_PASSWORD"`
 
 	// Times API Details
 	TimesWpApiUrl   string `envconfig:"TIMES_WP_API_URL"`
