@@ -129,9 +129,29 @@ var defaultRuntime = &Runtime{
 	ownedClientCounts: make(map[string]int),
 }
 
+// writeAffinityFamily groups lease contention families. WeCredit and Trustfin
+// share Marketing SQL Server writers; ZapCash Core stays opposite.
+func writeAffinityFamily(client string) string {
+	switch strings.ToLower(strings.TrimSpace(client)) {
+	case "wecredit", "trustfin":
+		return "wecredit"
+	case "zapcash":
+		return "zapcash"
+	default:
+		return strings.ToLower(strings.TrimSpace(client))
+	}
+}
+
+// WriteAffinityFamilyForTest exposes Marketing vs ZapCash lease grouping.
+func WriteAffinityFamilyForTest(client string) string {
+	return writeAffinityFamily(client)
+}
+
 // preferredWriteClientAffinity picks a stable client preference from hostname so
 // two ECS tasks tend to split Marketing vs ZapCash writer leases instead of one
 // task owning every lane (observed 2 Dec: one host held zap WA+RCS + wc WA).
+// Trustfin WhatsApp is Marketing-family (same as WeCredit), so a Marketing-
+// preferring task takes trustfin:whatsapp without cross-client deferral.
 func preferredWriteClientAffinity() string {
 	host, err := os.Hostname()
 	if err != nil || strings.TrimSpace(host) == "" {
@@ -277,7 +297,7 @@ func (r *Runtime) runLeaseContender(stream, lane, mapper string) {
 	ticker := time.NewTicker(writerLeaseRetry)
 	defer ticker.Stop()
 	preferClient := preferredWriteClientAffinity()
-	laneClient := strings.SplitN(lane, ":", 2)[0]
+	laneClient := writeAffinityFamily(strings.SplitN(lane, ":", 2)[0])
 	nextCrossClientTry := time.Time{}
 
 	for {
