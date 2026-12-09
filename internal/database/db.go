@@ -173,13 +173,6 @@ func connectMarketingDB(config models.Config) error {
 	}
 	DBMarketing = db
 	utils.Info("Database connection established for Marketing DB.")
-
-	if strings.TrimSpace(config.DbNameTrustfinMarketing) != "" {
-		if err := connectTrustfinMarketingDB(config); err != nil {
-			return err
-		}
-	}
-
 	return nil
 }
 
@@ -267,7 +260,11 @@ func ConnectDB(dbType string, config models.Config) error {
 		}
 		return nil
 	case Marketing:
-		return connectMarketingDB(config)
+		if err := connectMarketingDB(config); err != nil {
+			return err
+		}
+
+		return connectTrustfinMarketingDB(config)
 	default:
 		return fmt.Errorf("invalid database type: %s", dbType)
 	}
