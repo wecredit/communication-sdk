@@ -59,6 +59,7 @@ type Config struct {
 	CommWhatsappMarketingOutputTable string `envconfig:"COMM_WHATSAPP_MARKETING_OUTPUT_TABLE_NAME" default:"dbo.CommWhatsappMarketingOutput"`
 
 	// TrustFin Marketing SQL Server (isolated from WeCredit Marketing).
+	// When DbNameTrustfinMarketing is set, server/user/password are required (no WC fallback).
 	DbServerTrustfinMarketing   string `envconfig:"DB_SERVER_TRUSTFIN_MARKETING"`
 	DbPortTrustfinMarketing     string `envconfig:"DB_PORT_TRUSTFIN_MARKETING"`
 	DbUserTrustfinMarketing     string `envconfig:"DB_USER_TRUSTFIN_MARKETING"`

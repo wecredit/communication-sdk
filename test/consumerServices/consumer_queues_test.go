@@ -154,6 +154,34 @@ func TestQueueLaneRejectsClientTrustfinIsolation(t *testing.T) {
 	}
 }
 
+func TestQueueClientMismatchDoesNotStampPayloadClientClaim(t *testing.T) {
+	// Blank Client scopes to wecredit — writing Redis on mismatch would poison
+	// the real WeCredit claim for the same marketing Id.
+	write, key := services.QueueClientMismatchRedisActionForTest(sdkModels.CommApiRequestBody{
+		Client:  "",
+		Channel: "whatsapp",
+		EventId: "marketing-42",
+	})
+	if write {
+		t.Fatal("mismatch path must not write Redis for blank→wecredit payload client")
+	}
+	if key != "marketing-42_wecredit_whatsapp" {
+		t.Fatalf("documented poison key = %q", key)
+	}
+
+	write, key = services.QueueClientMismatchRedisActionForTest(sdkModels.CommApiRequestBody{
+		Client:  "wecredit",
+		Channel: "whatsapp",
+		EventId: "marketing-42",
+	})
+	if write {
+		t.Fatal("mismatch path must not write Redis for WeCredit payload on Trustfin queue")
+	}
+	if key != "marketing-42_wecredit_whatsapp" {
+		t.Fatalf("WeCredit poison key = %q", key)
+	}
+}
+
 func TestValidateConsumerQueueURLsRejectsTrustfinCollisions(t *testing.T) {
 	prev := config.Configs
 	t.Cleanup(func() { config.Configs = prev })
@@ -194,6 +222,12 @@ func TestValidateConsumerQueueURLsRejectsSharedEqualsChannel(t *testing.T) {
 	}
 
 	config.Configs.AwsZapCashRcsQueueUrl = "https://sqs.example/zapcash-rcs"
+	config.Configs.AwsTrustfinWhatsappQueueUrl = shared
+	if err := services.ValidateConsumerQueueURLs(); err == nil {
+		t.Fatal("accepted AWS_TRUSTFIN_WHATSAPP_QUEUE_URL equal to AWS_ZAPCASH_QUEUE_URL")
+	}
+
+	config.Configs.AwsTrustfinWhatsappQueueUrl = "https://sqs.example/trustfin-wa"
 	if err := services.ValidateConsumerQueueURLs(); err != nil {
 		t.Fatalf("rejected distinct shared vs channel URLs: %v", err)
 	}

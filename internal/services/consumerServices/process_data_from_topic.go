@@ -347,9 +347,10 @@ func ValidateConsumerQueueURLs() error {
 		}
 	}
 
-	// Shared ZapCash must also differ from each per-channel URL: equal values
-	// dedupe to one poller and queuePersistenceLane assigns that channel's
-	// admission lane, so high_water on WA/RCS/IVR/PUSH would block mixed traffic.
+	// Dedicated consumer URLs must be pairwise unique. Equal ZapCash shared vs
+	// per-channel values dedupe to one poller and queuePersistenceLane assigns
+	// that channel's admission lane (high_water on WA/RCS/IVR/PUSH would block
+	// mixed traffic). Trustfin WA must also stay distinct from those ZapCash URLs.
 	channelURLs := []struct {
 		envName string
 		url     string
@@ -359,6 +360,7 @@ func ValidateConsumerQueueURLs() error {
 		{"AWS_ZAPCASH_RCS_QUEUE_URL", config.Configs.AwsZapCashRcsQueueUrl},
 		{"AWS_ZAPCASH_IVR_QUEUE_URL", config.Configs.AwsZapCashIvrQueueUrl},
 		{"AWS_ZAPCASH_PUSH_QUEUE_URL", config.Configs.AwsZapCashPushQueueUrl},
+		{"AWS_TRUSTFIN_WHATSAPP_QUEUE_URL", config.Configs.AwsTrustfinWhatsappQueueUrl},
 	}
 
 	seen := make(map[string]string)
@@ -688,6 +690,42 @@ func QueuePersistenceLaneForTest(queueURL string) (string, string) {
 func QueueLaneRejectsClient(queueURL, client string) bool {
 	laneClient, _ := queuePersistenceLane(queueURL)
 	return laneClient != "" && !strings.EqualFold(strings.TrimSpace(client), laneClient)
+}
+
+// queueClientMismatchRedisAction reports whether a queue-client mismatch may
+// terminal a Redis claim for the payload client. Always false: GenerateRedisKeyForRequest
+// scopes blank Client to wecredit, so writing "queue client mismatch" would poison
+// marketing-{id}_wecredit_{channel} and suppress the real WeCredit send until FlushAll.
+// The returned key is diagnostic only (the field that would have been poisoned).
+func queueClientMismatchRedisAction(data sdkModels.CommApiRequestBody) (write bool, diagnosticKey string) {
+	return false, channelHelper.GenerateRedisKeyForRequest(data)
+}
+
+// QueueClientMismatchRedisActionForTest exposes queueClientMismatchRedisAction.
+func QueueClientMismatchRedisActionForTest(data sdkModels.CommApiRequestBody) (write bool, diagnosticKey string) {
+	return queueClientMismatchRedisAction(data)
+}
+
+// refuseQueueClientMismatch deletes a mismatched SQS message without touching Redis
+// claims derived from the payload Client (cross-client claim poisoning).
+func refuseQueueClientMismatch(ctx context.Context, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, data sdkModels.CommApiRequestBody) (bool, bool) {
+	laneClient, _ := queuePersistenceLane(queueURL)
+	writeRedis, poisonKey := queueClientMismatchRedisAction(data)
+	utils.Error(fmt.Errorf(
+		"[Client:%s CommId:%s Channel:%s] queue lane expects client %q but payload client is %q; refusing send (redis_write=%v poison_key=%s)",
+		data.Client, data.CommId, data.Channel, laneClient, data.Client, writeRedis, poisonKey,
+	))
+
+	releaseZapCashClaimIfUnsent(data, queueURL, false)
+	if writeRedis {
+		_ = channelHelper.UpdateRedisErrorMessage(data, "queue client mismatch")
+	}
+	deleted, err := deleteMessage(ctx, sqsClient, queueURL, msg, data)
+	if !deleted {
+		utils.Error(fmt.Errorf("failed to delete queue client mismatch message: %v", err))
+	}
+
+	return true, deleted
 }
 
 // EnsureAsyncAdmissionOrDeferForTest exposes ensureAsyncAdmissionOrDefer for tests.
@@ -1168,20 +1206,7 @@ func processMessage(ctx context.Context, sqsClient *sqs.SQS, queueURL string, ms
 	data := msgWrapper.Payload
 
 	if QueueLaneRejectsClient(queueURL, data.Client) {
-		laneClient, _ := queuePersistenceLane(queueURL)
-		utils.Error(fmt.Errorf(
-			"[Client:%s CommId:%s Channel:%s] queue lane expects client %q but payload client is %q; refusing send",
-			data.Client, data.CommId, data.Channel, laneClient, data.Client,
-		))
-
-		releaseZapCashClaimIfUnsent(data, queueURL, false)
-		_ = channelHelper.UpdateRedisErrorMessage(data, "queue client mismatch")
-		deleted, err := deleteMessage(ctx, sqsClient, queueURL, msg, data)
-		if !deleted {
-			utils.Error(fmt.Errorf("failed to delete queue client mismatch message: %v", err))
-		}
-
-		return true, deleted
+		return refuseQueueClientMismatch(ctx, sqsClient, queueURL, msg, data)
 	}
 
 	// redis check : mobile_channel already exists. no api hit. upsert query.  redis key : mobile_channel -> sinch_responseid -> database insert.
@@ -3139,6 +3164,11 @@ func isMarketingWPDispatch(data sdkModels.CommApiRequestBody) bool {
 	return strings.EqualFold(strings.TrimSpace(data.Source), "marketing") && data.SourceRowId != 0
 }
 
+// ClaimOrSkipMarketingDispatchForTest exposes claimOrSkipMarketingDispatch.
+func ClaimOrSkipMarketingDispatchForTest(data sdkModels.CommApiRequestBody) (skipSend, campaignDuplicate bool, redisTxn, redisErr string, err error) {
+	return claimOrSkipMarketingDispatch(data)
+}
+
 func claimOrSkipMarketingDispatch(data sdkModels.CommApiRequestBody) (skipSend, campaignDuplicate bool, redisTxn, redisErr string, err error) {
 	redisKey := channelHelper.GenerateRedisKeyForRequest(data)
 	exists, txn, errMsg, err := redis.GetMobileDataFromRedis(config.Configs.CommIdempotentKey, redisKey, redis.RDB)
@@ -3146,17 +3176,31 @@ func claimOrSkipMarketingDispatch(data sdkModels.CommApiRequestBody) (skipSend, 
 		return false, false, "", "", err
 	}
 
-	// A send finished before client+channel-scoped keys may live under bare
-	// marketing-{id} or marketing-{id}_{CHANNEL} (WeCredit only).
+	// Pre-scoping WeCredit claims may live under bare marketing-{id} or
+	// marketing-{id}_{CHANNEL}. Any legacy existence — including a blank
+	// in-flight claim — must skip/reclaim like the scoped path; ignoring a
+	// non-terminal legacy field lets a new client-scoped claim double-send.
 	if !exists {
 		for _, legacyField := range channelHelper.LegacyMarketingClaimFields(redis.RDB, data) {
 			legacyExists, legacyTxn, legacyErr, getErr := redis.GetMobileDataFromRedis(config.Configs.CommIdempotentKey, legacyField, redis.RDB)
 			if getErr != nil {
 				return false, false, "", "", getErr
 			}
-			if legacyExists && (strings.TrimSpace(legacyTxn) != "" || strings.TrimSpace(legacyErr) != "") {
-				return true, false, legacyTxn, legacyErr, nil
+
+			if !legacyExists {
+				continue
 			}
+
+			legacyErrLower := strings.ToLower(strings.TrimSpace(legacyErr))
+			if strings.TrimSpace(legacyTxn) == "" && strings.Contains(legacyErrLower, "shouldhitvendor is off") && channelHelper.ShouldHitVendor(data.Client, data.Channel) {
+				if relErr := redis.ReleaseMobileChannelHashField(redis.RDB, config.Configs.CommIdempotentKey, legacyField); relErr != nil {
+					return false, false, "", "", relErr
+				}
+				utils.Info(fmt.Sprintf("Reclaimed stale shouldHitVendor legacy redis block for EventId=%s field=%s (previous: %s)", data.EventId, legacyField, legacyErr))
+				continue
+			}
+
+			return true, false, legacyTxn, legacyErr, nil
 		}
 	}
 

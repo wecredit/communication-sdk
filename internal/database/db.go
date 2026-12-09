@@ -176,8 +176,34 @@ func connectMarketingDB(config models.Config) error {
 	return nil
 }
 
+// TrustfinMarketingConnParams returns dedicated Trustfin Marketing connection
+// fields when DB_NAME_TRUSTFIN_MARKETING is set. Empty name → skip (ok, blank).
+// Missing server/user/password fails closed — no WeCredit Marketing/Analytical fallback.
+func TrustfinMarketingConnParams(config models.Config) (server, port, user, password, name string, err error) {
+	name = strings.TrimSpace(config.DbNameTrustfinMarketing)
+	if name == "" {
+		return "", "", "", "", "", nil
+	}
+	server = strings.TrimSpace(config.DbServerTrustfinMarketing)
+	user = strings.TrimSpace(config.DbUserTrustfinMarketing)
+	password = strings.TrimSpace(config.DbPasswordTrustfinMarketing)
+	if server == "" || user == "" || password == "" {
+		return "", "", "", "", "", fmt.Errorf("DB_NAME_TRUSTFIN_MARKETING is set; require DB_SERVER_TRUSTFIN_MARKETING, DB_USER_TRUSTFIN_MARKETING, and DB_PASSWORD_TRUSTFIN_MARKETING (no WeCredit Marketing credential fallback)")
+	}
+	port = strings.TrimSpace(config.DbPortTrustfinMarketing)
+	if port == "" {
+		port = "1433"
+	}
+	return server, port, user, password, name, nil
+}
+
 func connectTrustfinMarketingDB(config models.Config) error {
-	if strings.TrimSpace(config.DbNameTrustfinMarketing) == "" {
+	server, port, user, password, name, err := TrustfinMarketingConnParams(config)
+	if err != nil {
+		return err
+	}
+
+	if name == "" {
 		utils.Info("TrustFin Marketing DB name not set, skipping TrustFin Marketing SQL Server connection.")
 		return nil
 	}
@@ -186,42 +212,7 @@ func connectTrustfinMarketingDB(config models.Config) error {
 		return nil
 	}
 
-	server := strings.TrimSpace(config.DbServerTrustfinMarketing)
-	if server == "" {
-		server = strings.TrimSpace(config.DbServerMarketing)
-	}
-	if server == "" {
-		server = config.DbServerAnalytical
-	}
-
-	port := strings.TrimSpace(config.DbPortTrustfinMarketing)
-	if port == "" {
-		port = strings.TrimSpace(config.DbPortMarketing)
-	}
-	if port == "" {
-		port = config.DbPortAnalytical
-	}
-	if port == "" {
-		port = "1433"
-	}
-
-	user := strings.TrimSpace(config.DbUserTrustfinMarketing)
-	if user == "" {
-		user = strings.TrimSpace(config.DbUserMarketing)
-	}
-	if user == "" {
-		user = config.DbUserAnalytical
-	}
-
-	password := strings.TrimSpace(config.DbPasswordTrustfinMarketing)
-	if password == "" {
-		password = strings.TrimSpace(config.DbPasswordMarketing)
-	}
-	if password == "" {
-		password = config.DbPasswordAnalytical
-	}
-
-	dsn := GetDSN(user, password, server, port, config.DbNameTrustfinMarketing)
+	dsn := GetDSN(user, password, server, port, name)
 	db, err := gorm.Open(sqlserver.Open(dsn), &gorm.Config{})
 	if err != nil {
 		return fmt.Errorf("failed to connect to TrustFin Marketing DB: %w", err)
