@@ -1,0 +1,25 @@
+package config_test
+
+import (
+	"testing"
+
+	"github.com/wecredit/communication-sdk/config"
+	"github.com/wecredit/communication-sdk/sdk/variables"
+)
+
+func TestWhatsappMarketingOutputTableForClient(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
+
+	config.Configs.CommWhatsappMarketingOutputTable = "dbo.CommWhatsappMarketingOutput"
+
+	if got := config.WhatsappMarketingOutputTableForClient("wecredit"); got != "dbo.CommWhatsappMarketingOutput" {
+		t.Fatalf("wecredit table = %q", got)
+	}
+	if got := config.WhatsappMarketingOutputTableForClient("trustfin"); got != variables.TrustfinCommWhatsappMarketingOutputTable {
+		t.Fatalf("trustfin table = %q", got)
+	}
+	if got := config.WhatsappMarketingOutputTableForClient(" TrustFin "); got != variables.TrustfinCommWhatsappMarketingOutputTable {
+		t.Fatalf("trimmed trustfin table = %q", got)
+	}
+}

@@ -1882,7 +1882,7 @@ func handleMarketingWhatsapp(ctx context.Context, data sdkModels.CommApiRequestB
 						return fmt.Errorf("marketing database unavailable for client %s", payload.Client)
 					}
 					return database.InsertData(
-						config.Configs.CommWhatsappMarketingOutputTable,
+						config.WhatsappMarketingOutputTableForClient(payload.Client),
 						marketingDB,
 						MapMarketingWhatsappOutput(payload, output),
 					)
@@ -1901,7 +1901,7 @@ func handleMarketingWhatsapp(ctx context.Context, data sdkModels.CommApiRequestB
 			}
 			return database.CommWhatsappMarketingOutputExists(
 				marketingDB,
-				config.Configs.CommWhatsappMarketingOutputTable,
+				config.WhatsappMarketingOutputTableForClient(data.Client),
 				sourceRowId,
 			)
 		},

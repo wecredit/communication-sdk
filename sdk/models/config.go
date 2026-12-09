@@ -55,6 +55,7 @@ type Config struct {
 	// WeCredit WhatsApp marketing tables (Marketing SQL Server). Marketing WA also
 	// dual-writes MySQL SdkWhatsappInputTable + WhatsappOutputTable (SMS parity).
 	// Lender WhatsApp continues to use MySQL WhatsappOutputTable only.
+	// WeCredit WhatsApp marketing tables. Trustfin WA Output uses fixed TrustfinComm* names.
 	CommWhatsappMarketingInputTable  string `envconfig:"COMM_WHATSAPP_MARKETING_INPUT_TABLE_NAME" default:"dbo.CommWhatsappMarketingInput"`
 	CommWhatsappMarketingOutputTable string `envconfig:"COMM_WHATSAPP_MARKETING_OUTPUT_TABLE_NAME" default:"dbo.CommWhatsappMarketingOutput"`
 

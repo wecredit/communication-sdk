@@ -24,6 +24,21 @@ import (
 
 var Configs models.Config
 
+// WhatsappMarketingOutputTableForClient returns the Marketing WA Output table for client.
+// Trustfin uses fixed TrustfinComm* names; WeCredit uses COMM_WHATSAPP_MARKETING_OUTPUT_TABLE_NAME.
+func WhatsappMarketingOutputTableForClient(client string) string {
+	if strings.EqualFold(strings.TrimSpace(client), variables.TrustFin) {
+		return variables.TrustfinCommWhatsappMarketingOutputTable
+	}
+
+	table := strings.TrimSpace(Configs.CommWhatsappMarketingOutputTable)
+	if table != "" {
+		return table
+	}
+	
+	return "dbo.CommWhatsappMarketingOutput"
+}
+
 func LoadConfigs() error {
 	if err := LoadEnvironmentConfigs(); err != nil {
 		return err
