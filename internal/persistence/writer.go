@@ -41,7 +41,10 @@ var writeRecordsAttempt = func(ctx context.Context, records []Record) error {
 		return writeRecords(ctx, database.DBZapCashV1, records)
 	}
 
-	return writeRecords(ctx, database.DBMarketing, records)
+	if len(records) == 0 {
+		return nil
+	}
+	return writeRecords(ctx, database.MarketingDBForClient(records[0].Client), records)
 }
 
 func SetWriteRecordsAttemptForTest(attempt func(context.Context, []Record) error, retryBase time.Duration) func() {
@@ -164,9 +167,12 @@ func Start(ctx context.Context) error {
 	if runtime.redis == nil {
 		return fmt.Errorf("async persistence configured but Redis is unavailable")
 	}
-	needsMarketing, needsCore := asyncLaneDatabaseNeeds()
+	needsMarketing, needsTrustfinMarketing, needsCore := asyncLaneDatabaseNeeds()
 	if needsMarketing && database.DBMarketing == nil {
 		return fmt.Errorf("async persistence configured but Marketing database is unavailable")
+	}
+	if needsTrustfinMarketing && database.DBTrustfinMarketing == nil {
+		return fmt.Errorf("async persistence configured but TrustFin Marketing database is unavailable")
 	}
 	if needsCore && database.DBZapCashV1 == nil {
 		return fmt.Errorf("async persistence configured but ZapCash Core database is unavailable")
@@ -778,7 +784,7 @@ func businessIdentity(record Record) string {
 }
 
 // asyncLaneDatabaseNeeds reports which SQL pools enabled async lanes require.
-func asyncLaneDatabaseNeeds() (needsMarketing, needsCore bool) {
+func asyncLaneDatabaseNeeds() (needsMarketing, needsTrustfinMarketing, needsCore bool) {
 	for key := range supportedChannels {
 		parts := strings.SplitN(key, ":", 2)
 		if len(parts) != 2 || !AsyncEnabled(parts[0], parts[1]) {
@@ -789,10 +795,14 @@ func asyncLaneDatabaseNeeds() (needsMarketing, needsCore bool) {
 			needsCore = true
 			continue
 		}
+		if strings.EqualFold(parts[0], "trustfin") {
+			needsTrustfinMarketing = true
+			continue
+		}
 		needsMarketing = true
 	}
 
-	return needsMarketing, needsCore
+	return needsMarketing, needsTrustfinMarketing, needsCore
 }
 
 func businessLockKey(lane string, record Record) string {

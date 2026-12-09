@@ -31,20 +31,22 @@ func ConfigureAuditInsertSlots(maxOpen int) {
 var (
 	commInputOutputWriteWeCredit string
 	commInputOutputWriteZapCash  string
+	commInputOutputWriteTrustfin string
 	zapCashV1InputOutputWrite    string
 )
 
 // SetChannelAuditFlags stores the Input/Output write toggles. config calls this
 // at startup so this package does not import config.
-func SetChannelAuditFlags(weCreditFlag, zapCashFlag, v1Flag string) {
+func SetChannelAuditFlags(weCreditFlag, zapCashFlag, trustfinFlag, v1Flag string) {
 	commInputOutputWriteWeCredit = weCreditFlag
 	commInputOutputWriteZapCash = zapCashFlag
+	commInputOutputWriteTrustfin = trustfinFlag
 	zapCashV1InputOutputWrite = v1Flag
 }
 
 // ChannelAuditFlags returns the Input/Output write toggles currently in effect.
-func ChannelAuditFlags() (weCreditFlag, zapCashFlag, v1Flag string) {
-	return commInputOutputWriteWeCredit, commInputOutputWriteZapCash, zapCashV1InputOutputWrite
+func ChannelAuditFlags() (weCreditFlag, zapCashFlag, trustfinFlag, v1Flag string) {
+	return commInputOutputWriteWeCredit, commInputOutputWriteZapCash, commInputOutputWriteTrustfin, zapCashV1InputOutputWrite
 }
 
 // AuditInsertSlotCap is the in-flight audit insert limit.
@@ -68,6 +70,8 @@ func CommWriteEnabled(client, weCreditFlag, zapCashFlag string) bool {
 		return !flagIsFalse(weCreditFlag)
 	case variables.ZapCash:
 		return !flagIsFalse(zapCashFlag)
+	case variables.TrustFin:
+		return !flagIsFalse(commInputOutputWriteTrustfin)
 	default:
 		return true
 	}

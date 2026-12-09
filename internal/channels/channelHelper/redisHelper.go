@@ -40,7 +40,7 @@ func GenerateMarketingCampaignDedupKey(data sdkModels.CommApiRequestBody) string
 	client := strings.ToLower(strings.TrimSpace(data.Client))
 	channel := strings.ToUpper(strings.TrimSpace(data.Channel))
 
-	if client == "wecredit" && channel == "WHATSAPP" {
+	if (client == "wecredit" || client == "trustfin") && channel == "WHATSAPP" {
 		return fmt.Sprintf("%s_%s_%s", client, strings.ToLower(channel), mobile)
 	}
 
@@ -54,20 +54,31 @@ func GenerateMarketingCampaignDedupKey(data sdkModels.CommApiRequestBody) string
 	return key
 }
 
-// GenerateWhatsappProcessDedupKey is the flagged WeCredit WhatsApp key
-// wecredit_whatsapp_{process}_{mobile}. The 1 AM IST FlushAll deletes every key,
+// GenerateWhatsappProcessDedupKey is the flagged marketing WhatsApp key
+// {client}_whatsapp_{process}_{mobile}. The 1 AM IST FlushAll deletes every key,
 // including this shape, so the claim sets no TTL.
-func GenerateWhatsappProcessDedupKey(process, mobile string) string {
-	return fmt.Sprintf("wecredit_whatsapp_%s_%s",
+func GenerateWhatsappProcessDedupKey(client, process, mobile string) string {
+	client = strings.ToLower(strings.TrimSpace(client))
+	if client == "" {
+		client = "wecredit"
+	}
+	return fmt.Sprintf("%s_whatsapp_%s_%s",
+		client,
 		strings.ToLower(strings.TrimSpace(process)),
 		strings.TrimSpace(mobile))
 }
 
+// SkipsMarketingWhatsappMobileDayCap is true for a WeCredit or TrustFin WhatsApp follow-up (IsFollowUpMessage = 1).
+func SkipsMarketingWhatsappMobileDayCap(data sdkModels.CommApiRequestBody) bool {
+	client := strings.ToLower(strings.TrimSpace(data.Client))
+	return data.IsFollowUpMessage == 1 &&
+		strings.EqualFold(strings.TrimSpace(data.Channel), "WHATSAPP") &&
+		(client == "wecredit" || client == "trustfin")
+}
+
 // SkipsWeCreditWhatsappMobileDayCap is true for a WeCredit WhatsApp follow-up (IsFollowUpMessage = 1).
 func SkipsWeCreditWhatsappMobileDayCap(data sdkModels.CommApiRequestBody) bool {
-	return data.IsFollowUpMessage == 1 &&
-		strings.EqualFold(strings.TrimSpace(data.Client), "wecredit") &&
-		strings.EqualFold(strings.TrimSpace(data.Channel), "WHATSAPP")
+	return SkipsMarketingWhatsappMobileDayCap(data)
 }
 
 // CampaignDuplicateMessage is the terminal duplicate text for a marketing send.
@@ -85,7 +96,7 @@ func CampaignDuplicateMessage(data sdkModels.CommApiRequestBody) string {
 		return fmt.Sprintf("whatsapp already sent for this process %s mobile %s", process, strings.TrimSpace(data.Mobile))
 	}
 
-	if client == "wecredit" && channel == "WHATSAPP" {
+	if (client == "wecredit" || client == "trustfin") && channel == "WHATSAPP" {
 		return fmt.Sprintf("whatsapp already sent today for mobile %s", strings.TrimSpace(data.Mobile))
 
 	}
@@ -110,7 +121,7 @@ func ClaimFlaggedWeCreditWhatsapp(rdb *goredis.Client, data sdkModels.CommApiReq
 	}
 
 	eventID := strings.TrimSpace(data.EventId)
-	processKey := GenerateWhatsappProcessDedupKey(data.ProcessName, data.Mobile)
+	processKey := GenerateWhatsappProcessDedupKey(data.Client, data.ProcessName, data.Mobile)
 	owned, err := redis.ClaimMarketingCampaignDedupKey(rdb, processKey, eventID)
 	if err != nil {
 		return FlaggedWhatsappClaim{}, err
@@ -140,7 +151,7 @@ func ClaimFlaggedWeCreditWhatsapp(rdb *goredis.Client, data sdkModels.CommApiReq
 // A mobile key owned by another sender is left in place.
 func ReleaseFlaggedWeCreditWhatsapp(rdb *goredis.Client, data sdkModels.CommApiRequestBody) {
 	eventID := strings.TrimSpace(data.EventId)
-	_ = redis.ReleaseMarketingCampaignDedupKeyIfValue(rdb, GenerateWhatsappProcessDedupKey(data.ProcessName, data.Mobile), eventID)
+	_ = redis.ReleaseMarketingCampaignDedupKeyIfValue(rdb, GenerateWhatsappProcessDedupKey(data.Client, data.ProcessName, data.Mobile), eventID)
 	_ = redis.ReleaseMarketingCampaignDedupKeyIfValue(rdb, GenerateMarketingCampaignDedupKey(data), eventID)
 }
 
@@ -153,24 +164,54 @@ func campaignDedupValueMatches(rdb *goredis.Client, key, eventID string) bool {
 	return err == nil && strings.TrimSpace(existing) == eventID
 }
 
-// LegacyMarketingClaimField is the bare marketing-{id} field written before
-// claims were scoped by channel. It is returned only when this channel's own
-// campaign dedup key already belongs to the event, so another channel's claim
-// that shared the id is never adopted. Remove after one daily FlushAll cycle
-// past the scoped-key deploy.
-func LegacyMarketingClaimField(rdb *goredis.Client, data sdkModels.CommApiRequestBody) (string, bool) {
+// LegacyMarketingClaimFields returns older CommIdempotentKey fields that may
+// hold a terminal for this marketing send before client+channel scoping:
+// bare marketing-{id}, then marketing-{id}_{CHANNEL} (uppercase channel, as
+// written by the prior channel-only deploy).
+//
+// Only WeCredit wrote those shapes in production. Trustfin (and any new client)
+// starts on marketing-{id}_{client}_{channel} (lowercase), so adopting a
+// bare/channel-only field would risk cross-client collisions on the same input
+// Id. Returned only when this request's own campaign dedup key already belongs
+// to the event. Remove after one daily FlushAll cycle past the client-scoped deploy.
+func LegacyMarketingClaimFields(rdb *goredis.Client, data sdkModels.CommApiRequestBody) []string {
 	if !IsMarketingCampaignRequest(data) {
-		return "", false
+		return nil
+	}
+
+	client := strings.ToLower(strings.TrimSpace(data.Client))
+	if client == "" {
+		client = "wecredit"
+	}
+
+	if client != "wecredit" {
+		return nil
 	}
 
 	eventID := strings.TrimSpace(data.EventId)
-	if campaignDedupValueMatches(rdb, GenerateMarketingCampaignDedupKey(data), eventID) ||
+	ownsDedup := campaignDedupValueMatches(rdb, GenerateMarketingCampaignDedupKey(data), eventID) ||
 		(SkipsWeCreditWhatsappMobileDayCap(data) &&
-			campaignDedupValueMatches(rdb, GenerateWhatsappProcessDedupKey(data.ProcessName, data.Mobile), eventID)) {
-		return eventID, true
+			campaignDedupValueMatches(rdb, GenerateWhatsappProcessDedupKey(data.Client, data.ProcessName, data.Mobile), eventID))
+	if !ownsDedup {
+		return nil
 	}
 
-	return "", false
+	fields := []string{eventID}
+	if channel := strings.ToUpper(strings.TrimSpace(data.Channel)); channel != "" {
+		fields = append(fields, eventID+"_"+channel)
+	}
+
+	return fields
+}
+
+// LegacyMarketingClaimField is the first legacy field from LegacyMarketingClaimFields.
+func LegacyMarketingClaimField(rdb *goredis.Client, data sdkModels.CommApiRequestBody) (string, bool) {
+	fields := LegacyMarketingClaimFields(rdb, data)
+	if len(fields) == 0 {
+		return "", false
+	}
+
+	return fields[0], true
 }
 
 // GenerateRedisKey creates the legacy Redis field: mobile_CHANNEL_stageInt.
@@ -182,20 +223,28 @@ func GenerateRedisKey(mobile, channel string, stage float64) string {
 // GenerateRedisKeyForRequest builds the Redis idempotency field for a send attempt.
 //
 // Priority:
-//  1. EventId (durable send identity); marketing-{id} adds _CHANNEL
+//  1. EventId (durable send identity); marketing-{id} adds _{client}_{channel}
+//     (client and channel both lowercased)
 //  2. TemplateReference + process + mobile — template-keyed sends without EventId
 //  3. Legacy mobile_CHANNEL_stageInt — ZapCash / CreditSea nurture journeys
 //
 // marketing-{id} is the row Id of a per-channel input table (CommMarketingInput,
 // CommWhatsappMarketingInput) with its own IDENTITY sequence, so the same id can
-// name an SMS row and a WhatsApp row on the same day.
+// name an SMS row and a WhatsApp row on the same day — and WeCredit Marketing vs
+// TrustFin_Marketing can independently reuse the same numeric Id. Client + channel
+// keep those claims from colliding in the shared CommIdempotentKey hash.
 //
 // CommId is intentionally not used here: it follows WC-<CLIENT>-UUID-ts like other lenders.
 func GenerateRedisKeyForRequest(data sdkModels.CommApiRequestBody) string {
 	if id := strings.TrimSpace(data.EventId); id != "" {
-		channel := strings.ToUpper(strings.TrimSpace(data.Channel))
+		channel := strings.ToLower(strings.TrimSpace(data.Channel))
 		if IsMarketingCampaignRequest(data) && channel != "" {
-			return id + "_" + channel
+			client := strings.ToLower(strings.TrimSpace(data.Client))
+			if client == "" {
+				client = "wecredit"
+			}
+
+			return id + "_" + client + "_" + channel
 		}
 		return id
 	}

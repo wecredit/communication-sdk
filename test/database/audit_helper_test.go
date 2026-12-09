@@ -82,6 +82,15 @@ func TestFlagParsing(t *testing.T) {
 		})
 	}
 
+	wcPrev, zcPrev, tfPrev, v1Prev := database.ChannelAuditFlags()
+	database.SetChannelAuditFlags("true", "true", "false", "false")
+	t.Cleanup(func() {
+		database.SetChannelAuditFlags(wcPrev, zcPrev, tfPrev, v1Prev)
+	})
+	if database.CommWriteEnabled(variables.TrustFin, "true", "true") {
+		t.Fatal("trustfin write must respect COMM_INPUT_OUTPUT_WRITE_TRUSTFIN=false")
+	}
+
 	v1Cases := []struct {
 		name string
 		flag string

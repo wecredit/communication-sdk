@@ -152,11 +152,12 @@ func LoadEnvironmentConfigs() error {
 
 // logChannelAuditToggles records the resolved WeCredit, ZapCash, and Core write flags.
 func logChannelAuditToggles() {
-	database.SetChannelAuditFlags(Configs.CommInputOutputWriteWeCredit, Configs.CommInputOutputWriteZapCash, Configs.ZapCashV1InputOutputWrite)
+	database.SetChannelAuditFlags(Configs.CommInputOutputWriteWeCredit, Configs.CommInputOutputWriteZapCash, Configs.CommInputOutputWriteTrustfin, Configs.ZapCashV1InputOutputWrite)
 
-	utils.Info(fmt.Sprintf("channel audit toggles: comm_wecredit=%t comm_zapcash=%t zapcash_v1=%t",
+	utils.Info(fmt.Sprintf("channel audit toggles: comm_wecredit=%t comm_zapcash=%t comm_trustfin=%t zapcash_v1=%t",
 		database.CommWriteEnabled(variables.WeCredit, Configs.CommInputOutputWriteWeCredit, Configs.CommInputOutputWriteZapCash),
 		database.CommWriteEnabled(variables.ZapCash, Configs.CommInputOutputWriteWeCredit, Configs.CommInputOutputWriteZapCash),
+		database.CommWriteEnabled(variables.TrustFin, Configs.CommInputOutputWriteWeCredit, Configs.CommInputOutputWriteZapCash),
 		database.ZapCashV1WriteEnabled(Configs.ZapCashV1InputOutputWrite),
 	))
 }
@@ -442,6 +443,7 @@ func ApplyAppConfigValues(candidate *models.Config, values map[string]string) {
 var supportedCommWriteWorkerLanes = map[string]struct{}{
 	"wecredit:sms":      {},
 	"wecredit:whatsapp": {},
+	"trustfin:whatsapp": {},
 	"zapcash:rcs":       {},
 	"zapcash:whatsapp":  {},
 	"zapcash:ivr":       {},

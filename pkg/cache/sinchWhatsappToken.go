@@ -292,6 +292,11 @@ func refreshSinchWhatsappToken(refreshToken string) (*extapimodels.SinchTokenRes
 	return tok, nil
 }
 
+// SinchWhatsappTokenPayloadForTest exposes credential routing for unit tests.
+func SinchWhatsappTokenPayloadForTest(client string) map[string]string {
+	return sinchWhatsappTokenPayload(client)
+}
+
 func sinchWhatsappTokenPayload(client string) map[string]string {
 	if client == variables.CreditSea {
 		return map[string]string{
@@ -299,6 +304,15 @@ func sinchWhatsappTokenPayload(client string) map[string]string {
 			"client_id":  config.Configs.SinchWhatsappClientId,
 			"username":   config.Configs.CreditSeaSinchWhatsappUsername,
 			"password":   config.Configs.CreditSeaSinchWhatsappPassword,
+		}
+	}
+
+	if client == variables.TrustFin {
+		return map[string]string{
+			"grant_type": config.Configs.SinchWhatsappGrantType,
+			"client_id":  config.Configs.SinchWhatsappClientId,
+			"username":   config.Configs.TrustfinSinchWhatsappUsername,
+			"password":   config.Configs.TrustfinSinchWhatsappPassword,
 		}
 	}
 

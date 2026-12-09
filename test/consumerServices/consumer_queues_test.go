@@ -64,6 +64,16 @@ func TestConsumerQueueURLs(t *testing.T) {
 	if client != "zapcash" || channel != "whatsapp" {
 		t.Fatalf("WA lane = %s:%s", client, channel)
 	}
+
+	config.Configs.AwsTrustfinWhatsappQueueUrl = "https://sqs.example/trustfin-whatsapp"
+	got = services.ConsumerQueueURLs()
+	if len(got) != 9 {
+		t.Fatalf("TrustFin WhatsApp queue missing: %#v", got)
+	}
+	tfClient, tfChannel := services.QueuePersistenceLaneForTest("https://sqs.example/trustfin-whatsapp")
+	if tfClient != "trustfin" || tfChannel != "whatsapp" {
+		t.Fatalf("TrustFin WA lane = %s:%s", tfClient, tfChannel)
+	}
 }
 
 func TestValidateConsumerQueueURLsRejectsZapCashLegacyCollision(t *testing.T) {
@@ -117,8 +127,50 @@ func TestValidateConsumerQueueURLsRejectsZapCashLegacyCollision(t *testing.T) {
 	config.Configs.AwsZapCashRcsQueueUrl = ""
 	config.Configs.AwsZapCashIvrQueueUrl = ""
 	config.Configs.AwsZapCashPushQueueUrl = ""
+	config.Configs.AwsTrustfinWhatsappQueueUrl = ""
 	if err := services.ValidateConsumerQueueURLs(); err != nil {
 		t.Fatalf("rejected distinct queue URLs: %v", err)
+	}
+}
+
+func TestQueueLaneRejectsClientTrustfinIsolation(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
+
+	config.Configs.AwsTrustfinWhatsappQueueUrl = "https://sqs.example/trustfin-whatsapp"
+	config.Configs.AwsWeCreditWhatsappQueueUrl = "https://sqs.example/wecredit-whatsapp"
+
+	if !services.QueueLaneRejectsClient("https://sqs.example/trustfin-whatsapp", "wecredit") {
+		t.Fatal("WeCredit payload on Trustfin queue must be rejected")
+	}
+	if services.QueueLaneRejectsClient("https://sqs.example/trustfin-whatsapp", "trustfin") {
+		t.Fatal("Trustfin payload on Trustfin queue must be accepted")
+	}
+	if services.QueueLaneRejectsClient("https://sqs.example/trustfin-whatsapp", " TrustFin ") {
+		t.Fatal("trimmed Trustfin client must be accepted")
+	}
+	if services.QueueLaneRejectsClient("https://sqs.example/unknown", "wecredit") {
+		t.Fatal("non-lane queue must not reject by client")
+	}
+}
+
+func TestValidateConsumerQueueURLsRejectsTrustfinCollisions(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
+
+	shared := "https://sqs.example/trustfin-wa"
+	config.Configs = models.Config{
+		AwsTrustfinWhatsappQueueUrl: shared,
+		AwsWeCreditWhatsappQueueUrl: shared,
+	}
+	if err := services.ValidateConsumerQueueURLs(); err == nil {
+		t.Fatal("accepted TrustFin URL equal to WeCredit WhatsApp URL")
+	}
+
+	config.Configs.AwsWeCreditWhatsappQueueUrl = "https://sqs.example/wecredit-wa"
+	config.Configs.AwsZapCashQueueUrl = shared
+	if err := services.ValidateConsumerQueueURLs(); err == nil {
+		t.Fatal("accepted TrustFin URL equal to ZapCash shared URL")
 	}
 }
 
