@@ -1,0 +1,255 @@
+package services
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go/service/sqs"
+	"github.com/wecredit/communication-sdk/config"
+	"github.com/wecredit/communication-sdk/internal/channels/channelHelper"
+	"github.com/wecredit/communication-sdk/internal/channels/sms"
+	"github.com/wecredit/communication-sdk/internal/database"
+	"github.com/wecredit/communication-sdk/internal/persistence"
+	"github.com/wecredit/communication-sdk/internal/redis"
+	sdkModels "github.com/wecredit/communication-sdk/sdk/models/sdkModels"
+	sdkServices "github.com/wecredit/communication-sdk/sdk/services"
+	"github.com/wecredit/communication-sdk/sdk/utils"
+	"github.com/wecredit/communication-sdk/sdk/variables"
+	"gorm.io/gorm"
+)
+
+const apiEngineSMSResponseMaxLen = 500
+
+// IsApiEngineSMSDispatch is true for Source=apiengine SMS (never marketing).
+func IsApiEngineSMSDispatch(data sdkModels.CommApiRequestBody) bool {
+	return channelHelper.IsApiEngineSource(data.Source) &&
+		strings.EqualFold(strings.TrimSpace(data.Channel), variables.SMS)
+}
+
+func isApiEngineSMSDispatch(data sdkModels.CommApiRequestBody) bool {
+	return IsApiEngineSMSDispatch(data)
+}
+
+// stampApiEngineInventoryClient rewrites Client to api-engine-* for Source=apiengine
+// so Clients/Vendors/TemplateDetails/AssignVendor share inventory identity.
+func stampApiEngineInventoryClient(data *sdkModels.CommApiRequestBody) {
+	if data == nil || !channelHelper.IsApiEngineSource(data.Source) {
+		return
+	}
+	data.Client = channelHelper.InventoryClient(data.Client, data.Source)
+}
+
+// StampApiEngineInventoryClientForTest exposes stampApiEngineInventoryClient.
+func StampApiEngineInventoryClientForTest(data *sdkModels.CommApiRequestBody) {
+	stampApiEngineInventoryClient(data)
+}
+
+func apiEngineSMSOutputWriteEnabled() bool {
+	flag := strings.TrimSpace(config.Configs.ApiEngineSmsOutputWrite)
+	if flag == "" {
+		return true
+	}
+	return !strings.EqualFold(flag, "false")
+}
+
+func apiEngineAsyncActive(client, channel string) bool {
+	return persistence.AsyncEnabled(client, channel) && persistence.WriterActive(client, channel)
+}
+
+// ApiEngineSmsOutputTarget returns the Marketing pool + table for an inventory client.
+func ApiEngineSmsOutputTarget(inventoryClient string) (*gorm.DB, string) {
+	switch strings.ToLower(strings.TrimSpace(inventoryClient)) {
+	case channelHelper.InventoryAPIEngineTrustfin:
+		return database.DBTrustfinMarketing, variables.ApiEngineTrustfinSMSOutputTable
+	case channelHelper.InventoryAPIEngineWeCredit:
+		return database.DBMarketing, variables.ApiEngineWeCreditSMSOutputTable
+	default:
+		return nil, ""
+	}
+}
+
+// ApiEngineSmsOutputTargetForTest exposes ApiEngineSmsOutputTarget.
+func ApiEngineSmsOutputTargetForTest(inventoryClient string) (*gorm.DB, string) {
+	return ApiEngineSmsOutputTarget(inventoryClient)
+}
+
+func handleApiEngineSMS(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {
+	if strings.TrimSpace(data.EventId) == "" {
+		utils.Error(fmt.Errorf("[Client:%s] api-engine SMS missing EventId; refusing send", data.Client))
+		deleted, delErr := deleteMessage(ctx, sqsClient, queueURL, msg, data)
+		if !deleted {
+			utils.Error(fmt.Errorf("failed to delete api-engine SMS without EventId: %v", delErr))
+		}
+		return true, deleted
+	}
+
+	receiveCount := approximateReceiveCount(msg)
+	skipSend, redisTxn, redisErr, claimErr := claimOrSkipLenderSend(data)
+	if claimErr != nil {
+		utils.Error(fmt.Errorf("[Client:%s EventId:%s] api-engine SMS redis claim failed: %v", data.Client, data.EventId, claimErr))
+		return false, false
+	}
+
+	if skipSend && marketingRedisClaimBlank(redisTxn, redisErr) && ZapCashBlankClaimShouldReclaim(redisTxn, redisErr, receiveCount) {
+		redisKey := channelHelper.GenerateRedisKeyForRequest(data)
+		if relErr := redis.ReleaseMobileChannelHashField(redis.RDB, config.Configs.CommIdempotentKey, redisKey); relErr != nil {
+			utils.Error(fmt.Errorf("[Client:%s EventId:%s] api-engine SMS reclaim release failed: %v", data.Client, data.EventId, relErr))
+			return false, false
+		}
+		skipSend, redisTxn, redisErr, claimErr = claimOrSkipLenderSend(data)
+		if claimErr != nil {
+			utils.Error(fmt.Errorf("[Client:%s EventId:%s] api-engine SMS re-claim failed: %v", data.Client, data.EventId, claimErr))
+			return false, false
+		}
+	}
+
+	if skipSend {
+		if !marketingRedisClaimBlank(redisTxn, redisErr) {
+			replay := sms.TerminalReplayResult(data, redisTxn, redisErr)
+			if err := persistApiEngineSMSOutput(ctx, data, replay); err != nil {
+				utils.Error(fmt.Errorf("[Client:%s EventId:%s] api-engine SMS replay audit failed: %v", data.Client, data.EventId, err))
+				return false, false
+			}
+		}
+		deleted, delErr := deleteMessage(ctx, sqsClient, queueURL, msg, data)
+		if !deleted {
+			utils.Error(fmt.Errorf("failed to delete api-engine SMS skip/replay: %v", delErr))
+		}
+		return true, deleted
+	}
+
+	data.CommId = sdkServices.ResolveCommID(data.CommId, data.Client)
+
+	if !AssignVendor(&data) {
+		_ = channelHelper.UpdateRedisErrorMessage(data, "requested vendor is not active")
+		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
+	}
+
+	result, err := sms.SendSmsByProcessWithContext(ctx, data)
+	if err != nil {
+		utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] api-engine SMS send error: %v", data.Client, data.CommId, data.EventId, err))
+	}
+
+	if result.AckSQS {
+		if writeErr := persistApiEngineSMSOutput(ctx, data, result); writeErr != nil {
+			utils.Error(fmt.Errorf("[Client:%s EventId:%s] api-engine SMS output write failed: %v", data.Client, data.EventId, writeErr))
+			return false, false
+		}
+		deleted, delErr := deleteMessage(ctx, sqsClient, queueURL, msg, data)
+		if !deleted {
+			utils.Error(fmt.Errorf("failed to delete api-engine SMS after send: %v", delErr))
+		}
+		return result.Processed, deleted
+	}
+
+	utils.Info(fmt.Sprintf("[Client:%s CommId:%s EventId:%s] retaining SQS for non-terminal api-engine SMS",
+		data.Client, data.CommId, data.EventId))
+	return false, false
+}
+
+func persistApiEngineSMSOutput(ctx context.Context, data sdkModels.CommApiRequestBody, result sms.SendSmsResult) error {
+	if !apiEngineSMSOutputWriteEnabled() {
+		return nil
+	}
+	inventory := channelHelper.InventoryClient(data.Client, data.Source)
+	if apiEngineAsyncActive(inventory, data.Channel) {
+		return enqueueApiEngineSMS(ctx, data, result)
+	}
+	return writeApiEngineSMSOutputSync(data, result)
+}
+
+func enqueueApiEngineSMS(ctx context.Context, data sdkModels.CommApiRequestBody, result sms.SendSmsResult) error {
+	terminal, err := channelHelper.GetRedisTerminalResult(data)
+	if err != nil {
+		return fmt.Errorf("read sealed api-engine SMS terminal: %w", err)
+	}
+
+	record, err := persistence.ApiEngineSMSRecord(data, result.DBData, terminal, result.AccountName, result.SenderId)
+	if errors.Is(err, persistence.ErrMissingHitAt) {
+		hitAt := time.Now()
+		terminal.TransactionId = firstNonBlankPersistenceValue(terminal.TransactionId, result.TransactionID, fmt.Sprint(result.DBData["TransactionId"]))
+		terminal.ProviderMessageID = firstNonBlankPersistenceValue(terminal.ProviderMessageID, terminal.TransactionId)
+		terminal.Outcome = strings.TrimSpace(terminal.Outcome)
+		if terminal.Outcome == "" {
+			if result.Accepted || terminal.TransactionId != "" {
+				terminal.Outcome = "submitted"
+			} else {
+				terminal.Outcome = "rejected"
+			}
+		}
+		terminal.ErrorMessage = firstNonBlankPersistenceValue(terminal.ErrorMessage, fmt.Sprint(result.DBData["ResponseMessage"]))
+		if sealErr := channelHelper.SealRedisTerminalResult(data, terminal.TransactionId, terminal.ProviderMessageID, terminal.Outcome, terminal.ErrorMessage, hitAt); sealErr != nil {
+			return fmt.Errorf("seal api-engine SMS terminal timestamp: %w", sealErr)
+		}
+		terminal.HitAt = hitAt.UTC().Format(time.RFC3339Nano)
+		record, err = persistence.ApiEngineSMSRecord(data, result.DBData, terminal, result.AccountName, result.SenderId)
+	}
+	if err != nil {
+		return err
+	}
+
+	_, err = persistence.EnqueueDurably(ctx, record)
+	return err
+}
+
+func writeApiEngineSMSOutputSync(data sdkModels.CommApiRequestBody, result sms.SendSmsResult) error {
+	inventory := channelHelper.InventoryClient(data.Client, data.Source)
+	db, table := ApiEngineSmsOutputTarget(inventory)
+	if db == nil || table == "" {
+		return fmt.Errorf("no api-engine SMS output target for inventory client %q", inventory)
+	}
+
+	isSent := 0
+	if result.Accepted || result.DBData["IsSent"] == 1 || result.DBData["IsSent"] == true {
+		isSent = 1
+	}
+
+	txn := strings.TrimSpace(result.TransactionID)
+	if txn == "" {
+		if v, ok := result.DBData["TransactionId"].(string); ok {
+			txn = strings.TrimSpace(v)
+		}
+	}
+
+	respMsg := ""
+	if v, ok := result.DBData["ResponseMessage"].(string); ok {
+		respMsg = strings.TrimSpace(v)
+	}
+	if len(respMsg) > apiEngineSMSResponseMaxLen {
+		respMsg = respMsg[:apiEngineSMSResponseMaxLen]
+	}
+
+	dltID := int64(0)
+	if v, ok := result.DBData["DltTemplateId"].(int64); ok {
+		dltID = v
+	}
+
+	vendor := strings.TrimSpace(result.ResolvedVendor)
+	if vendor == "" {
+		vendor = strings.TrimSpace(data.Vendor)
+	}
+
+	hitTime := time.Now().UTC().Add(5*time.Hour + 30*time.Minute)
+
+	row := map[string]interface{}{
+		"mobile":           strings.TrimSpace(data.Mobile),
+		"process":          strings.TrimSpace(data.ProcessName),
+		"vendor":           vendor,
+		"transaction_id":   txn,
+		"is_sent":          isSent,
+		"dlt_template_id":  dltID,
+		"api_source":       strings.ToLower(vendor) + "_api_engine",
+		"client":           strings.ToLower(strings.TrimSpace(data.Client)),
+		"event_id":         strings.TrimSpace(data.EventId),
+		"comm_id":          strings.TrimSpace(data.CommId),
+		"hit_time":         hitTime,
+		"response_message": respMsg,
+		"account_name":     strings.TrimSpace(result.AccountName),
+		"sender_id":        strings.TrimSpace(result.SenderId),
+	}
+
+	return database.InsertData(table, db, row)
+}

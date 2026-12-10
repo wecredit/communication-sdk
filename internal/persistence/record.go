@@ -19,6 +19,7 @@ import (
 const (
 	MapperMarketingSMS        = "marketing_sms_tracking_v1"
 	MapperMarketingWhatsapp   = "marketing_whatsapp_output_v1"
+	MapperApiEngineSMS        = "api_engine_sms_output_v1"
 	MapperZapCashRcsCore      = "zapcash_rcs_core_v1"
 	MapperZapCashWhatsappCore = "zapcash_whatsapp_core_v1"
 	MapperZapCashIvrCore      = "zapcash_ivr_core_v1"
@@ -72,6 +73,11 @@ func IsZapCashCoreMapper(mapper string) bool {
 	}
 }
 
+// IsApiEngineSMSMapper is true for api-engine Marketing SMS output stream mappers.
+func IsApiEngineSMSMapper(mapper string) bool {
+	return strings.TrimSpace(mapper) == MapperApiEngineSMS
+}
+
 func MarketingSMSRecord(data sdkModels.CommApiRequestBody, output map[string]interface{}, terminal redisModels.MobileChannelRedisData) (Record, error) {
 	hitAt, err := terminalHitAt(terminal)
 	if err != nil {
@@ -119,6 +125,52 @@ func MarketingSMSRecord(data sdkModels.CommApiRequestBody, output map[string]int
 		ErrorMessage:      normalized.ErrorMessage,
 		TemplateReference: normalized.TemplateReference,
 		HitAt:             hitAt,
+	}, nil
+}
+
+// ApiEngineSMSRecord builds the durable Marketing/TrustFin api_engine_*_sms_output
+// stream entry. Tag1 carries AccountName; Tag2 carries SenderId (mapper-local).
+func ApiEngineSMSRecord(data sdkModels.CommApiRequestBody, output map[string]interface{}, terminal redisModels.MobileChannelRedisData, accountName, senderID string) (Record, error) {
+	hitAt, err := terminalHitAt(terminal)
+	if err != nil {
+		return Record{}, err
+	}
+
+	eventID := strings.TrimSpace(data.EventId)
+	if eventID == "" {
+		return Record{}, fmt.Errorf("api-engine SMS record requires EventId")
+	}
+
+	mobile := strings.TrimSpace(data.Mobile)
+	if mobile == "" {
+		return Record{}, fmt.Errorf("api-engine SMS record requires Mobile")
+	}
+
+	transactionID := firstNonBlank(terminal.ProviderMessageID, terminal.TransactionId, mapString(output, "TransactionId"))
+	isSent := mapBool(output, "IsSent") || strings.EqualFold(terminal.Outcome, "submitted") || strings.EqualFold(terminal.Outcome, "sent")
+	respMsg := firstNonBlank(terminal.ErrorMessage, mapString(output, "ResponseMessage"))
+	dltRef := firstNonBlank(mapString(output, "DltTemplateId"), strings.TrimSpace(data.TemplateReference))
+	vendor := firstNonBlank(strings.TrimSpace(data.Vendor), mapString(output, "Vendor"))
+
+	return Record{
+		Mapper:            MapperApiEngineSMS,
+		EventID:           eventID,
+		Source:            strings.TrimSpace(data.Source),
+		Channel:           "SMS",
+		Client:            channelHelper.InventoryClient(data.Client, data.Source),
+		Vendor:            vendor,
+		Process:           strings.TrimSpace(data.ProcessName),
+		CommID:            strings.TrimSpace(data.CommId),
+		TransactionID:     transactionID,
+		ProviderMessageID: firstNonBlank(terminal.ProviderMessageID, transactionID),
+		Outcome:           strings.TrimSpace(terminal.Outcome),
+		ErrorMessage:      respMsg,
+		TemplateReference: dltRef,
+		HitAt:             hitAt,
+		Mobile:            mobile,
+		IsSent:            isSent,
+		Tag1:              strings.TrimSpace(accountName),
+		Tag2:              strings.TrimSpace(senderID),
 	}, nil
 }
 
@@ -501,6 +553,14 @@ func recordFromMessage(message redislib.XMessage) (Record, error) {
 	case MapperMarketingSMS, MapperMarketingWhatsapp:
 		if record.SourceRowID < 1 {
 			return Record{}, fmt.Errorf("invalid source_row_id %q", sourceRowRaw)
+		}
+
+	case MapperApiEngineSMS:
+		if record.EventID == "" {
+			return Record{}, fmt.Errorf("api-engine SMS record requires EventId")
+		}
+		if record.Mobile == "" {
+			return Record{}, fmt.Errorf("api-engine SMS record requires Mobile")
 		}
 
 	case MapperZapCashRcsCore, MapperZapCashWhatsappCore, MapperZapCashIvrCore, MapperZapCashPushCore:

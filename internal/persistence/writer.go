@@ -129,11 +129,11 @@ var defaultRuntime = &Runtime{
 	ownedClientCounts: make(map[string]int),
 }
 
-// writeAffinityFamily groups lease contention families. WeCredit and Trustfin
-// share Marketing SQL Server writers; ZapCash Core stays opposite.
+// writeAffinityFamily groups lease contention families. WeCredit, Trustfin, and
+// api-engine SMS share Marketing SQL Server writers; ZapCash Core stays opposite.
 func writeAffinityFamily(client string) string {
 	switch strings.ToLower(strings.TrimSpace(client)) {
-	case "wecredit", "trustfin":
+	case "wecredit", "trustfin", "api-engine-wecredit", "api-engine-trustfin":
 		return "wecredit"
 	case "zapcash":
 		return "zapcash"
@@ -797,6 +797,9 @@ func businessIdentity(record Record) string {
 	if IsZapCashCoreMapper(record.Mapper) {
 		return record.Mapper + "\x00" + strings.TrimSpace(record.CommID)
 	}
+	if IsApiEngineSMSMapper(record.Mapper) {
+		return record.Mapper + "\x00" + strings.TrimSpace(record.EventID)
+	}
 	canonical := strings.ToLower(strings.TrimSpace(record.Source)) + "\x00" +
 		strconv.FormatInt(record.SourceRowID, 10) + "\x00" + strings.ToUpper(strings.TrimSpace(record.Channel))
 	sum := sha256.Sum256([]byte(canonical))
@@ -815,7 +818,7 @@ func asyncLaneDatabaseNeeds() (needsMarketing, needsTrustfinMarketing, needsCore
 			needsCore = true
 			continue
 		}
-		if strings.EqualFold(parts[0], "trustfin") {
+		if strings.EqualFold(parts[0], "trustfin") || strings.EqualFold(parts[0], "api-engine-trustfin") {
 			needsTrustfinMarketing = true
 			continue
 		}

@@ -35,7 +35,7 @@ func WhatsappMarketingOutputTableForClient(client string) string {
 	if table != "" {
 		return table
 	}
-	
+
 	return "dbo.CommWhatsappMarketingOutput"
 }
 
@@ -456,13 +456,15 @@ func ApplyAppConfigValues(candidate *models.Config, values map[string]string) {
 // supportedCommWriteWorkerLanes matches persistence.supportedChannels.
 // Keep this list in sync when a new durable mapper lane is added.
 var supportedCommWriteWorkerLanes = map[string]struct{}{
-	"wecredit:sms":      {},
-	"wecredit:whatsapp": {},
-	"trustfin:whatsapp": {},
-	"zapcash:rcs":       {},
-	"zapcash:whatsapp":  {},
-	"zapcash:ivr":       {},
-	"zapcash:push":      {},
+	"wecredit:sms":            {},
+	"wecredit:whatsapp":       {},
+	"trustfin:whatsapp":       {},
+	"api-engine-wecredit:sms": {},
+	"api-engine-trustfin:sms": {},
+	"zapcash:rcs":             {},
+	"zapcash:whatsapp":        {},
+	"zapcash:ivr":             {},
+	"zapcash:push":            {},
 }
 
 // ValidateCommWriteWorkerOverrides validates internal persistence concurrency.

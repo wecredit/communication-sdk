@@ -15,6 +15,16 @@ import (
 	"github.com/wecredit/communication-sdk/sdk/variables"
 )
 
+// FirstNonEmpty returns the first non-blank trimmed value, or "".
+func FirstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
 func ConstructTemplateKey(msg sdkModels.CommApiRequestBody) (string, error) {
 	stage, err := cache.CanonicalTemplateStage(msg.Stage)
 	if err != nil {

@@ -20,10 +20,29 @@ func verifyMobile(mobile string) string {
 func GetTemplatePayload(data extapimodels.SmsRequestBody, config models.Config) (map[string]interface{}, error) {
 	username, password, appId, sender, err := SinchSMSCredentials(data.Client, config)
 	if err != nil {
-		return nil, err
+		// VendorAccounts overlay can supply Trustfin/api-engine Sinch SMS without ENV.
+		if !accountHasSinchCreds(data) {
+			return nil, err
+		}
+		username, password, appId, sender = "", "", "", ""
+	}
+	if u := strings.TrimSpace(data.AccountUsername); u != "" {
+		username = u
+	}
+	if p := strings.TrimSpace(data.AccountPassword); p != "" {
+		password = p
+	}
+	if a := strings.TrimSpace(data.AccountAppId); a != "" {
+		appId = a
+	}
+	if s := strings.TrimSpace(data.AccountSenderId); s != "" {
+		sender = s
 	}
 	if header := strings.TrimSpace(data.TemplateHeader); header != "" {
 		sender = header
+	}
+	if strings.TrimSpace(username) == "" || strings.TrimSpace(password) == "" || strings.TrimSpace(appId) == "" || strings.TrimSpace(sender) == "" {
+		return nil, fmt.Errorf("Sinch SMS credentials are incomplete for client: %s", data.Client)
 	}
 
 	// {#var#} substitution is applied once in sms.SendSmsByProcess via templatevars
@@ -68,4 +87,11 @@ func SinchSMSCredentials(client string, config models.Config) (username, passwor
 		return "", "", "", "", fmt.Errorf("Sinch SMS credentials are incomplete for client: %s", client)
 	}
 	return username, password, appID, sender, nil
+}
+
+func accountHasSinchCreds(data extapimodels.SmsRequestBody) bool {
+	return strings.TrimSpace(data.AccountUsername) != "" &&
+		strings.TrimSpace(data.AccountPassword) != "" &&
+		strings.TrimSpace(data.AccountAppId) != "" &&
+		(strings.TrimSpace(data.AccountSenderId) != "" || strings.TrimSpace(data.TemplateHeader) != "")
 }

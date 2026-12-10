@@ -33,10 +33,11 @@ func HitVapioSmsApiWithContext(ctx context.Context, data extapimodels.SmsRequest
 	vapioSmsResponse.IsSent = false
 	vapioSmsResponse.Outcome = outcome.FailedFinal
 
-	apiURL := ResolveVapioURL(config.Configs.WeCreditVapioSmsApiUrl)
-	if strings.TrimSpace(config.Configs.WeCreditVapioSmsUsername) == "" ||
-		strings.TrimSpace(config.Configs.WeCreditVapioSmsApiKey) == "" ||
-		strings.TrimSpace(config.Configs.WeCreditVapioSmsRoute) == "" {
+	apiURL := ResolveVapioURL(channelHelper.FirstNonEmpty(data.AccountApiUrl, config.Configs.WeCreditVapioSmsApiUrl))
+	username := channelHelper.FirstNonEmpty(data.AccountUsername, config.Configs.WeCreditVapioSmsUsername)
+	apiKey := channelHelper.FirstNonEmpty(data.AccountApiKey, config.Configs.WeCreditVapioSmsApiKey)
+	route := strings.TrimSpace(config.Configs.WeCreditVapioSmsRoute)
+	if username == "" || apiKey == "" || route == "" {
 		utils.Error(fmt.Errorf("Vapio SMS credentials are incomplete for client: %s", data.Client))
 		vapioSmsResponse.ResponseMessage = "Vapio SMS credentials are incomplete"
 		vapioSmsResponse.Outcome = outcome.FailedFinal
@@ -59,7 +60,7 @@ func HitVapioSmsApiWithContext(ctx context.Context, data extapimodels.SmsRequest
 		return vapioSmsResponse
 	}
 
-	if err := ratelimit.WaitFor(ctx, ratelimit.KeyWithChannel(variables.VAPIO, data.Client, "sms")); err != nil {
+	if err := ratelimit.WaitFor(ctx, ratelimit.KeyWithChannel(variables.VAPIO, channelHelper.RateLimitClient(data.Client, data.Source), "sms")); err != nil {
 		vapioSmsResponse.ResponseMessage = fmt.Sprintf("rate limit wait cancelled: %v", err)
 		vapioSmsResponse.Outcome = outcome.FailedRetryable
 		return vapioSmsResponse
@@ -227,3 +228,4 @@ func stringField(apiResponse map[string]interface{}, key string) string {
 		return text
 	}
 }
+

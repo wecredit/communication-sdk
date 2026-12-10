@@ -23,6 +23,9 @@ const (
 func GetTemplatePayload(data extapimodels.SmsRequestBody, cfg models.Config) (map[string]interface{}, error) {
 	sender := strings.TrimSpace(data.TemplateHeader)
 	if sender == "" {
+		sender = strings.TrimSpace(data.AccountSenderId)
+	}
+	if sender == "" {
 		sender = strings.TrimSpace(cfg.TimesSmsApiSender)
 	}
 	if sender == "" {
@@ -38,6 +41,9 @@ func GetTemplatePayload(data extapimodels.SmsRequestBody, cfg models.Config) (ma
 	}
 
 	entityID := strings.TrimSpace(data.TemplateEntityId)
+	if entityID == "" {
+		entityID = strings.TrimSpace(data.AccountDltEntityId)
+	}
 	if entityID == "" {
 		entityID = strings.TrimSpace(cfg.PinnacleSmsDltEntityId)
 	}

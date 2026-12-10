@@ -35,8 +35,8 @@ func HitPinnacleApiWithContext(ctx context.Context, data extapimodels.SmsRequest
 	pinnacleSmsResponse.IsSent = false
 	pinnacleSmsResponse.Outcome = outcome.FailedFinal
 
-	apiURL := ResolvePinnacleJSONURL(config.Configs.PinnacleSmsApiUrl)
-	apiKey := strings.TrimSpace(config.Configs.PinnacleSmsAccessKey)
+	apiURL := ResolvePinnacleJSONURL(channelHelper.FirstNonEmpty(data.AccountApiUrl, config.Configs.PinnacleSmsApiUrl))
+	apiKey := strings.TrimSpace(channelHelper.FirstNonEmpty(data.AccountApiKey, config.Configs.PinnacleSmsAccessKey))
 
 	if apiURL == "" || apiKey == "" {
 		utils.Error(fmt.Errorf("Pinnacle SMS URL or Access Key is missing for client: %s", data.Client))
@@ -55,7 +55,7 @@ func HitPinnacleApiWithContext(ctx context.Context, data extapimodels.SmsRequest
 
 	logPinnacleJSONRequest(data, apiURL, apiPayload)
 
-	if err := ratelimit.WaitFor(ctx, ratelimit.KeyWithChannel(variables.PINNACLE, data.Client, "sms")); err != nil {
+	if err := ratelimit.WaitFor(ctx, ratelimit.KeyWithChannel(variables.PINNACLE, channelHelper.RateLimitClient(data.Client, data.Source), "sms")); err != nil {
 		pinnacleSmsResponse.ResponseMessage = fmt.Sprintf("rate limit wait cancelled: %v", err)
 		pinnacleSmsResponse.Outcome = outcome.FailedRetryable
 		return pinnacleSmsResponse
@@ -315,3 +315,4 @@ func pinnacleHTTPCode(apiResponse map[string]interface{}) int {
 	}
 	return 0
 }
+

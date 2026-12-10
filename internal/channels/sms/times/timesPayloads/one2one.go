@@ -2,6 +2,7 @@ package timesSmsPayload
 
 import (
 	"fmt"
+	"strings"
 
 	extapimodels "github.com/wecredit/communication-sdk/internal/models/extApiModels"
 	models "github.com/wecredit/communication-sdk/sdk/models"
@@ -15,6 +16,13 @@ func verifyMobile(mobile string) string {
 }
 
 func GetTemplatePayload(data extapimodels.SmsRequestBody, config models.Config) (map[string]interface{}, error) {
+	sender := strings.TrimSpace(data.TemplateHeader)
+	if sender == "" {
+		sender = strings.TrimSpace(data.AccountSenderId)
+	}
+	if sender == "" {
+		sender = strings.TrimSpace(config.TimesSmsApiSender)
+	}
 	templatePayload := map[string]interface{}{
 		"extra": map[string]string{
 			"dltContentId": fmt.Sprintf("%d", data.DltTemplateId),
@@ -23,7 +31,7 @@ func GetTemplatePayload(data extapimodels.SmsRequestBody, config models.Config) 
 			"recipient": fmt.Sprintf("91%s", verifyMobile(data.Mobile)),
 			"text":      data.TemplateText,
 		},
-		"sender":  config.TimesSmsApiSender,
+		"sender":  sender,
 		"unicode": "False",
 	}
 	return templatePayload, nil

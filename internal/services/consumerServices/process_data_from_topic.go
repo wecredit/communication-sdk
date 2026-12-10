@@ -267,6 +267,9 @@ func ConsumerQueueURLs() []string {
 	add(config.Configs.AwsQueueUrl)
 	// WeCredit SMS SQS-direct publish target (validate-client + Send).
 	add(config.Configs.AwsWeCreditSmsQueueUrl)
+	// Api-engine transactional SMS (isolated from marketing WeCredit SMS).
+	add(config.Configs.AwsApiEngineWeCreditSmsQueueUrl)
+	add(config.Configs.AwsApiEngineTrustfinSmsQueueUrl)
 	// ZapCash SQS-direct publish targets (legacy shared + per-channel).
 	add(config.Configs.AwsZapCashQueueUrl)
 	add(config.Configs.AwsZapCashWhatsappQueueUrl)
@@ -315,6 +318,8 @@ func ValidateConsumerQueueURLs() error {
 		}{
 			{"AWS_QUEUE_URL", config.Configs.AwsQueueUrl},
 			{"AWS_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsWeCreditSmsQueueUrl},
+			{"AWS_API_ENGINE_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsApiEngineWeCreditSmsQueueUrl},
+			{"AWS_API_ENGINE_TRUSTFIN_SMS_QUEUE_URL", config.Configs.AwsApiEngineTrustfinSmsQueueUrl},
 			{"AWS_WECREDIT_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditWhatsappQueueUrl},
 			{"AWS_TRUSTFIN_WHATSAPP_QUEUE_URL", config.Configs.AwsTrustfinWhatsappQueueUrl},
 		} {
@@ -333,6 +338,8 @@ func ValidateConsumerQueueURLs() error {
 		}{
 			{"AWS_QUEUE_URL", config.Configs.AwsQueueUrl},
 			{"AWS_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsWeCreditSmsQueueUrl},
+			{"AWS_API_ENGINE_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsApiEngineWeCreditSmsQueueUrl},
+			{"AWS_API_ENGINE_TRUSTFIN_SMS_QUEUE_URL", config.Configs.AwsApiEngineTrustfinSmsQueueUrl},
 			{"AWS_WECREDIT_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditWhatsappQueueUrl},
 			{"AWS_ZAPCASH_QUEUE_URL", config.Configs.AwsZapCashQueueUrl},
 			{"AWS_ZAPCASH_WHATSAPP_QUEUE_URL", config.Configs.AwsZapCashWhatsappQueueUrl},
@@ -361,6 +368,9 @@ func ValidateConsumerQueueURLs() error {
 		{"AWS_ZAPCASH_IVR_QUEUE_URL", config.Configs.AwsZapCashIvrQueueUrl},
 		{"AWS_ZAPCASH_PUSH_QUEUE_URL", config.Configs.AwsZapCashPushQueueUrl},
 		{"AWS_TRUSTFIN_WHATSAPP_QUEUE_URL", config.Configs.AwsTrustfinWhatsappQueueUrl},
+		{"AWS_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsWeCreditSmsQueueUrl},
+		{"AWS_API_ENGINE_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsApiEngineWeCreditSmsQueueUrl},
+		{"AWS_API_ENGINE_TRUSTFIN_SMS_QUEUE_URL", config.Configs.AwsApiEngineTrustfinSmsQueueUrl},
 	}
 
 	seen := make(map[string]string)
@@ -659,6 +669,12 @@ func queuePersistenceLane(queueURL string) (string, string) {
 	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsWeCreditSmsQueueUrl) {
 		return "wecredit", "sms"
 	}
+	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsApiEngineWeCreditSmsQueueUrl) {
+		return channelHelper.InventoryAPIEngineWeCredit, "sms"
+	}
+	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsApiEngineTrustfinSmsQueueUrl) {
+		return channelHelper.InventoryAPIEngineTrustfin, "sms"
+	}
 	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsWeCreditWhatsappQueueUrl) {
 		return "wecredit", "whatsapp"
 	}
@@ -686,10 +702,33 @@ func QueuePersistenceLaneForTest(queueURL string) (string, string) {
 }
 
 // QueueLaneRejectsClient is true when the queue has a dedicated lane client and
-// the payload Client does not match it (Trustfin/WeCredit/ZapCash channel queues).
+// the payload Client does not match it (Trustfin/WeCredit/ZapCash/api-engine queues).
+// Api-engine lanes are inventory clients (`api-engine-*`); wire payload clients
+// `wecredit` / `trustfin` are accepted on the matching inventory lane.
 func QueueLaneRejectsClient(queueURL, client string) bool {
 	laneClient, _ := queuePersistenceLane(queueURL)
-	return laneClient != "" && !strings.EqualFold(strings.TrimSpace(client), laneClient)
+	return laneClient != "" && !laneMatchesPayloadClient(laneClient, client)
+}
+
+// laneMatchesPayloadClient accepts an exact lane match, or the wire client that
+// maps onto an api-engine inventory lane (templates/Vendors stay on wire Client).
+func laneMatchesPayloadClient(laneClient, payloadClient string) bool {
+	lane := strings.ToLower(strings.TrimSpace(laneClient))
+	client := strings.ToLower(strings.TrimSpace(payloadClient))
+	if lane == "" {
+		return true
+	}
+	if client == lane {
+		return true
+	}
+	switch lane {
+	case channelHelper.InventoryAPIEngineWeCredit:
+		return client == variables.WeCredit || client == ""
+	case channelHelper.InventoryAPIEngineTrustfin:
+		return client == variables.TrustFin
+	default:
+		return false
+	}
 }
 
 // queueClientMismatchRedisAction reports whether a queue-client mismatch may
@@ -798,8 +837,10 @@ func routeMessageToClient(ctx context.Context, msg *sqs.Message, queueURL string
 		return
 	}
 
-	client := strings.ToLower(data.Client)
-	if client == "" {
+	// Runtime pool identity uses InventoryClient so Source=apiengine SMS gets
+	// separate worker budgets (`api-engine-wecredit` / `api-engine-trustfin`)
+	// from marketing wire clients. Template/vendor resolve still uses wire Client.
+	if strings.TrimSpace(data.Client) == "" && !channelHelper.IsApiEngineSource(data.Source) {
 		guard.Stop()
 		utils.Warn("Empty client found in payload. Skipping.")
 		if _, delErr := deleteMessage(ctx, queue.SQSClient, queueURL, msg, data); delErr != nil {
@@ -807,6 +848,7 @@ func routeMessageToClient(ctx context.Context, msg *sqs.Message, queueURL string
 		}
 		return
 	}
+	client := channelHelper.InventoryClient(data.Client, data.Source)
 
 	// SMS and WhatsApp share one client pool, but each channel has its own
 	// bounded buffer. Workers select across the buffers, so an idle channel
@@ -1161,11 +1203,15 @@ func startClientWorker(ctx context.Context, poolKey string, handler *ClientRouti
 			return
 		}
 		currentVisibility = msgWrapper.Visibility
-		if marketingAsyncActive(msgWrapper.Payload.Client, msgWrapper.Payload.Channel) {
+		// InventoryClient maps Source=apiengine wire clients onto api-engine-*
+		// before stamp so admission targets the dedicated SMS write lane, not
+		// marketing wecredit:sms / an unsupported trustfin:sms.
+		admissionClient := channelHelper.InventoryClient(msgWrapper.Payload.Client, msgWrapper.Payload.Source)
+		if marketingAsyncActive(admissionClient, msgWrapper.Payload.Channel) {
 			// High-water: brief WaitForCapacity, then Defer (not Release(0)) so a
 			// saturated ZapCash lane cannot pin every shared worker and starve
 			// healthy channels, and so SQS does not immediate-reclaim storm.
-			if err := ensureAsyncAdmissionOrDefer(ctx, msgWrapper.Payload.Client, msgWrapper.Payload.Channel, msgWrapper.Visibility); err != nil {
+			if err := ensureAsyncAdmissionOrDefer(ctx, admissionClient, msgWrapper.Payload.Channel, msgWrapper.Visibility); err != nil {
 				currentVisibility = nil
 				if ctx.Err() != nil {
 					return
@@ -1208,6 +1254,11 @@ func processMessage(ctx context.Context, sqsClient *sqs.SQS, queueURL string, ms
 	if QueueLaneRejectsClient(queueURL, data.Client) {
 		return refuseQueueClientMismatch(ctx, sqsClient, queueURL, msg, data)
 	}
+
+	// After lane accept: map Source=apiengine wire clients onto inventory Names so
+	// AssignVendor / TemplateDetails / Clients match api-engine-* catalog rows.
+	stampApiEngineInventoryClient(&data)
+	msgWrapper.Payload = data
 
 	// redis check : mobile_channel already exists. no api hit. upsert query.  redis key : mobile_channel -> sinch_responseid -> database insert.
 	// continue
@@ -2202,6 +2253,10 @@ func handleRCS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 }
 
 func handleSMS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedData map[string]interface{}, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {
+	if isApiEngineSMSDispatch(data) {
+		return handleApiEngineSMS(ctx, data, sqsClient, queueURL, msg)
+	}
+
 	var deleted bool
 	var delErr error
 	marketing := isMarketingSMSDispatch(data)

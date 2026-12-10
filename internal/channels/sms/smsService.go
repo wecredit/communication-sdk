@@ -34,6 +34,8 @@ type SendSmsResult struct {
 	ResolvedTemplate  string
 	TemplateVariables string
 	TransactionID     string
+	AccountName       string
+	SenderId          string
 	DBData            map[string]interface{}
 }
 
@@ -88,6 +90,10 @@ func SendSmsByProcessWithContext(ctx context.Context, msg sdkModels.CommApiReque
 		Base:                   msg.Base,
 	}
 	channelHelper.PopulateSmsFields(&req, templateData)
+	if acct, ok := channelHelper.ResolveSmsVendorAccount(msg.Client, msg.Source, msg.Channel, msg.Vendor, &req); ok {
+		utils.Debug(fmt.Sprintf("SMS VendorAccount resolved inventory=%s vendor=%s account=%s commId=%s",
+			channelHelper.InventoryClient(msg.Client, msg.Source), msg.Vendor, acct.AccountName, msg.CommId))
+	}
 
 	format, _, _, formatErr := templatevars.ClassifyTemplateFormat(req.TemplateText)
 	if formatErr != nil {
@@ -98,7 +104,7 @@ func SendSmsByProcessWithContext(ctx context.Context, msg sdkModels.CommApiReque
 
 	var resolvedText string
 	var applyErr error
-	if strings.EqualFold(strings.TrimSpace(req.Client), "wecredit") && format == templatevars.TemplateFormatNamed {
+	if channelHelper.IsWeCreditFamily(req.Client) && format == templatevars.TemplateFormatNamed {
 		resolvedText, applyErr = templatevars.ApplyNamedTemplateVariables(req)
 	} else if format == templatevars.TemplateFormatLegacy {
 		resolvedText, applyErr = templatevars.ApplyTemplateVariables(req)
@@ -329,6 +335,8 @@ func buildSmsResult(msg sdkModels.CommApiRequestBody, req extapimodels.SmsReques
 		ResolvedTemplate:  strconv.FormatInt(req.DltTemplateId, 10),
 		TemplateVariables: req.TemplateVariables,
 		TransactionID:     response.TransactionId,
+		AccountName:       req.AccountName,
+		SenderId:          channelHelper.FirstNonEmpty(req.AccountSenderId, req.TemplateHeader),
 		DBData:            dbMappedData,
 	}, nil
 }

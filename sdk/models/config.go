@@ -78,6 +78,9 @@ type Config struct {
 	AwsSnsArn string `envconfig:"AWS_COMM_TOPIC_ARN"`
 	// WeCredit SMS: prefer SQS-direct (plan A). When set, SDK Send skips SNS for wecredit+SMS.
 	AwsWeCreditSmsQueueUrl string `envconfig:"AWS_WECREDIT_SMS_QUEUE_URL"`
+	// Api-engine transactional SMS queues (isolated from marketing WeCredit SMS).
+	AwsApiEngineWeCreditSmsQueueUrl string `envconfig:"AWS_API_ENGINE_WECREDIT_SMS_QUEUE_URL"`
+	AwsApiEngineTrustfinSmsQueueUrl string `envconfig:"AWS_API_ENGINE_TRUSTFIN_SMS_QUEUE_URL"`
 
 	// WeCredit WhatsApp staging queue. Leave unset in production until rate limiting is approved.
 	AwsWeCreditWhatsappQueueUrl string `envconfig:"AWS_WECREDIT_WHATSAPP_QUEUE_URL"`
@@ -159,8 +162,13 @@ type Config struct {
 	VendorTable          string `envconfig:"VENDORS_TABLE"`
 	ClientsTable         string `envconfig:"CLIENTS_TABLE"`
 	TemplateDetailsTable string `envconfig:"TEMPLATE_TABLE"`
-	LenderStagesTable    string `envconfig:"LENDER_STAGES_TABLE_NAME" default:"LendersStages"`
-	TemplateStageTable   string `envconfig:"TEMPLATE_STAGE_TABLE_NAME" default:"TemplateStage"`
+	// VendorAccounts holds multi-account vendor credentials (Client×Channel×Vendor×Account).
+	// Blank skips cache load; Hit* keeps ENV fallback.
+	VendorAccountsTable string `envconfig:"VENDOR_ACCOUNTS_TABLE" default:"VendorAccounts"`
+	// Api-engine SMS durable output into Marketing / TrustFin_Marketing. "false" disables inserts.
+	ApiEngineSmsOutputWrite string `envconfig:"APIENGINE_SMS_OUTPUT_WRITE" default:"true"`
+	LenderStagesTable       string `envconfig:"LENDER_STAGES_TABLE_NAME" default:"LendersStages"`
+	TemplateStageTable      string `envconfig:"TEMPLATE_STAGE_TABLE_NAME" default:"TemplateStage"`
 
 	CommAuditTable string `envconfig:"COMM_AUDIT_TABLE"`
 

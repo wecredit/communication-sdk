@@ -3,6 +3,7 @@ package timesSms
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/wecredit/communication-sdk/config"
 	"github.com/wecredit/communication-sdk/internal/channels/channelHelper"
@@ -21,7 +22,10 @@ func HitTimesSmsApi(data extapimodels.SmsRequestBody) extapimodels.SmsResponse {
 	timesSmsResponse.IsSent = false
 	timesSmsResponse.Outcome = outcome.FailedFinal
 
-	apiUrl := config.Configs.TimesSmsApiUrl
+	apiUrl := strings.TrimSpace(data.AccountApiUrl)
+	if apiUrl == "" {
+		apiUrl = config.Configs.TimesSmsApiUrl
+	}
 	apiHeader := map[string]string{
 		"Content-Type": "application/json",
 	}
@@ -41,7 +45,7 @@ func HitTimesSmsApi(data extapimodels.SmsRequestBody) extapimodels.SmsResponse {
 		return timesSmsResponse
 	}
 
-	if err := ratelimit.WaitFor(context.Background(), ratelimit.KeyWithChannel(variables.TIMES, data.Client, "sms")); err != nil {
+	if err := ratelimit.WaitFor(context.Background(), ratelimit.KeyWithChannel(variables.TIMES, channelHelper.RateLimitClient(data.Client, data.Source), "sms")); err != nil {
 		timesSmsResponse.ResponseMessage = fmt.Sprintf("rate limit wait cancelled: %v", err)
 		timesSmsResponse.Outcome = outcome.FailedRetryable
 		return timesSmsResponse
