@@ -229,8 +229,12 @@ func TestIVRAttemptDoesNotCallTwice(t *testing.T) {
 	if strings.Contains(logs, "secret-ivr-password") {
 		t.Fatalf("password leaked into logs: %s", logs)
 	}
-	if !strings.Contains(logs, `apiCurl=curl -sS -X POST`) || !strings.Contains(logs, `"Password":"***"`) {
-		t.Fatalf("missing redacted apiCurl log: %s", logs)
+	// apiCurl / apiRequest / apiResponse dumps are commented out of INFO (WEC-117).
+	if strings.Contains(logs, "apiCurl=") || strings.Contains(logs, "apiRequest=") || strings.Contains(logs, "apiResponse=") {
+		t.Fatalf("verbose IVR request/response logs should stay off: %s", logs)
+	}
+	if !strings.Contains(logs, "provider_accepted") {
+		t.Fatalf("missing provider_accepted log: %s", logs)
 	}
 	if !strings.Contains(logs, "ivr_audit_enqueue commId=WC-ivr-1 table=IvrOutputTable") {
 		t.Fatalf("missing audit enqueue log: %s", logs)
@@ -367,8 +371,12 @@ func TestIVRRequestBody(t *testing.T) {
 	if strings.Contains(logs, "secret-ivr-password") {
 		t.Fatal("password leaked into logs")
 	}
-	if !strings.Contains(logs, "apiRequest=") || !strings.Contains(logs, "apiCurl=") || !strings.Contains(logs, "7014850582") {
-		t.Fatalf("expected redacted request/curl with MSISDN in logs: %s", logs)
+	// Request/curl/response dumps removed from INFO (WEC-117); MSISDN still goes on the wire.
+	if strings.Contains(logs, "apiCurl=") || strings.Contains(logs, "apiRequest=") || strings.Contains(logs, "apiResponse=") {
+		t.Fatalf("verbose IVR request/response logs should stay off: %s", logs)
+	}
+	if body["MSISDN"] != "7014850582" {
+		t.Fatalf("MSISDN missing from request body: %s", raw)
 	}
 	if body["UserName"] == "" || body["Password"] == "" {
 		t.Fatalf("credentials missing from the request body: %s", raw)
