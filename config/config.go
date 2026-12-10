@@ -24,6 +24,21 @@ import (
 
 var Configs models.Config
 
+// WhatsappMarketingOutputTableForClient returns the Marketing WA Output table for client.
+// Trustfin uses fixed TrustfinComm* names; WeCredit uses COMM_WHATSAPP_MARKETING_OUTPUT_TABLE_NAME.
+func WhatsappMarketingOutputTableForClient(client string) string {
+	if strings.EqualFold(strings.TrimSpace(client), variables.TrustFin) {
+		return variables.TrustfinCommWhatsappMarketingOutputTable
+	}
+
+	table := strings.TrimSpace(Configs.CommWhatsappMarketingOutputTable)
+	if table != "" {
+		return table
+	}
+	
+	return "dbo.CommWhatsappMarketingOutput"
+}
+
 func LoadConfigs() error {
 	if err := LoadEnvironmentConfigs(); err != nil {
 		return err
@@ -152,11 +167,12 @@ func LoadEnvironmentConfigs() error {
 
 // logChannelAuditToggles records the resolved WeCredit, ZapCash, and Core write flags.
 func logChannelAuditToggles() {
-	database.SetChannelAuditFlags(Configs.CommInputOutputWriteWeCredit, Configs.CommInputOutputWriteZapCash, Configs.ZapCashV1InputOutputWrite)
+	database.SetChannelAuditFlags(Configs.CommInputOutputWriteWeCredit, Configs.CommInputOutputWriteZapCash, Configs.CommInputOutputWriteTrustfin, Configs.ZapCashV1InputOutputWrite)
 
-	utils.Info(fmt.Sprintf("channel audit toggles: comm_wecredit=%t comm_zapcash=%t zapcash_v1=%t",
+	utils.Info(fmt.Sprintf("channel audit toggles: comm_wecredit=%t comm_zapcash=%t comm_trustfin=%t zapcash_v1=%t",
 		database.CommWriteEnabled(variables.WeCredit, Configs.CommInputOutputWriteWeCredit, Configs.CommInputOutputWriteZapCash),
 		database.CommWriteEnabled(variables.ZapCash, Configs.CommInputOutputWriteWeCredit, Configs.CommInputOutputWriteZapCash),
+		database.CommWriteEnabled(variables.TrustFin, Configs.CommInputOutputWriteWeCredit, Configs.CommInputOutputWriteZapCash),
 		database.ZapCashV1WriteEnabled(Configs.ZapCashV1InputOutputWrite),
 	))
 }
@@ -442,6 +458,7 @@ func ApplyAppConfigValues(candidate *models.Config, values map[string]string) {
 var supportedCommWriteWorkerLanes = map[string]struct{}{
 	"wecredit:sms":      {},
 	"wecredit:whatsapp": {},
+	"trustfin:whatsapp": {},
 	"zapcash:rcs":       {},
 	"zapcash:whatsapp":  {},
 	"zapcash:ivr":       {},

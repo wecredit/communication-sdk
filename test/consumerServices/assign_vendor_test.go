@@ -35,3 +35,25 @@ func TestAssignVendorEmptyEmailStillDefaultsToSINCH(t *testing.T) {
 		t.Fatalf("Vendor = %q, want SINCH", data.Vendor)
 	}
 }
+
+func TestAssignVendorTrustfinWhatsappRejectsNonSinch(t *testing.T) {
+	rejected := sdkModels.CommApiRequestBody{
+		Client:  variables.TrustFin,
+		Channel: variables.WhatsApp,
+		Vendor:  variables.TIMES,
+		CommId:  "tf-wa-times",
+	}
+	if consumerServices.AcceptAssignedVendorForTest(&rejected) {
+		t.Fatal("Trustfin WhatsApp must reject TIMES")
+	}
+
+	accepted := sdkModels.CommApiRequestBody{
+		Client:  variables.TrustFin,
+		Channel: variables.WhatsApp,
+		Vendor:  variables.SINCH,
+		CommId:  "tf-wa-sinch",
+	}
+	if !consumerServices.AcceptAssignedVendorForTest(&accepted) {
+		t.Fatal("Trustfin WhatsApp must accept SINCH")
+	}
+}

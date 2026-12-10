@@ -248,7 +248,16 @@ func writeMarketingSMS(ctx context.Context, db *gorm.DB, records []Record) error
 }
 
 func writeMarketingWhatsapp(ctx context.Context, db *gorm.DB, records []Record) error {
-	table, err := approvedTable(config.Configs.CommWhatsappMarketingOutputTable)
+	if len(records) == 0 {
+		return nil
+	}
+	client := strings.TrimSpace(records[0].Client)
+	for _, record := range records[1:] {
+		if !strings.EqualFold(strings.TrimSpace(record.Client), client) {
+			return fmt.Errorf("WhatsApp persistence batch mixes clients %q and %q", client, record.Client)
+		}
+	}
+	table, err := approvedTable(config.WhatsappMarketingOutputTableForClient(client))
 	if err != nil {
 		return err
 	}

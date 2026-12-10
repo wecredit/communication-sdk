@@ -173,7 +173,7 @@ func scheduleWATokenRefresh(client, key string, tok *extapimodels.SinchTokenResp
 			var newTok *extapimodels.SinchTokenResponse
 			var err error
 			if strings.TrimSpace(refreshTok) != "" {
-				newTok, err = refreshSinchWhatsappToken(refreshTok)
+				newTok, err = refreshSinchWhatsappToken(client, refreshTok)
 			}
 
 			if err != nil || newTok == nil || newTok.AccessToken == "" {
@@ -257,7 +257,7 @@ func fetchSinchWhatsappTokenLive(client string) (*extapimodels.SinchTokenRespons
 	return tok, nil
 }
 
-func refreshSinchWhatsappToken(refreshToken string) (*extapimodels.SinchTokenResponse, error) {
+func refreshSinchWhatsappToken(client, refreshToken string) (*extapimodels.SinchTokenResponse, error) {
 	generateTokenURL := config.Configs.SinchWhatsappTokenApiUrl
 	if generateTokenURL == "" {
 		return nil, fmt.Errorf("SINCH_GENERATE_TOKEN_API_URL is not set")
@@ -265,7 +265,7 @@ func refreshSinchWhatsappToken(refreshToken string) (*extapimodels.SinchTokenRes
 
 	tokenPayload := map[string]string{
 		"grant_type":    "refresh_token",
-		"client_id":     config.Configs.SinchWhatsappClientId,
+		"client_id":     sinchWhatsappOAuthClientID(client),
 		"refresh_token": refreshToken,
 	}
 
@@ -292,20 +292,48 @@ func refreshSinchWhatsappToken(refreshToken string) (*extapimodels.SinchTokenRes
 	return tok, nil
 }
 
+// SinchWhatsappTokenPayloadForTest exposes credential routing for unit tests.
+func SinchWhatsappTokenPayloadForTest(client string) map[string]string {
+	return sinchWhatsappTokenPayload(client)
+}
+
+// SinchWhatsappOAuthClientIDForTest exposes refresh/mint client_id routing for tests.
+func SinchWhatsappOAuthClientIDForTest(client string) string {
+	return sinchWhatsappOAuthClientID(client)
+}
+
+func sinchWhatsappOAuthClientID(client string) string {
+	switch strings.ToLower(strings.TrimSpace(client)) {
+	case variables.TrustFin:
+		return config.Configs.TrustfinSinchWhatsappClientId
+	default:
+		return config.Configs.SinchWhatsappClientId
+	}
+}
+
 func sinchWhatsappTokenPayload(client string) map[string]string {
-	if client == variables.CreditSea {
+	switch strings.ToLower(strings.TrimSpace(client)) {
+	case variables.CreditSea:
 		return map[string]string{
 			"grant_type": config.Configs.SinchWhatsappGrantType,
 			"client_id":  config.Configs.SinchWhatsappClientId,
 			"username":   config.Configs.CreditSeaSinchWhatsappUsername,
 			"password":   config.Configs.CreditSeaSinchWhatsappPassword,
 		}
-	}
-
-	return map[string]string{
-		"grant_type": config.Configs.SinchWhatsappGrantType,
-		"client_id":  config.Configs.SinchWhatsappClientId,
-		"username":   config.Configs.SinchWhatsappUserName,
-		"password":   config.Configs.SinchWhatsappPassword,
+	case variables.TrustFin:
+		// Trustfin OAuth app + user/password are dedicated; never fall back to WeCredit.
+		return map[string]string{
+			"grant_type": config.Configs.TrustfinSinchWhatsappGrantType,
+			"client_id":  config.Configs.TrustfinSinchWhatsappClientId,
+			"username":   config.Configs.TrustfinSinchWhatsappUsername,
+			"password":   config.Configs.TrustfinSinchWhatsappPassword,
+		}
+	default:
+		return map[string]string{
+			"grant_type": config.Configs.SinchWhatsappGrantType,
+			"client_id":  config.Configs.SinchWhatsappClientId,
+			"username":   config.Configs.SinchWhatsappUserName,
+			"password":   config.Configs.SinchWhatsappPassword,
+		}
 	}
 }

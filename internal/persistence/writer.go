@@ -41,7 +41,10 @@ var writeRecordsAttempt = func(ctx context.Context, records []Record) error {
 		return writeRecords(ctx, database.DBZapCashV1, records)
 	}
 
-	return writeRecords(ctx, database.DBMarketing, records)
+	if len(records) == 0 {
+		return nil
+	}
+	return writeRecords(ctx, database.MarketingDBForClient(records[0].Client), records)
 }
 
 func SetWriteRecordsAttemptForTest(attempt func(context.Context, []Record) error, retryBase time.Duration) func() {
@@ -126,9 +129,29 @@ var defaultRuntime = &Runtime{
 	ownedClientCounts: make(map[string]int),
 }
 
+// writeAffinityFamily groups lease contention families. WeCredit and Trustfin
+// share Marketing SQL Server writers; ZapCash Core stays opposite.
+func writeAffinityFamily(client string) string {
+	switch strings.ToLower(strings.TrimSpace(client)) {
+	case "wecredit", "trustfin":
+		return "wecredit"
+	case "zapcash":
+		return "zapcash"
+	default:
+		return strings.ToLower(strings.TrimSpace(client))
+	}
+}
+
+// WriteAffinityFamilyForTest exposes Marketing vs ZapCash lease grouping.
+func WriteAffinityFamilyForTest(client string) string {
+	return writeAffinityFamily(client)
+}
+
 // preferredWriteClientAffinity picks a stable client preference from hostname so
 // two ECS tasks tend to split Marketing vs ZapCash writer leases instead of one
 // task owning every lane (observed 2 Dec: one host held zap WA+RCS + wc WA).
+// Trustfin WhatsApp is Marketing-family (same as WeCredit), so a Marketing-
+// preferring task takes trustfin:whatsapp without cross-client deferral.
 func preferredWriteClientAffinity() string {
 	host, err := os.Hostname()
 	if err != nil || strings.TrimSpace(host) == "" {
@@ -164,9 +187,12 @@ func Start(ctx context.Context) error {
 	if runtime.redis == nil {
 		return fmt.Errorf("async persistence configured but Redis is unavailable")
 	}
-	needsMarketing, needsCore := asyncLaneDatabaseNeeds()
+	needsMarketing, needsTrustfinMarketing, needsCore := asyncLaneDatabaseNeeds()
 	if needsMarketing && database.DBMarketing == nil {
 		return fmt.Errorf("async persistence configured but Marketing database is unavailable")
+	}
+	if needsTrustfinMarketing && database.DBTrustfinMarketing == nil {
+		return fmt.Errorf("async persistence configured but TrustFin Marketing database is unavailable")
 	}
 	if needsCore && database.DBZapCashV1 == nil {
 		return fmt.Errorf("async persistence configured but ZapCash Core database is unavailable")
@@ -271,7 +297,7 @@ func (r *Runtime) runLeaseContender(stream, lane, mapper string) {
 	ticker := time.NewTicker(writerLeaseRetry)
 	defer ticker.Stop()
 	preferClient := preferredWriteClientAffinity()
-	laneClient := strings.SplitN(lane, ":", 2)[0]
+	laneClient := writeAffinityFamily(strings.SplitN(lane, ":", 2)[0])
 	nextCrossClientTry := time.Time{}
 
 	for {
@@ -778,7 +804,7 @@ func businessIdentity(record Record) string {
 }
 
 // asyncLaneDatabaseNeeds reports which SQL pools enabled async lanes require.
-func asyncLaneDatabaseNeeds() (needsMarketing, needsCore bool) {
+func asyncLaneDatabaseNeeds() (needsMarketing, needsTrustfinMarketing, needsCore bool) {
 	for key := range supportedChannels {
 		parts := strings.SplitN(key, ":", 2)
 		if len(parts) != 2 || !AsyncEnabled(parts[0], parts[1]) {
@@ -789,10 +815,14 @@ func asyncLaneDatabaseNeeds() (needsMarketing, needsCore bool) {
 			needsCore = true
 			continue
 		}
+		if strings.EqualFold(parts[0], "trustfin") {
+			needsTrustfinMarketing = true
+			continue
+		}
 		needsMarketing = true
 	}
 
-	return needsMarketing, needsCore
+	return needsMarketing, needsTrustfinMarketing, needsCore
 }
 
 func businessLockKey(lane string, record Record) string {

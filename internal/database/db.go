@@ -14,10 +14,11 @@ import (
 )
 
 var (
-	DBanalytics *gorm.DB
-	DBtechRead  *gorm.DB
-	DBtechWrite *gorm.DB
-	DBMarketing *gorm.DB
+	DBanalytics         *gorm.DB
+	DBtechRead          *gorm.DB
+	DBtechWrite         *gorm.DB
+	DBMarketing         *gorm.DB
+	DBTrustfinMarketing *gorm.DB
 	// DBZapCashV1 is the Core pool for ZapCash channel Input/Output audit rows.
 	// It stays nil when the toggle is off or the connection cannot be opened.
 	DBZapCashV1 *gorm.DB
@@ -175,6 +176,66 @@ func connectMarketingDB(config models.Config) error {
 	return nil
 }
 
+// TrustfinMarketingConnParams returns dedicated Trustfin Marketing connection
+// fields when DB_NAME_TRUSTFIN_MARKETING is set. Empty name → skip (ok, blank).
+// Missing server/user/password fails closed — no WeCredit Marketing/Analytical fallback.
+func TrustfinMarketingConnParams(config models.Config) (server, port, user, password, name string, err error) {
+	name = strings.TrimSpace(config.DbNameTrustfinMarketing)
+	if name == "" {
+		return "", "", "", "", "", nil
+	}
+	server = strings.TrimSpace(config.DbServerTrustfinMarketing)
+	user = strings.TrimSpace(config.DbUserTrustfinMarketing)
+	password = strings.TrimSpace(config.DbPasswordTrustfinMarketing)
+	if server == "" || user == "" || password == "" {
+		return "", "", "", "", "", fmt.Errorf("DB_NAME_TRUSTFIN_MARKETING is set; require DB_SERVER_TRUSTFIN_MARKETING, DB_USER_TRUSTFIN_MARKETING, and DB_PASSWORD_TRUSTFIN_MARKETING (no WeCredit Marketing credential fallback)")
+	}
+	port = strings.TrimSpace(config.DbPortTrustfinMarketing)
+	if port == "" {
+		port = "1433"
+	}
+	return server, port, user, password, name, nil
+}
+
+func connectTrustfinMarketingDB(config models.Config) error {
+	server, port, user, password, name, err := TrustfinMarketingConnParams(config)
+	if err != nil {
+		return err
+	}
+
+	if name == "" {
+		utils.Info("TrustFin Marketing DB name not set, skipping TrustFin Marketing SQL Server connection.")
+		return nil
+	}
+	if DBTrustfinMarketing != nil {
+		utils.Info("TrustFin Marketing DB already connected, skipping initialization.")
+		return nil
+	}
+
+	dsn := GetDSN(user, password, server, port, name)
+	db, err := gorm.Open(sqlserver.Open(dsn), &gorm.Config{})
+	if err != nil {
+		return fmt.Errorf("failed to connect to TrustFin Marketing DB: %w", err)
+	}
+
+	if err := applyPoolLimits(db, config.DbMaxOpenConnsMarketing, config.DbMaxIdleConnsMarketing, config.DbConnMaxLifetime, "TrustFin Marketing DB", "DB_MAX_OPEN_CONNS_MARKETING", "DB_MAX_IDLE_CONNS_MARKETING", defaultMarketingMaxOpenConns, defaultMarketingMaxIdleConns); err != nil {
+		return err
+	}
+
+	DBTrustfinMarketing = db
+	utils.Info("Database connection established for TrustFin Marketing DB.")
+	return nil
+}
+
+// MarketingDBForClient returns the Marketing SQL Server pool for marketing dispatches.
+func MarketingDBForClient(client string) *gorm.DB {
+	if strings.EqualFold(strings.TrimSpace(client), "trustfin") {
+		return DBTrustfinMarketing
+	}
+
+	return DBMarketing
+}
+
 // ConnectDB initializes the database connection pool for the given database type
 func ConnectDB(dbType string, config models.Config) error {
 	switch dbType {
@@ -190,7 +251,11 @@ func ConnectDB(dbType string, config models.Config) error {
 		}
 		return nil
 	case Marketing:
-		return connectMarketingDB(config)
+		if err := connectMarketingDB(config); err != nil {
+			return err
+		}
+
+		return connectTrustfinMarketingDB(config)
 	default:
 		return fmt.Errorf("invalid database type: %s", dbType)
 	}
@@ -229,6 +294,14 @@ func PingMarketingDB() error {
 		return nil
 	}
 	return pingDatabase(DBMarketing, "Marketing DB")
+}
+
+func PingTrustfinMarketingDB() error {
+	if DBTrustfinMarketing == nil {
+		return nil
+	}
+
+	return pingDatabase(DBTrustfinMarketing, "TrustFin Marketing DB")
 }
 
 // PingAnalyticsDB pings the Analytics database connection
