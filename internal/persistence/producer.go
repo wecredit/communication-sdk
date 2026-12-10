@@ -357,8 +357,15 @@ func streamBudget(client, channel string) int64 {
 var supportedChannels = map[string]string{
 	"wecredit:sms":      MapperMarketingSMS,
 	"wecredit:whatsapp": MapperMarketingWhatsapp,
+	"trustfin:whatsapp": MapperMarketingWhatsapp,
 	"zapcash:rcs":       MapperZapCashRcsCore,
 	"zapcash:whatsapp":  MapperZapCashWhatsappCore,
 	"zapcash:ivr":       MapperZapCashIvrCore,
 	"zapcash:push":      MapperZapCashPushCore,
+}
+
+// SupportedChannelMapperForTest exposes async lane registration for unit tests.
+func SupportedChannelMapperForTest(key string) (string, bool) {
+	mapper, ok := supportedChannels[key]
+	return mapper, ok
 }

@@ -101,13 +101,13 @@ func TestInsertRowSyncSkipsWhenNoPool(t *testing.T) {
 
 func TestInsertRowSyncReturnsBusyBeforeInsert(t *testing.T) {
 	prevDB := database.DBtechWrite
-	weCredit, zapCash, v1 := database.ChannelAuditFlags()
+	weCredit, zapCash, trustfin, v1 := database.ChannelAuditFlags()
 	t.Cleanup(func() {
 		database.DBtechWrite = prevDB
-		database.SetChannelAuditFlags(weCredit, zapCash, v1)
+		database.SetChannelAuditFlags(weCredit, zapCash, trustfin, v1)
 	})
 	database.DBtechWrite = &gorm.DB{}
-	database.SetChannelAuditFlags("true", zapCash, v1)
+	database.SetChannelAuditFlags("true", zapCash, "true", v1)
 
 	release := make(chan struct{})
 	done := make(chan struct{}, database.AuditInsertSlotCap())

@@ -275,6 +275,7 @@ func ConsumerQueueURLs() []string {
 	add(config.Configs.AwsZapCashPushQueueUrl)
 	// WeCredit + TrustFin WhatsApp SQS-direct staging target.
 	add(config.Configs.AwsWeCreditWhatsappQueueUrl)
+	add(config.Configs.AwsTrustfinWhatsappQueueUrl)
 	return urls
 }
 
@@ -307,9 +308,6 @@ func ZapCashDirectQueueURLs() []string {
 // message contracts cannot be determined from the received queue URL.
 func ValidateConsumerQueueURLs() error {
 	zapCashURLs := ZapCashDirectQueueURLs()
-	if len(zapCashURLs) == 0 {
-		return nil
-	}
 	for _, zapURL := range zapCashURLs {
 		for _, collision := range []struct {
 			envName string
@@ -318,6 +316,7 @@ func ValidateConsumerQueueURLs() error {
 			{"AWS_QUEUE_URL", config.Configs.AwsQueueUrl},
 			{"AWS_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsWeCreditSmsQueueUrl},
 			{"AWS_WECREDIT_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditWhatsappQueueUrl},
+			{"AWS_TRUSTFIN_WHATSAPP_QUEUE_URL", config.Configs.AwsTrustfinWhatsappQueueUrl},
 		} {
 			other := strings.TrimSpace(collision.url)
 			if other != "" && other == zapURL {
@@ -326,9 +325,32 @@ func ValidateConsumerQueueURLs() error {
 		}
 	}
 
-	// Shared ZapCash must also differ from each per-channel URL: equal values
-	// dedupe to one poller and queuePersistenceLane assigns that channel's
-	// admission lane, so high_water on WA/RCS/IVR/PUSH would block mixed traffic.
+	trustfinWA := strings.TrimSpace(config.Configs.AwsTrustfinWhatsappQueueUrl)
+	if trustfinWA != "" {
+		for _, collision := range []struct {
+			envName string
+			url     string
+		}{
+			{"AWS_QUEUE_URL", config.Configs.AwsQueueUrl},
+			{"AWS_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsWeCreditSmsQueueUrl},
+			{"AWS_WECREDIT_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditWhatsappQueueUrl},
+			{"AWS_ZAPCASH_QUEUE_URL", config.Configs.AwsZapCashQueueUrl},
+			{"AWS_ZAPCASH_WHATSAPP_QUEUE_URL", config.Configs.AwsZapCashWhatsappQueueUrl},
+			{"AWS_ZAPCASH_RCS_QUEUE_URL", config.Configs.AwsZapCashRcsQueueUrl},
+			{"AWS_ZAPCASH_IVR_QUEUE_URL", config.Configs.AwsZapCashIvrQueueUrl},
+			{"AWS_ZAPCASH_PUSH_QUEUE_URL", config.Configs.AwsZapCashPushQueueUrl},
+		} {
+			other := strings.TrimSpace(collision.url)
+			if other != "" && other == trustfinWA {
+				return fmt.Errorf("TrustFin WhatsApp queue URL %s must differ from %s", trustfinWA, collision.envName)
+			}
+		}
+	}
+
+	// Dedicated consumer URLs must be pairwise unique. Equal ZapCash shared vs
+	// per-channel values dedupe to one poller and queuePersistenceLane assigns
+	// that channel's admission lane (high_water on WA/RCS/IVR/PUSH would block
+	// mixed traffic). Trustfin WA must also stay distinct from those ZapCash URLs.
 	channelURLs := []struct {
 		envName string
 		url     string
@@ -338,6 +360,7 @@ func ValidateConsumerQueueURLs() error {
 		{"AWS_ZAPCASH_RCS_QUEUE_URL", config.Configs.AwsZapCashRcsQueueUrl},
 		{"AWS_ZAPCASH_IVR_QUEUE_URL", config.Configs.AwsZapCashIvrQueueUrl},
 		{"AWS_ZAPCASH_PUSH_QUEUE_URL", config.Configs.AwsZapCashPushQueueUrl},
+		{"AWS_TRUSTFIN_WHATSAPP_QUEUE_URL", config.Configs.AwsTrustfinWhatsappQueueUrl},
 	}
 
 	seen := make(map[string]string)
@@ -433,6 +456,21 @@ func parseRedriveMaxReceiveCountValue(raw json.RawMessage) (int, error) {
 	return asNumber, nil
 }
 
+func isMarketingWhatsappConsumerQueueURL(url, wecreditWhatsappQueueURL string) bool {
+	url = strings.TrimSpace(url)
+	if url == "" {
+		return false
+	}
+
+	if wecreditWhatsappQueueURL != "" && strings.EqualFold(url, strings.TrimSpace(wecreditWhatsappQueueURL)) {
+		return true
+	}
+
+	trustfin := strings.TrimSpace(config.Configs.AwsTrustfinWhatsappQueueUrl)
+
+	return trustfin != "" && strings.EqualFold(url, trustfin)
+}
+
 // PrepareConsumerQueues validates queue URLs and redrive policies for WhatsApp
 // and ZapCash direct queues (force-ACK uses maxReceiveCount−1).
 func PrepareConsumerQueues(client sqsQueueAttributesAPI, queueURLs []string, whatsappQueueURL string) []ConsumerQueueRuntime {
@@ -450,16 +488,17 @@ func PrepareConsumerQueues(client sqsQueueAttributesAPI, queueURLs []string, wha
 		}
 
 		runtime := ConsumerQueueRuntime{URL: url}
-		if whatsappQueueURL != "" && strings.EqualFold(url, whatsappQueueURL) {
+		if isMarketingWhatsappConsumerQueueURL(url, whatsappQueueURL) {
 			maxReceiveCount, err := LoadWhatsappRedriveMaxReceiveCount(client, url)
 			if err != nil {
 				utils.Error(fmt.Errorf("WhatsApp consumer disabled: %v", err))
-				metrics.CountByReason("MarketingWhatsappQueueConfigError", "wecredit-whatsapp", "invalid_redrive_policy", 1)
+				laneClient, laneChannel := queuePersistenceLane(url)
+				metrics.CountByReason("MarketingWhatsappQueueConfigError", strings.TrimSpace(laneClient+"-"+laneChannel), "invalid_redrive_policy", 1)
 				continue
 			}
 
 			runtime.RedriveMaxReceiveCount = maxReceiveCount
-			utils.Info(fmt.Sprintf("validated WhatsApp SQS redrive policy maxReceiveCount=%d", maxReceiveCount))
+			utils.Info(fmt.Sprintf("validated WhatsApp SQS redrive policy queue=%s maxReceiveCount=%d", url, maxReceiveCount))
 		} else if _, isZap := zapCashURLs[url]; isZap {
 			maxReceiveCount, err := LoadWhatsappRedriveMaxReceiveCount(client, url)
 			if err != nil {
@@ -623,6 +662,9 @@ func queuePersistenceLane(queueURL string) (string, string) {
 	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsWeCreditWhatsappQueueUrl) {
 		return "wecredit", "whatsapp"
 	}
+	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsTrustfinWhatsappQueueUrl) {
+		return "trustfin", "whatsapp"
+	}
 	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsZapCashWhatsappQueueUrl) {
 		return "zapcash", "whatsapp"
 	}
@@ -641,6 +683,49 @@ func queuePersistenceLane(queueURL string) (string, string) {
 
 func QueuePersistenceLaneForTest(queueURL string) (string, string) {
 	return queuePersistenceLane(queueURL)
+}
+
+// QueueLaneRejectsClient is true when the queue has a dedicated lane client and
+// the payload Client does not match it (Trustfin/WeCredit/ZapCash channel queues).
+func QueueLaneRejectsClient(queueURL, client string) bool {
+	laneClient, _ := queuePersistenceLane(queueURL)
+	return laneClient != "" && !strings.EqualFold(strings.TrimSpace(client), laneClient)
+}
+
+// queueClientMismatchRedisAction reports whether a queue-client mismatch may
+// terminal a Redis claim for the payload client. Always false: GenerateRedisKeyForRequest
+// scopes blank Client to wecredit, so writing "queue client mismatch" would poison
+// marketing-{id}_wecredit_{channel} and suppress the real WeCredit send until FlushAll.
+// The returned key is diagnostic only (the field that would have been poisoned).
+func queueClientMismatchRedisAction(data sdkModels.CommApiRequestBody) (write bool, diagnosticKey string) {
+	return false, channelHelper.GenerateRedisKeyForRequest(data)
+}
+
+// QueueClientMismatchRedisActionForTest exposes queueClientMismatchRedisAction.
+func QueueClientMismatchRedisActionForTest(data sdkModels.CommApiRequestBody) (write bool, diagnosticKey string) {
+	return queueClientMismatchRedisAction(data)
+}
+
+// refuseQueueClientMismatch deletes a mismatched SQS message without touching Redis
+// claims derived from the payload Client (cross-client claim poisoning).
+func refuseQueueClientMismatch(ctx context.Context, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, data sdkModels.CommApiRequestBody) (bool, bool) {
+	laneClient, _ := queuePersistenceLane(queueURL)
+	writeRedis, poisonKey := queueClientMismatchRedisAction(data)
+	utils.Error(fmt.Errorf(
+		"[Client:%s CommId:%s Channel:%s] queue lane expects client %q but payload client is %q; refusing send (redis_write=%v poison_key=%s)",
+		data.Client, data.CommId, data.Channel, laneClient, data.Client, writeRedis, poisonKey,
+	))
+
+	releaseZapCashClaimIfUnsent(data, queueURL, false)
+	if writeRedis {
+		_ = channelHelper.UpdateRedisErrorMessage(data, "queue client mismatch")
+	}
+	deleted, err := deleteMessage(ctx, sqsClient, queueURL, msg, data)
+	if !deleted {
+		utils.Error(fmt.Errorf("failed to delete queue client mismatch message: %v", err))
+	}
+
+	return true, deleted
 }
 
 // EnsureAsyncAdmissionOrDeferForTest exposes ensureAsyncAdmissionOrDefer for tests.
@@ -1119,6 +1204,10 @@ func handleShutdown(cancelFunc context.CancelFunc) {
 func processMessage(ctx context.Context, sqsClient *sqs.SQS, queueURL string, msgWrapper MessageWrapper) (bool, bool) {
 	msg := msgWrapper.Message
 	data := msgWrapper.Payload
+
+	if QueueLaneRejectsClient(queueURL, data.Client) {
+		return refuseQueueClientMismatch(ctx, sqsClient, queueURL, msg, data)
+	}
 
 	// redis check : mobile_channel already exists. no api hit. upsert query.  redis key : mobile_channel -> sinch_responseid -> database insert.
 	// continue
@@ -1788,9 +1877,13 @@ func handleMarketingWhatsapp(ctx context.Context, data sdkModels.CommApiRequestB
 					return nil
 				},
 				func() error {
+					marketingDB := database.MarketingDBForClient(payload.Client)
+					if marketingDB == nil {
+						return fmt.Errorf("marketing database unavailable for client %s", payload.Client)
+					}
 					return database.InsertData(
-						config.Configs.CommWhatsappMarketingOutputTable,
-						database.DBMarketing,
+						config.WhatsappMarketingOutputTableForClient(payload.Client),
+						marketingDB,
 						MapMarketingWhatsappOutput(payload, output),
 					)
 				},
@@ -1802,9 +1895,13 @@ func handleMarketingWhatsapp(ctx context.Context, data sdkModels.CommApiRequestB
 			return nil
 		},
 		OutputRecorded: func(sourceRowId int64) (bool, error) {
+			marketingDB := database.MarketingDBForClient(data.Client)
+			if marketingDB == nil {
+				return false, fmt.Errorf("marketing database unavailable for client %s", data.Client)
+			}
 			return database.CommWhatsappMarketingOutputExists(
-				database.DBMarketing,
-				config.Configs.CommWhatsappMarketingOutputTable,
+				marketingDB,
+				config.WhatsappMarketingOutputTableForClient(data.Client),
 				sourceRowId,
 			)
 		},
@@ -2514,12 +2611,12 @@ func AssignVendor(data *sdkModels.CommApiRequestBody) bool {
 	requestedVendor := strings.ToUpper(strings.TrimSpace(data.Vendor))
 	if requestedVendor != "" {
 		data.Vendor = requestedVendor
-		if channelHelper.IsVendorActive(data.Client, requestedVendor, data.Channel) {
-			utils.Debug(fmt.Sprintf("Preserved requested vendor: %s for client: %s, channel: %s, commId: %s", data.Vendor, data.Client, data.Channel, data.CommId))
-			return true
+		if !channelHelper.IsVendorActive(data.Client, requestedVendor, data.Channel) {
+			utils.Error(fmt.Errorf("requested vendor is not active for client: %s, channel: %s, commId: %s", data.Client, data.Channel, data.CommId))
+			return false
 		}
-		utils.Error(fmt.Errorf("requested vendor is not active for client: %s, channel: %s, commId: %s", data.Client, data.Channel, data.CommId))
-		return false
+		utils.Debug(fmt.Sprintf("Preserved requested vendor: %s for client: %s, channel: %s, commId: %s", data.Vendor, data.Client, data.Channel, data.CommId))
+		return acceptAssignedVendor(data)
 	}
 
 	if data.Client == variables.CreditSea || data.Channel == variables.Email {
@@ -2532,7 +2629,22 @@ func AssignVendor(data *sdkModels.CommApiRequestBody) bool {
 		data.Vendor = GetVendorByClientAndChannel(data.Channel, data.Client, data.CommId)
 		utils.Debug(fmt.Sprintf("Assigned vendor: %s for client: %s, channel: %s, commId: %s", data.Vendor, data.Client, data.Channel, data.CommId))
 	}
+	return acceptAssignedVendor(data)
+}
+
+func acceptAssignedVendor(data *sdkModels.CommApiRequestBody) bool {
+	if strings.EqualFold(strings.TrimSpace(data.Client), variables.TrustFin) &&
+		strings.EqualFold(strings.TrimSpace(data.Channel), variables.WhatsApp) &&
+		!strings.EqualFold(strings.TrimSpace(data.Vendor), variables.SINCH) {
+		utils.Error(fmt.Errorf("trustfin WhatsApp requires SINCH vendor, got %q commId=%s", data.Vendor, data.CommId))
+		return false
+	}
 	return true
+}
+
+// AcceptAssignedVendorForTest exposes Trustfin WhatsApp SINCH-only gating for unit tests.
+func AcceptAssignedVendorForTest(data *sdkModels.CommApiRequestBody) bool {
+	return acceptAssignedVendor(data)
 }
 
 func rejectRequestedVendor(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {
@@ -3052,6 +3164,11 @@ func isMarketingWPDispatch(data sdkModels.CommApiRequestBody) bool {
 	return strings.EqualFold(strings.TrimSpace(data.Source), "marketing") && data.SourceRowId != 0
 }
 
+// ClaimOrSkipMarketingDispatchForTest exposes claimOrSkipMarketingDispatch.
+func ClaimOrSkipMarketingDispatchForTest(data sdkModels.CommApiRequestBody) (skipSend, campaignDuplicate bool, redisTxn, redisErr string, err error) {
+	return claimOrSkipMarketingDispatch(data)
+}
+
 func claimOrSkipMarketingDispatch(data sdkModels.CommApiRequestBody) (skipSend, campaignDuplicate bool, redisTxn, redisErr string, err error) {
 	redisKey := channelHelper.GenerateRedisKeyForRequest(data)
 	exists, txn, errMsg, err := redis.GetMobileDataFromRedis(config.Configs.CommIdempotentKey, redisKey, redis.RDB)
@@ -3059,16 +3176,31 @@ func claimOrSkipMarketingDispatch(data sdkModels.CommApiRequestBody) (skipSend, 
 		return false, false, "", "", err
 	}
 
-	// A send finished before channel-scoped keys lives under the bare EventId.
+	// Pre-scoping WeCredit claims may live under bare marketing-{id} or
+	// marketing-{id}_{CHANNEL}. Any legacy existence — including a blank
+	// in-flight claim — must skip/reclaim like the scoped path; ignoring a
+	// non-terminal legacy field lets a new client-scoped claim double-send.
 	if !exists {
-		if legacyField, ok := channelHelper.LegacyMarketingClaimField(redis.RDB, data); ok {
+		for _, legacyField := range channelHelper.LegacyMarketingClaimFields(redis.RDB, data) {
 			legacyExists, legacyTxn, legacyErr, getErr := redis.GetMobileDataFromRedis(config.Configs.CommIdempotentKey, legacyField, redis.RDB)
 			if getErr != nil {
 				return false, false, "", "", getErr
 			}
-			if legacyExists && (strings.TrimSpace(legacyTxn) != "" || strings.TrimSpace(legacyErr) != "") {
-				return true, false, legacyTxn, legacyErr, nil
+
+			if !legacyExists {
+				continue
 			}
+
+			legacyErrLower := strings.ToLower(strings.TrimSpace(legacyErr))
+			if strings.TrimSpace(legacyTxn) == "" && strings.Contains(legacyErrLower, "shouldhitvendor is off") && channelHelper.ShouldHitVendor(data.Client, data.Channel) {
+				if relErr := redis.ReleaseMobileChannelHashField(redis.RDB, config.Configs.CommIdempotentKey, legacyField); relErr != nil {
+					return false, false, "", "", relErr
+				}
+				utils.Info(fmt.Sprintf("Reclaimed stale shouldHitVendor legacy redis block for EventId=%s field=%s (previous: %s)", data.EventId, legacyField, legacyErr))
+				continue
+			}
+
+			return true, false, legacyTxn, legacyErr, nil
 		}
 	}
 

@@ -33,6 +33,7 @@ type Config struct {
 	// the value is "false". ZapCash Core writes stay off unless the value is "true".
 	CommInputOutputWriteWeCredit string `envconfig:"COMM_INPUT_OUTPUT_WRITE_WECREDIT" default:"true"`
 	CommInputOutputWriteZapCash  string `envconfig:"COMM_INPUT_OUTPUT_WRITE_ZAPCASH" default:"true"`
+	CommInputOutputWriteTrustfin string `envconfig:"COMM_INPUT_OUTPUT_WRITE_TRUSTFIN" default:"true"`
 	ZapCashV1InputOutputWrite    string `envconfig:"ZAPCASH_V1_INPUT_OUTPUT_WRITE" default:"false"`
 
 	// ZapCash v1 Core pool for channel Input/Output audit rows.
@@ -54,8 +55,17 @@ type Config struct {
 	// WeCredit WhatsApp marketing tables (Marketing SQL Server). Marketing WA also
 	// dual-writes MySQL SdkWhatsappInputTable + WhatsappOutputTable (SMS parity).
 	// Lender WhatsApp continues to use MySQL WhatsappOutputTable only.
+	// WeCredit WhatsApp marketing tables. Trustfin WA Output uses fixed TrustfinComm* names.
 	CommWhatsappMarketingInputTable  string `envconfig:"COMM_WHATSAPP_MARKETING_INPUT_TABLE_NAME" default:"dbo.CommWhatsappMarketingInput"`
 	CommWhatsappMarketingOutputTable string `envconfig:"COMM_WHATSAPP_MARKETING_OUTPUT_TABLE_NAME" default:"dbo.CommWhatsappMarketingOutput"`
+
+	// TrustFin Marketing SQL Server (isolated from WeCredit Marketing).
+	// When DbNameTrustfinMarketing is set, server/user/password are required (no WC fallback).
+	DbServerTrustfinMarketing   string `envconfig:"DB_SERVER_TRUSTFIN_MARKETING"`
+	DbPortTrustfinMarketing     string `envconfig:"DB_PORT_TRUSTFIN_MARKETING"`
+	DbUserTrustfinMarketing     string `envconfig:"DB_USER_TRUSTFIN_MARKETING"`
+	DbPasswordTrustfinMarketing string `envconfig:"DB_PASSWORD_TRUSTFIN_MARKETING"`
+	DbNameTrustfinMarketing     string `envconfig:"DB_NAME_TRUSTFIN_MARKETING"`
 
 	// Aws Queue Details
 	QueueConnectionString string `envconfig:"AZURE_SERVICEBUS_CONNECTION_STRING"`
@@ -71,6 +81,8 @@ type Config struct {
 
 	// WeCredit WhatsApp staging queue. Leave unset in production until rate limiting is approved.
 	AwsWeCreditWhatsappQueueUrl string `envconfig:"AWS_WECREDIT_WHATSAPP_QUEUE_URL"`
+	// TrustFin WhatsApp marketing queue (Sinch-only; isolated Marketing DB).
+	AwsTrustfinWhatsappQueueUrl string `envconfig:"AWS_TRUSTFIN_WHATSAPP_QUEUE_URL"`
 	// Deprecated for WeCredit SMS isolation — kept only as optional SNS fallback if queue URL is empty.
 	AwsWeCreditSmsTopicArn string `envconfig:"AWS_WECREDIT_SMS_TOPIC_ARN"`
 	AwsQueueUrl            string `envconfig:"AWS_QUEUE_URL"`
@@ -191,6 +203,12 @@ type Config struct {
 	// Sinch Whatsapp CreditSea  Variables
 	CreditSeaSinchWhatsappUsername string `envconfig:"SINCH_CREDITSEA_API_USERNAME"`
 	CreditSeaSinchWhatsappPassword string `envconfig:"SINCH_CREDITSEA_API_PASSWORD"`
+
+	// TrustFin marketing WhatsApp (never falls back to WeCredit Sinch credentials).
+	TrustfinSinchWhatsappGrantType string `envconfig:"SINCH_TRUSTFIN_API_GRANT_TYPE"`
+	TrustfinSinchWhatsappClientId  string `envconfig:"SINCH_TRUSTFIN_API_CLIENT_ID"`
+	TrustfinSinchWhatsappUsername  string `envconfig:"SINCH_TRUSTFIN_API_USERNAME"`
+	TrustfinSinchWhatsappPassword  string `envconfig:"SINCH_TRUSTFIN_API_PASSWORD"`
 
 	// Times API Details
 	TimesWpApiUrl   string `envconfig:"TIMES_WP_API_URL"`

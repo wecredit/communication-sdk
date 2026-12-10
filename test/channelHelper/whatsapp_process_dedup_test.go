@@ -16,12 +16,19 @@ import (
 )
 
 func TestGenerateWhatsappProcessDedupKey(t *testing.T) {
-	if got := channelHelper.GenerateWhatsappProcessDedupKey(" Offer ", "7014850582"); got != "wecredit_whatsapp_offer_7014850582" {
+	if got := channelHelper.GenerateWhatsappProcessDedupKey("", " Offer ", "7014850582"); got != "wecredit_whatsapp_offer_7014850582" {
 		t.Fatalf("process key = %q", got)
+	}
+	if got := channelHelper.GenerateWhatsappProcessDedupKey("trustfin", "Offer", "7014850582"); got != "trustfin_whatsapp_offer_7014850582" {
+		t.Fatalf("trustfin process key = %q", got)
 	}
 	unflagged := sdkModels.CommApiRequestBody{Client: "wecredit", Channel: "WHATSAPP", Mobile: "7014850582", ProcessName: "Offer"}
 	if got := channelHelper.GenerateMarketingCampaignDedupKey(unflagged); got != "wecredit_whatsapp_7014850582" {
 		t.Fatalf("unflagged mobile key = %q", got)
+	}
+	trustfinWA := sdkModels.CommApiRequestBody{Client: "trustfin", Channel: "WHATSAPP", Mobile: "7014850582", ProcessName: "Offer"}
+	if got := channelHelper.GenerateMarketingCampaignDedupKey(trustfinWA); got != "trustfin_whatsapp_7014850582" {
+		t.Fatalf("trustfin mobile key = %q", got)
 	}
 }
 
@@ -92,6 +99,10 @@ func TestLegacyMarketingClaimField(t *testing.T) {
 	if field, ok := channelHelper.LegacyMarketingClaimField(client, sms); !ok || field != "marketing-7" {
 		t.Fatalf("own dedup key = %q, %v", field, ok)
 	}
+	fields := channelHelper.LegacyMarketingClaimFields(client, sms)
+	if len(fields) != 2 || fields[0] != "marketing-7" || fields[1] != "marketing-7_SMS" {
+		t.Fatalf("legacy fields = %#v, want bare + channel-only", fields)
+	}
 
 	stub.set(channelHelper.GenerateMarketingCampaignDedupKey(sms), "marketing-8")
 	if _, ok := channelHelper.LegacyMarketingClaimField(client, sms); ok {
@@ -99,9 +110,17 @@ func TestLegacyMarketingClaimField(t *testing.T) {
 	}
 
 	flagged := flaggedRow("marketing-9", "Offer", "7014850582")
-	stub.set(channelHelper.GenerateWhatsappProcessDedupKey("Offer", "7014850582"), "marketing-9")
+	stub.set(channelHelper.GenerateWhatsappProcessDedupKey("wecredit", "Offer", "7014850582"), "marketing-9")
 	if field, ok := channelHelper.LegacyMarketingClaimField(client, flagged); !ok || field != "marketing-9" {
 		t.Fatalf("flagged process key = %q, %v", field, ok)
+	}
+
+	trustfin := sdkModels.CommApiRequestBody{
+		EventId: "marketing-7", Client: "trustfin", Channel: "WHATSAPP", Mobile: "7014850582", ProcessName: "Offer",
+	}
+	stub.set(channelHelper.GenerateMarketingCampaignDedupKey(trustfin), "marketing-7")
+	if fields := channelHelper.LegacyMarketingClaimFields(client, trustfin); len(fields) != 0 {
+		t.Fatalf("trustfin must not adopt WeCredit legacy shapes: %#v", fields)
 	}
 
 	other := sdkModels.CommApiRequestBody{EventId: "query-campaign-1", Channel: "SMS", Mobile: "7014850582"}
@@ -115,6 +134,20 @@ func TestCampaignDuplicateMessage(t *testing.T) {
 	unflagged.IsFollowUpMessage = 0
 	if got := channelHelper.CampaignDuplicateMessage(unflagged); got != "whatsapp already sent today for mobile 7014850582" {
 		t.Fatalf("flag 0 message = %q", got)
+	}
+	trustfinUnflagged := flaggedRow("marketing-2", "Offer", "7014850582")
+	trustfinUnflagged.Client = "trustfin"
+	trustfinUnflagged.IsFollowUpMessage = 0
+	if got := channelHelper.CampaignDuplicateMessage(trustfinUnflagged); got != "whatsapp already sent today for mobile 7014850582" {
+		t.Fatalf("trustfin flag 0 message = %q", got)
+	}
+	if !channelHelper.SkipsMarketingWhatsappMobileDayCap(flaggedRow("marketing-3", "Offer", "7014850582")) {
+		t.Fatal("wecredit flagged row should skip mobile day cap")
+	}
+	trustfinFlagged := flaggedRow("marketing-4", "Offer", "7014850582")
+	trustfinFlagged.Client = "trustfin"
+	if !channelHelper.SkipsMarketingWhatsappMobileDayCap(trustfinFlagged) {
+		t.Fatal("trustfin flagged row should skip mobile day cap")
 	}
 	flagged := flaggedRow("marketing-1", "Offer", "7014850582")
 	got := channelHelper.CampaignDuplicateMessage(flagged)

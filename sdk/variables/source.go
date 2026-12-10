@@ -25,6 +25,12 @@ const (
 	ZapCash   string = "zapcash"
 )
 
+// TrustFin_Marketing WhatsApp campaign tables (live prefixed names; not ENV-driven).
+const (
+	TrustfinCommWhatsappMarketingInputTable  string = "dbo.TrustfinCommWhatsappMarketingInput"
+	TrustfinCommWhatsappMarketingOutputTable string = "dbo.TrustfinCommWhatsappMarketingOutput"
+)
+
 const (
 	TransactionalTemplateCategory string = "1"
 	PromotionalTemplateCategory   string = "2"

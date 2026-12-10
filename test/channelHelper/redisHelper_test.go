@@ -10,6 +10,7 @@ import (
 func TestGenerateRedisKeyForRequestUsesEventId(t *testing.T) {
 	key := channelHelper.GenerateRedisKeyForRequest(sdkModels.CommApiRequestBody{
 		Mobile:            "7014850582",
+		Client:            "wecredit",
 		Channel:           "SMS",
 		Stage:             0,
 		CommId:            "", // CommId generated later as WC-...
@@ -17,20 +18,21 @@ func TestGenerateRedisKeyForRequestUsesEventId(t *testing.T) {
 		ProcessName:       "fatakpay",
 		TemplateReference: "1707177200722881790",
 	})
-	if key != "marketing-10_SMS" {
-		t.Fatalf("got %q, want marketing-10_SMS", key)
+	if key != "marketing-10_wecredit_sms" {
+		t.Fatalf("got %q, want marketing-10_wecredit_sms", key)
 	}
 
 	other := channelHelper.GenerateRedisKeyForRequest(sdkModels.CommApiRequestBody{
 		Mobile:            "7014850582",
+		Client:            "wecredit",
 		Channel:           "SMS",
 		Stage:             0,
 		EventId:           "marketing-9",
 		ProcessName:       "truebalance",
 		TemplateReference: "1707177234912222297",
 	})
-	if other != "marketing-9_SMS" {
-		t.Fatalf("got %q, want marketing-9_SMS", other)
+	if other != "marketing-9_wecredit_sms" {
+		t.Fatalf("got %q, want marketing-9_wecredit_sms", other)
 	}
 	if key == other {
 		t.Fatal("distinct marketing rows must not share a Redis key")
@@ -40,21 +42,49 @@ func TestGenerateRedisKeyForRequestUsesEventId(t *testing.T) {
 func TestGenerateRedisKeyForRequestSeparatesMarketingChannelsWithSameId(t *testing.T) {
 	sms := channelHelper.GenerateRedisKeyForRequest(sdkModels.CommApiRequestBody{
 		Mobile:      "7086813018",
+		Client:      "wecredit",
 		Channel:     "SMS",
 		EventId:     "marketing-63370552",
 		ProcessName: "CREDITT",
 	})
 	whatsapp := channelHelper.GenerateRedisKeyForRequest(sdkModels.CommApiRequestBody{
 		Mobile:      "9000000000",
+		Client:      "wecredit",
 		Channel:     "whatsapp",
 		EventId:     "marketing-63370552",
 		ProcessName: "FLOT_UTILITY",
 	})
-	if sms != "marketing-63370552_SMS" {
-		t.Fatalf("SMS key = %q, want marketing-63370552_SMS", sms)
+	if sms != "marketing-63370552_wecredit_sms" {
+		t.Fatalf("SMS key = %q, want marketing-63370552_wecredit_sms", sms)
 	}
-	if whatsapp != "marketing-63370552_WHATSAPP" {
-		t.Fatalf("WhatsApp key = %q, want marketing-63370552_WHATSAPP", whatsapp)
+	if whatsapp != "marketing-63370552_wecredit_whatsapp" {
+		t.Fatalf("WhatsApp key = %q, want marketing-63370552_wecredit_whatsapp", whatsapp)
+	}
+}
+
+func TestGenerateRedisKeyForRequestSeparatesMarketingClientsWithSameId(t *testing.T) {
+	wecredit := channelHelper.GenerateRedisKeyForRequest(sdkModels.CommApiRequestBody{
+		Client:  "wecredit",
+		Channel: "WHATSAPP",
+		EventId: "marketing-100",
+	})
+	trustfin := channelHelper.GenerateRedisKeyForRequest(sdkModels.CommApiRequestBody{
+		Client:  "trustfin",
+		Channel: "WHATSAPP",
+		EventId: "marketing-100",
+	})
+	if wecredit != "marketing-100_wecredit_whatsapp" {
+		t.Fatalf("WeCredit key = %q", wecredit)
+	}
+	if trustfin != "marketing-100_trustfin_whatsapp" {
+		t.Fatalf("Trustfin key = %q", trustfin)
+	}
+	blankClient := channelHelper.GenerateRedisKeyForRequest(sdkModels.CommApiRequestBody{
+		Channel: "SMS",
+		EventId: "marketing-5",
+	})
+	if blankClient != "marketing-5_wecredit_sms" {
+		t.Fatalf("blank client defaults to wecredit: got %q", blankClient)
 	}
 }
 
