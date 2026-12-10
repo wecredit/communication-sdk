@@ -3581,13 +3581,9 @@ func enqueueMarketingSMS(ctx context.Context, data sdkModels.CommApiRequestBody,
 	record, err := persistence.MarketingSMSRecord(data, output, terminal)
 	if errors.Is(err, persistence.ErrMissingHitAt) {
 		hitAt := time.Now()
-		terminal.TransactionId = firstNonBlankPersistenceValue(terminal.TransactionId, fmt.Sprint(output["TransactionId"]))
+		terminal.TransactionId = firstNonBlankPersistenceValue(terminal.TransactionId, mapStringAudit(output, "TransactionId"))
 		terminal.ProviderMessageID = firstNonBlankPersistenceValue(terminal.ProviderMessageID, terminal.TransactionId)
-		terminal.Outcome = strings.TrimSpace(terminal.Outcome)
-		if terminal.Outcome == "" {
-			terminal.Outcome = strings.TrimSpace(fmt.Sprint(output["Outcome"]))
-		}
-
+		terminal.Outcome = firstNonBlankPersistenceValue(terminal.Outcome, mapStringAudit(output, "Outcome"))
 		if terminal.Outcome == "" {
 			if terminal.TransactionId != "" {
 				terminal.Outcome = "submitted"
@@ -3596,7 +3592,7 @@ func enqueueMarketingSMS(ctx context.Context, data sdkModels.CommApiRequestBody,
 			}
 		}
 
-		terminal.ErrorMessage = firstNonBlankPersistenceValue(terminal.ErrorMessage, fmt.Sprint(output["ResponseMessage"]))
+		terminal.ErrorMessage = firstNonBlankPersistenceValue(terminal.ErrorMessage, mapStringAudit(output, "ResponseMessage"))
 		if sealErr := channelHelper.SealRedisTerminalResult(data, terminal.TransactionId, terminal.ProviderMessageID, terminal.Outcome, terminal.ErrorMessage, hitAt); sealErr != nil {
 			return fmt.Errorf("seal SMS terminal timestamp: %w", sealErr)
 		}
@@ -3622,8 +3618,9 @@ func enqueueMarketingWhatsapp(ctx context.Context, data sdkModels.CommApiRequest
 	record, err := persistence.MarketingWhatsappRecord(data, output, terminal)
 	if errors.Is(err, persistence.ErrMissingHitAt) {
 		hitAt := time.Now()
-		terminal.TransactionId = firstNonBlankPersistenceValue(terminal.TransactionId, fmt.Sprint(output["TransactionId"]))
+		terminal.TransactionId = firstNonBlankPersistenceValue(terminal.TransactionId, mapStringAudit(output, "TransactionId"))
 		terminal.ProviderMessageID = firstNonBlankPersistenceValue(terminal.ProviderMessageID, terminal.TransactionId)
+		terminal.Outcome = firstNonBlankPersistenceValue(terminal.Outcome, mapStringAudit(output, "Outcome"))
 		if terminal.Outcome == "" {
 			if terminal.TransactionId != "" {
 				terminal.Outcome = "submitted"
@@ -3632,7 +3629,7 @@ func enqueueMarketingWhatsapp(ctx context.Context, data sdkModels.CommApiRequest
 			}
 		}
 
-		terminal.ErrorMessage = firstNonBlankPersistenceValue(terminal.ErrorMessage, fmt.Sprint(output["ResponseMessage"]))
+		terminal.ErrorMessage = firstNonBlankPersistenceValue(terminal.ErrorMessage, mapStringAudit(output, "ResponseMessage"))
 		if sealErr := channelHelper.SealRedisTerminalResult(data, terminal.TransactionId, terminal.ProviderMessageID, terminal.Outcome, terminal.ErrorMessage, hitAt); sealErr != nil {
 			return fmt.Errorf("seal WhatsApp terminal timestamp: %w", sealErr)
 		}
@@ -3651,9 +3648,11 @@ func enqueueMarketingWhatsapp(ctx context.Context, data sdkModels.CommApiRequest
 
 func firstNonBlankPersistenceValue(values ...string) string {
 	for _, value := range values {
-		if value = strings.TrimSpace(value); value != "" && value != "<nil>" {
-			return value
+		value = strings.TrimSpace(value)
+		if value == "" || strings.EqualFold(value, "<nil>") {
+			continue
 		}
+		return value
 	}
 
 	return ""

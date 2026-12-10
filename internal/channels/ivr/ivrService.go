@@ -160,10 +160,15 @@ func SendAttempt(ctx context.Context, data *sdkModels.CommApiRequestBody, inputA
 		}
 
 		utils.Info(fmt.Sprintf(
-			"provider_accepted commId=%s client=%s http=%d errCode=%s txn=%s apiRequest=%s apiCurl=%s apiResponse=%s",
+			"provider_accepted commId=%s client=%s http=%d errCode=%s txn=%s",
 			data.CommId, data.Client, result.HTTPStatus, result.ErrCode, result.TransactionID,
-			result.RequestJSON, result.ApiCurl, result.RawBody,
 		))
+		// Verbose vendor dumps kept off INFO (WEC-117). Uncomment for Pinnacle debug only.
+		// utils.Info(fmt.Sprintf(
+		// 	"provider_accepted commId=%s client=%s http=%d errCode=%s txn=%s apiRequest=%s apiCurl=%s apiResponse=%s",
+		// 	data.CommId, data.Client, result.HTTPStatus, result.ErrCode, result.TransactionID,
+		// 	result.RequestJSON, result.ApiCurl, result.RawBody,
+		// ))
 	} else {
 		category := result.RedisCategory
 		if category == "" {
@@ -176,13 +181,19 @@ func SendAttempt(ctx context.Context, data *sdkModels.CommApiRequestBody, inputA
 			logCategory = "provider_rejected"
 		}
 
-		// Exact response body + redacted request curl (Password=***). MSISDN kept for vendor review.
 		utils.Info(fmt.Sprintf(
-			"%s commId=%s client=%s http=%d errCode=%s errDesc=%q txn=%s camp=%s bodyLen=%d bodyFp=%s callErr=%v apiRequest=%s apiCurl=%s apiResponse=%s",
+			"%s commId=%s client=%s http=%d errCode=%s errDesc=%q txn=%s camp=%s bodyLen=%d bodyFp=%s callErr=%v",
 			logCategory, data.CommId, data.Client, result.HTTPStatus,
 			result.ErrCode, result.ErrDesc, result.TransactionID, result.CampaignID,
-			result.BodyLen, result.BodyFP, callErr, result.RequestJSON, result.ApiCurl, result.RawBody,
+			result.BodyLen, result.BodyFP, callErr,
 		))
+		// Exact response body + redacted request curl (Password=***). Commented — too noisy/PII-heavy for prod INFO (WEC-117).
+		// utils.Info(fmt.Sprintf(
+		// 	"%s commId=%s client=%s http=%d errCode=%s errDesc=%q txn=%s camp=%s bodyLen=%d bodyFp=%s callErr=%v apiRequest=%s apiCurl=%s apiResponse=%s",
+		// 	logCategory, data.CommId, data.Client, result.HTTPStatus,
+		// 	result.ErrCode, result.ErrDesc, result.TransactionID, result.CampaignID,
+		// 	result.BodyLen, result.BodyFP, callErr, result.RequestJSON, result.ApiCurl, result.RawBody,
+		// ))
 	}
 
 	return finalizeAudits(*data, inputAudit, templateName, result.IsSent, result.ResponseMessage, result.TransactionID, result.CampaignID)

@@ -193,6 +193,7 @@ func TestMarketingSMSRecordNormalizesTerminalOutcomes(t *testing.T) {
 	hitAt := time.Date(2026, 10, 29, 10, 30, 0, 0, time.UTC).Format(time.RFC3339Nano)
 	for input, want := range map[string]string{
 		"FAILED_FINAL": "FAILED", "SKIPPED": "FAILED", "ALREADY_DONE": "SENT",
+		"<nil>": "FAILED", "<NIL>": "FAILED", "UNKNOWN": "FAILED",
 	} {
 		t.Run(input, func(t *testing.T) {
 			record, err := persistence.MarketingSMSRecord(sdkModels.CommApiRequestBody{
@@ -205,6 +206,21 @@ func TestMarketingSMSRecordNormalizesTerminalOutcomes(t *testing.T) {
 				t.Fatalf("outcome = %q, want %q", record.Outcome, want)
 			}
 		})
+	}
+}
+
+func TestMarketingSMSRecordNilOutcomeWithTxnIsSent(t *testing.T) {
+	hitAt := time.Date(2026, 10, 29, 10, 30, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	record, err := persistence.MarketingSMSRecord(sdkModels.CommApiRequestBody{
+		Source: "marketing", SourceRowId: 42, Client: "wecredit", Channel: "SMS",
+	}, map[string]interface{}{"Outcome": nil}, redisModels.MobileChannelRedisData{
+		Outcome: "<nil>", TransactionId: "txn-1", HitAt: hitAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Outcome != "SENT" || record.TransactionID != "txn-1" {
+		t.Fatalf("record = %+v", record)
 	}
 }
 
