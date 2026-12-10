@@ -85,17 +85,7 @@ func MarketingSMSRecord(data sdkModels.CommApiRequestBody, output map[string]int
 	}
 
 	transactionID := firstNonBlank(terminal.ProviderMessageID, terminal.TransactionId, mapString(output, "TransactionId"))
-	outcome := strings.ToUpper(strings.TrimSpace(terminal.Outcome))
-	if outcome == "" {
-		outcome = strings.ToUpper(mapString(output, "Outcome"))
-	}
-
-	switch outcome {
-	case "SUBMITTED", "ALREADY_DONE", "SENT":
-		outcome = "SENT"
-	case "FAILED_FINAL", "SKIPPED", "REJECTED", "FAILED", "":
-		outcome = "FAILED"
-	}
+	outcome := normalizeMarketingSMSTrackingOutcome(terminal.Outcome, mapString(output, "Outcome"), transactionID)
 
 	normalized, err := database.NormalizeCommDispatchTrackingRow(database.CommDispatchTrackingRow{
 		Source: strings.TrimSpace(data.Source), SourceRowId: data.SourceRowId, Channel: "SMS",
@@ -577,6 +567,41 @@ func recordFromMessage(message redislib.XMessage) (Record, error) {
 	}
 
 	return record, nil
+}
+
+// normalizeMarketingSMSTrackingOutcome maps Redis / provider outcome tokens onto
+// CommDispatchTracking values. Unknown tokens (including fmt.Sprint(nil) → "<nil>")
+// must not reach NormalizeCommDispatchTrackingRow or async replay hold-ACKs forever.
+func normalizeMarketingSMSTrackingOutcome(terminalOutcome, outputOutcome, transactionID string) string {
+	outcome := strings.ToUpper(strings.TrimSpace(terminalOutcome))
+	if isBlankOutcomeToken(outcome) {
+		outcome = strings.ToUpper(strings.TrimSpace(outputOutcome))
+	}
+	if isBlankOutcomeToken(outcome) {
+		if strings.TrimSpace(transactionID) != "" {
+			return database.DispatchTrackingSent
+		}
+		return database.DispatchTrackingFailed
+	}
+
+	switch outcome {
+	case "SUBMITTED", "ALREADY_DONE", "SENT":
+		return database.DispatchTrackingSent
+	case "FAILED_FINAL", "SKIPPED", "REJECTED", "FAILED", "UNKNOWN":
+		return database.DispatchTrackingFailed
+	case database.DispatchTrackingSkippedDuplicate:
+		return database.DispatchTrackingSkippedDuplicate
+	default:
+		if strings.TrimSpace(transactionID) != "" {
+			return database.DispatchTrackingSent
+		}
+		return database.DispatchTrackingFailed
+	}
+}
+
+func isBlankOutcomeToken(value string) bool {
+	value = strings.TrimSpace(value)
+	return value == "" || strings.EqualFold(value, "<nil>")
 }
 
 func mapString(values map[string]interface{}, key string) string {
