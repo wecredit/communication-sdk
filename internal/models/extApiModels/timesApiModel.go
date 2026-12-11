@@ -43,6 +43,19 @@ type SmsRequestBody struct {
 	CampaignDate string `json:"CampaignDate,omitempty"`
 	// Base maps to Pinnacle SMS message.extrares for vendor reports.
 	Base string `json:"Base,omitempty"`
+
+	// VendorAccountsConfig overlay (Communication MySQL inventory).
+	// When AccountResolved is true, Hit* must use only these fields (no ENV splice).
+	// When false, empty account fields fall back to ENV/config.
+	AccountResolved    bool   `json:"-"`
+	AccountName        string `json:"-"`
+	AccountApiUrl      string `json:"-"`
+	AccountApiKey      string `json:"-"`
+	AccountUsername    string `json:"-"`
+	AccountPassword    string `json:"-"`
+	AccountDltEntityId string `json:"-"`
+	AccountSenderId    string `json:"-"`
+	AccountAppId       string `json:"-"`
 }
 
 type SmsResponse struct {

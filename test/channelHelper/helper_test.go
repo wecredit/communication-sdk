@@ -25,6 +25,25 @@ func TestPopulateSmsFieldsConvertsTemplateEntityID(t *testing.T) {
 	}
 }
 
+func TestPopulateSmsFieldsFillsPaymentLinkFromTemplateLinkMobile(t *testing.T) {
+	request := extapimodels.SmsRequestBody{Mobile: "9876543210"}
+	channelHelper.PopulateSmsFields(&request, map[string]interface{}{
+		"Link": "https://loanapply.jetfund.in/auth?partner_id=Trustfin&utm_medium=SMS&utm_campaign=<mobile>_RJ",
+	})
+	want := "https://loanapply.jetfund.in/auth?partner_id=Trustfin&utm_medium=SMS&utm_campaign=9876543210_RJ"
+	if request.PaymentLink != want {
+		t.Fatalf("PaymentLink = %q, want %q", request.PaymentLink, want)
+	}
+
+	request.PaymentLink = "https://wecredit.co.in/pre_auth=token"
+	channelHelper.PopulateSmsFields(&request, map[string]interface{}{
+		"Link": "https://loanapply.jetfund.in/auth?partner_id=Trustfin&utm_medium=SMS&utm_campaign=<mobile>_RJ",
+	})
+	if request.PaymentLink != "https://wecredit.co.in/pre_auth=token" {
+		t.Fatalf("payload PaymentLink should win, got %q", request.PaymentLink)
+	}
+}
+
 func TestFetchTemplateDataByReference(t *testing.T) {
 	msg := sdkModels.CommApiRequestBody{
 		ProcessName:       "fatakpay",
@@ -167,7 +186,7 @@ func TestFetchTemplateDataDoesNotCrossVendorWhenVendorExplicit(t *testing.T) {
 		Vendor:      "PINNACLE",
 	}
 	templates := map[string]map[string]interface{}{
-		"Process:nurture|Stage:1.01|Client:wecredit|Channel:SMS|Vendor:SINCH": {
+		"Process:NURTURE|Stage:1.01|Client:wecredit|Channel:SMS|Vendor:SINCH": {
 			"IsActive":     variables.Active,
 			"TemplateText": "hello",
 		},
@@ -229,7 +248,7 @@ func TestFetchTemplateDataSameVendorStageFallback(t *testing.T) {
 		Vendor:      "PINNACLE",
 	}
 	templates := map[string]map[string]interface{}{
-		"Process:nurture|Stage:1.02|Client:wecredit|Channel:SMS|Vendor:PINNACLE": {
+		"Process:NURTURE|Stage:1.02|Client:wecredit|Channel:SMS|Vendor:PINNACLE": {
 			"IsActive":     variables.Active,
 			"TemplateText": "fallback",
 		},
@@ -244,6 +263,34 @@ func TestFetchTemplateDataSameVendorStageFallback(t *testing.T) {
 	}
 	if data["TemplateText"] != "fallback" {
 		t.Fatalf("TemplateText = %v", data["TemplateText"])
+	}
+}
+
+func TestFetchTemplateDataProcessCaseInsensitive(t *testing.T) {
+	templates := map[string]map[string]interface{}{
+		"Process:TRUSTFIN_JETFUND|Stage:0.00|Client:api-engine-trustfin|Channel:SMS|Vendor:PINNACLE": {
+			"IsActive":     variables.Active,
+			"TemplateText": "jetfund sms",
+		},
+	}
+	for _, process := range []string{"trustfin_jetfund", "TRUSTFIN_JETFUND", "Trustfin_Jetfund"} {
+		msg := sdkModels.CommApiRequestBody{
+			ProcessName: process,
+			Stage:       0,
+			Client:      "api-engine-trustfin",
+			Channel:     "SMS",
+			Vendor:      "PINNACLE",
+		}
+		data, vendor, err := channelHelper.FetchTemplateData(msg, templates)
+		if err != nil {
+			t.Fatalf("ProcessName=%q: unexpected error: %v", process, err)
+		}
+		if vendor != "PINNACLE" {
+			t.Fatalf("ProcessName=%q: vendor = %q", process, vendor)
+		}
+		if data["TemplateText"] != "jetfund sms" {
+			t.Fatalf("ProcessName=%q: TemplateText = %v", process, data["TemplateText"])
+		}
 	}
 }
 

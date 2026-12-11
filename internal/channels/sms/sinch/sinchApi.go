@@ -21,7 +21,7 @@ func HitSinchSmsApi(data extapimodels.SmsRequestBody) extapimodels.SmsResponse {
 	sinchSmsResponse.IsSent = false
 	sinchSmsResponse.Outcome = outcome.FailedFinal
 
-	apiUrl := config.Configs.SinchSmsApiUrl
+	apiUrl := channelHelper.SmsAccountOrEnv(data.AccountApiUrl, config.Configs.SinchSmsApiUrl, data.AccountResolved)
 	apiHeader := map[string]string{
 		"Content-Type": "application/json",
 	}
@@ -41,7 +41,7 @@ func HitSinchSmsApi(data extapimodels.SmsRequestBody) extapimodels.SmsResponse {
 		return sinchSmsResponse
 	}
 
-	if err := ratelimit.WaitFor(context.Background(), ratelimit.KeyWithChannel(variables.SINCH, data.Client, "sms")); err != nil {
+	if err := ratelimit.WaitFor(context.Background(), ratelimit.KeyWithChannel(variables.SINCH, channelHelper.RateLimitClient(data.Client, data.Source), "sms")); err != nil {
 		sinchSmsResponse.ResponseMessage = fmt.Sprintf("rate limit wait cancelled: %v", err)
 		sinchSmsResponse.Outcome = outcome.FailedRetryable
 		return sinchSmsResponse

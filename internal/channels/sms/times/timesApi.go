@@ -21,7 +21,9 @@ func HitTimesSmsApi(data extapimodels.SmsRequestBody) extapimodels.SmsResponse {
 	timesSmsResponse.IsSent = false
 	timesSmsResponse.Outcome = outcome.FailedFinal
 
-	apiUrl := config.Configs.TimesSmsApiUrl
+	apiUrl := channelHelper.SmsAccountOrEnv(data.AccountApiUrl, config.Configs.TimesSmsApiUrl, data.AccountResolved)
+	username := channelHelper.SmsAccountOrEnv(data.AccountUsername, config.Configs.TimesSmsApiUserName, data.AccountResolved)
+	password := channelHelper.SmsAccountOrEnv(data.AccountPassword, config.Configs.TimesSmsApiPassword, data.AccountResolved)
 	apiHeader := map[string]string{
 		"Content-Type": "application/json",
 	}
@@ -41,7 +43,7 @@ func HitTimesSmsApi(data extapimodels.SmsRequestBody) extapimodels.SmsResponse {
 		return timesSmsResponse
 	}
 
-	if err := ratelimit.WaitFor(context.Background(), ratelimit.KeyWithChannel(variables.TIMES, data.Client, "sms")); err != nil {
+	if err := ratelimit.WaitFor(context.Background(), ratelimit.KeyWithChannel(variables.TIMES, channelHelper.RateLimitClient(data.Client, data.Source), "sms")); err != nil {
 		timesSmsResponse.ResponseMessage = fmt.Sprintf("rate limit wait cancelled: %v", err)
 		timesSmsResponse.Outcome = outcome.FailedRetryable
 		return timesSmsResponse
@@ -52,7 +54,7 @@ func HitTimesSmsApi(data extapimodels.SmsRequestBody) extapimodels.SmsResponse {
 		return timesSmsResponse
 	}
 
-	apiResponse, err := utils.ApiHit(variables.PostMethod, apiUrl, apiHeader, config.Configs.TimesSmsApiUserName, config.Configs.TimesSmsApiPassword, apiPayload, variables.ContentTypeJSON)
+	apiResponse, err := utils.ApiHit(variables.PostMethod, apiUrl, apiHeader, username, password, apiPayload, variables.ContentTypeJSON)
 	if err != nil {
 		utils.Error(fmt.Errorf("error occured while hitting into Times Sms API: %v", err))
 		if queueErr := queue.SendMessageWithSubject(queue.SQSClient, data, config.Configs.AwsErrorQueueUrl, variables.ApiHitsFails, err.Error()); queueErr != nil {

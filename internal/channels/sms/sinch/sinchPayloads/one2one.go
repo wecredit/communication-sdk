@@ -18,12 +18,9 @@ func verifyMobile(mobile string) string {
 }
 
 func GetTemplatePayload(data extapimodels.SmsRequestBody, config models.Config) (map[string]interface{}, error) {
-	username, password, appId, sender, err := SinchSMSCredentials(data.Client, config)
+	username, password, appId, sender, err := resolveSinchCreds(data, config)
 	if err != nil {
 		return nil, err
-	}
-	if header := strings.TrimSpace(data.TemplateHeader); header != "" {
-		sender = header
 	}
 
 	// {#var#} substitution is applied once in sms.SendSmsByProcess via templatevars
@@ -57,7 +54,8 @@ func ApplySinchTemplateVariables(data extapimodels.SmsRequestBody) (string, erro
 
 func SinchSMSCredentials(client string, config models.Config) (username, password, appID, sender string, err error) {
 	switch strings.ToLower(strings.TrimSpace(client)) {
-	case "wecredit":
+	case "wecredit", "api-engine-wecredit":
+		// Inventory stamp still falls back to WeCredit ENV when VendorAccountsConfig has no row.
 		username, password, appID, sender = config.SinchSmsApiUserName, config.SinchSmsApiPassword, config.SinchSmsApiAppID, config.SinchSmsApiSender
 	case variables.CreditSea:
 		username, password, appID, sender = config.CreditSeaSinchSmsApiUserName, config.CreditSeaSinchSmsApiPassword, config.CreditSeaSinchSmsApiAppID, config.CreditSeaSinchSmsApiSender
@@ -68,4 +66,57 @@ func SinchSMSCredentials(client string, config models.Config) (username, passwor
 		return "", "", "", "", fmt.Errorf("Sinch SMS credentials are incomplete for client: %s", client)
 	}
 	return username, password, appID, sender, nil
+}
+
+func accountHasSinchCreds(data extapimodels.SmsRequestBody) bool {
+	return strings.TrimSpace(data.AccountUsername) != "" &&
+		strings.TrimSpace(data.AccountPassword) != "" &&
+		strings.TrimSpace(data.AccountAppId) != "" &&
+		(strings.TrimSpace(data.AccountSenderId) != "" || strings.TrimSpace(data.TemplateHeader) != "")
+}
+
+// resolveSinchCreds prefers VendorAccountsConfig fields. When AccountResolved is
+// true, ENV values are never spliced in for blank account fields.
+func resolveSinchCreds(data extapimodels.SmsRequestBody, config models.Config) (username, password, appId, sender string, err error) {
+	if data.AccountResolved {
+		username = strings.TrimSpace(data.AccountUsername)
+		password = strings.TrimSpace(data.AccountPassword)
+		appId = strings.TrimSpace(data.AccountAppId)
+		sender = strings.TrimSpace(data.TemplateHeader)
+		if sender == "" {
+			sender = strings.TrimSpace(data.AccountSenderId)
+		}
+		if username == "" || password == "" || appId == "" || sender == "" {
+			return "", "", "", "", fmt.Errorf("Sinch SMS credentials are incomplete for client: %s", data.Client)
+		}
+		return username, password, appId, sender, nil
+	}
+
+	username, password, appId, sender, err = SinchSMSCredentials(data.Client, config)
+	if err != nil {
+		// VendorAccountsConfig overlay can supply Trustfin/api-engine Sinch SMS without ENV.
+		if !accountHasSinchCreds(data) {
+			return "", "", "", "", err
+		}
+		username, password, appId, sender = "", "", "", ""
+	}
+	if u := strings.TrimSpace(data.AccountUsername); u != "" {
+		username = u
+	}
+	if p := strings.TrimSpace(data.AccountPassword); p != "" {
+		password = p
+	}
+	if a := strings.TrimSpace(data.AccountAppId); a != "" {
+		appId = a
+	}
+	if s := strings.TrimSpace(data.AccountSenderId); s != "" {
+		sender = s
+	}
+	if header := strings.TrimSpace(data.TemplateHeader); header != "" {
+		sender = header
+	}
+	if strings.TrimSpace(username) == "" || strings.TrimSpace(password) == "" || strings.TrimSpace(appId) == "" || strings.TrimSpace(sender) == "" {
+		return "", "", "", "", fmt.Errorf("Sinch SMS credentials are incomplete for client: %s", data.Client)
+	}
+	return username, password, appId, sender, nil
 }

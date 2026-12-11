@@ -48,6 +48,20 @@ func TestApplyNamedTemplateVariables(t *testing.T) {
 	}
 }
 
+func TestApplyNamedTemplateVariablesFromPaymentLinkWithoutCSV(t *testing.T) {
+	text, err := templatevars.ApplyNamedTemplateVariables(extapimodels.SmsRequestBody{
+		TemplateText: "Explore #LINK# now",
+		PaymentLink:  "https://loanapply.example/auth?m=9876543210",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := "Explore https://loanapply.example/auth?m=9876543210 now"
+	if text != want {
+		t.Fatalf("text = %q, want %q", text, want)
+	}
+}
+
 func TestApplyNamedTemplateVariablesRejectsUnsupported(t *testing.T) {
 	_, err := templatevars.ApplyNamedTemplateVariables(extapimodels.SmsRequestBody{TemplateText: "Apply #123#", TemplateVariableValues: "value"})
 	if err == nil || !strings.Contains(err.Error(), "123") {
@@ -66,6 +80,35 @@ func TestApplyTemplateVariablesReplacesPaymentLink(t *testing.T) {
 	}
 	if text != "Apply here https://example.com/apply WeCredit" {
 		t.Fatalf("text = %q", text)
+	}
+}
+
+func TestSubstituteTemplateLinkMobile(t *testing.T) {
+	got := templatevars.SubstituteTemplateLinkMobile(
+		"https://loanapply.jetfund.in/auth?partner_id=Trustfin&utm_medium=SMS&utm_campaign=<mobile>_RJ",
+		"9876543210",
+	)
+	want := "https://loanapply.jetfund.in/auth?partner_id=Trustfin&utm_medium=SMS&utm_campaign=9876543210_RJ"
+	if got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+	if got := templatevars.SubstituteTemplateLinkMobile("https://static", "9876543210"); got != "https://static" {
+		t.Fatalf("static link = %q", got)
+	}
+}
+
+func TestApplyTemplateVariablesLinkFromResolvedTemplateLink(t *testing.T) {
+	text, err := templatevars.ApplyTemplateVariables(extapimodels.SmsRequestBody{
+		TemplateText:      "Jet Fund par apna option abhi explore karein. {#var#} TRUSTFIN",
+		TemplateVariables: "Link",
+		PaymentLink:       "https://loanapply.jetfund.in/auth?partner_id=Trustfin&utm_medium=SMS&utm_campaign=9876543210_RJ",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := "Jet Fund par apna option abhi explore karein. https://loanapply.jetfund.in/auth?partner_id=Trustfin&utm_medium=SMS&utm_campaign=9876543210_RJ TRUSTFIN"
+	if text != want {
+		t.Fatalf("text = %q, want %q", text, want)
 	}
 }
 

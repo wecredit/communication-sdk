@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/wecredit/communication-sdk/config"
 	commredis "github.com/wecredit/communication-sdk/internal/redis"
+	"github.com/wecredit/communication-sdk/sdk/variables"
 	"gorm.io/gorm"
 )
 
@@ -28,6 +30,7 @@ const (
 	// insertCoreAuditBatch still chunks under the 2100-parameter safety cap.
 	zapCashCoreBatchLimit   = 80
 	smsColumnCount          = 13
+	apiEngineSMSColumnCount = 14
 	whatsappColumnCount     = 21
 	sqlServerParameterLimit = 2100
 )
@@ -51,6 +54,8 @@ func writeRecords(ctx context.Context, db *gorm.DB, records []Record) error {
 		return writeMarketingSMS(ctx, db, deduped)
 	case MapperMarketingWhatsapp:
 		return writeMarketingWhatsapp(ctx, db, deduped)
+	case MapperApiEngineSMS:
+		return writeApiEngineSMS(ctx, db, deduped)
 	case MapperZapCashRcsCore, MapperZapCashWhatsappCore, MapperZapCashIvrCore, MapperZapCashPushCore:
 		return writeZapCashCore(ctx, db, deduped)
 	default:
@@ -65,6 +70,9 @@ func dedupeRecords(records []Record) []Record {
 		key := record.Mapper + "\x00" + record.Source + "\x00" + fmt.Sprint(record.SourceRowID) + "\x00" + record.Channel
 		if record.Mapper == MapperMarketingWhatsapp {
 			key = record.Mapper + "\x00" + fmt.Sprint(record.SourceRowID)
+		}
+		if IsApiEngineSMSMapper(record.Mapper) {
+			key = record.Mapper + "\x00" + record.EventID
 		}
 		if IsZapCashCoreMapper(record.Mapper) {
 			key = record.Mapper + "\x00" + record.CommID
@@ -219,6 +227,77 @@ func zapCashCoreTables(mapper string) (inputTable, outputTable string, err error
 	}
 }
 
+func apiEngineSMSOutputTable(client string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(client)) {
+	case "api-engine-trustfin":
+		return approvedTable(variables.ApiEngineTrustfinSMSOutputTable)
+	case "api-engine-wecredit":
+		return approvedTable(variables.ApiEngineWeCreditSMSOutputTable)
+	default:
+		return "", fmt.Errorf("unsupported api-engine SMS client %q", client)
+	}
+}
+
+func writeApiEngineSMS(ctx context.Context, db *gorm.DB, records []Record) error {
+	if len(records) == 0 {
+		return nil
+	}
+	client := strings.TrimSpace(records[0].Client)
+	for _, record := range records[1:] {
+		if !strings.EqualFold(strings.TrimSpace(record.Client), client) {
+			return fmt.Errorf("api-engine SMS persistence batch mixes clients %q and %q", client, record.Client)
+		}
+	}
+	table, err := apiEngineSMSOutputTable(client)
+	if err != nil {
+		return err
+	}
+	if len(records) > smsBatchLimit || len(records)*apiEngineSMSColumnCount > sqlServerParameterLimit {
+		return fmt.Errorf("api-engine SMS persistence batch exceeds SQL Server parameter limit")
+	}
+
+	rows := make([]string, 0, len(records))
+	args := make([]interface{}, 0, len(records)*apiEngineSMSColumnCount)
+	for _, record := range records {
+		if !IsApiEngineSMSMapper(record.Mapper) || record.EventID == "" || record.Mobile == "" || record.HitAt.IsZero() {
+			return fmt.Errorf("invalid api-engine SMS persistence record")
+		}
+		isSent := 0
+		if record.IsSent {
+			isSent = 1
+		}
+		dltID := int64(0)
+		if ref := strings.TrimSpace(record.TemplateReference); ref != "" && ref != "<nil>" {
+			if parsed, parseErr := strconv.ParseInt(ref, 10, 64); parseErr == nil {
+				dltID = parsed
+			}
+		}
+		apiSource := strings.ToLower(strings.TrimSpace(record.Vendor)) + "_api_engine"
+		respMsg := strings.TrimSpace(record.ErrorMessage)
+		if len(respMsg) > 500 {
+			respMsg = respMsg[:500]
+		}
+		rows = append(rows, "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+		args = append(args,
+			record.Mobile, nullString(record.Process), nullString(record.Vendor), nullString(record.TransactionID),
+			isSent, nullInt64(dltID), nullString(apiSource), nullString(record.Client),
+			nullString(record.EventID), nullString(record.CommID), record.HitAt.In(marketingLocation),
+			nullString(respMsg), nullString(record.Tag1), nullString(record.Tag2),
+		)
+	}
+	query := fmt.Sprintf(`INSERT INTO %s
+(mobile, process, vendor, transaction_id, is_sent, dlt_template_id, api_source, client, event_id, comm_id, hit_time, response_message, account_name, sender_id)
+VALUES %s`, table, strings.Join(rows, ","))
+	return executeBatch(ctx, db, query, args)
+}
+
+func nullInt64(value int64) interface{} {
+	if value == 0 {
+		return nil
+	}
+	return value
+}
+
 func writeMarketingSMS(ctx context.Context, db *gorm.DB, records []Record) error {
 	table, err := approvedTable(config.Configs.CommDispatchTrackingTable)
 	if err != nil {
@@ -370,7 +449,7 @@ func CoreAuditBatchRowLimitForTest(columnCount int) int {
 // black-box tests. It does not alter the Redis record contract.
 func BatchLimit(mapper string) int64 {
 	switch mapper {
-	case MapperMarketingSMS:
+	case MapperMarketingSMS, MapperApiEngineSMS:
 		return smsBatchLimit
 	case MapperZapCashRcsCore, MapperZapCashWhatsappCore, MapperZapCashIvrCore, MapperZapCashPushCore:
 		return zapCashCoreBatchLimit
@@ -383,6 +462,8 @@ func BatchParameterCount(mapper string) int {
 	switch mapper {
 	case MapperMarketingSMS:
 		return smsBatchLimit * smsColumnCount
+	case MapperApiEngineSMS:
+		return smsBatchLimit * apiEngineSMSColumnCount
 	case MapperZapCashRcsCore, MapperZapCashWhatsappCore, MapperZapCashIvrCore, MapperZapCashPushCore:
 		// Core writers chunk by expanded rows × columns; the record batch ceiling
 		// stays zapCashCoreBatchLimit and each INSERT stays ≤2100 parameters.

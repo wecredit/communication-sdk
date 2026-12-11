@@ -17,32 +17,127 @@ const (
 	DefaultSender = "WECRLP"
 )
 
-// GetTemplatePayload builds the Pinnacle Console JSON SMS body (no secrets).
-// {#var#} substitution is applied once in sms.SendSmsByProcess via templatevars
-// before any vendor call. Payload builders must not re-apply.
-func GetTemplatePayload(data extapimodels.SmsRequestBody, cfg models.Config) (map[string]interface{}, error) {
-	sender := strings.TrimSpace(data.TemplateHeader)
+// ResolveSenderMessageEntity picks header/text/entity with VendorAccountsConfig overlay + ENV fallbacks.
+// When AccountResolved is true, ENV/global sender and DLT entity are not spliced in.
+func ResolveSenderMessageEntity(data extapimodels.SmsRequestBody, cfg models.Config) (sender, message, entityID string, err error) {
+	sender = strings.TrimSpace(data.TemplateHeader)
 	if sender == "" {
+		sender = strings.TrimSpace(data.AccountSenderId)
+	}
+	if sender == "" && !data.AccountResolved {
 		sender = strings.TrimSpace(cfg.TimesSmsApiSender)
 	}
-	if sender == "" {
+	if sender == "" && !data.AccountResolved {
 		sender = DefaultSender
 	}
+	if sender == "" {
+		return "", "", "", fmt.Errorf("Pinnacle SMS sender is incomplete for client: %s", data.Client)
+	}
 
-	message := strings.TrimSpace(data.TemplateText)
+	message = strings.TrimSpace(data.TemplateText)
 	if message == "" {
 		message = strings.TrimSpace(data.Description)
 	}
 	if message == "" {
-		return nil, fmt.Errorf("Pinnacle SMS message text is empty")
+		return "", "", "", fmt.Errorf("Pinnacle SMS message text is empty")
 	}
 
-	entityID := strings.TrimSpace(data.TemplateEntityId)
+	entityID = strings.TrimSpace(data.TemplateEntityId)
 	if entityID == "" {
+		entityID = strings.TrimSpace(data.AccountDltEntityId)
+	}
+	if entityID == "" && !data.AccountResolved {
 		entityID = strings.TrimSpace(cfg.PinnacleSmsDltEntityId)
 	}
+	return sender, message, entityID, nil
+}
 
+// GetTemplatePayload builds the Pinnacle Console JSON SMS body (no secrets).
+// {#var#} substitution is applied once in sms.SendSmsByProcess via templatevars
+// before any vendor call. Payload builders must not re-apply.
+func GetTemplatePayload(data extapimodels.SmsRequestBody, cfg models.Config) (map[string]interface{}, error) {
+	sender, message, entityID, err := ResolveSenderMessageEntity(data, cfg)
+	if err != nil {
+		return nil, err
+	}
 	return BuildConsoleJSONPayload(data, sender, message, entityID)
+}
+
+// GetGenericTemplatePayload builds the Generic JSONGenericReceiver body.
+// accessKey is placed in the JSON as accesskey (VendorAccountsConfig.ApiKey). Do not log it.
+func GetGenericTemplatePayload(data extapimodels.SmsRequestBody, cfg models.Config, accessKey string) (map[string]interface{}, error) {
+	sender, message, entityID, err := ResolveSenderMessageEntity(data, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return BuildGenericJSONPayload(data, accessKey, sender, message, entityID)
+}
+
+// BuildGenericJSONPayload builds the transapi Generic One-to-One JSON body.
+// dest is 10-digit MSISDN; country is applied via app_country/country_cd (docs).
+func BuildGenericJSONPayload(data extapimodels.SmsRequestBody, accessKey, header, message, entityID string) (map[string]interface{}, error) {
+	accessKey = strings.TrimSpace(accessKey)
+	if accessKey == "" {
+		return nil, fmt.Errorf("Pinnacle Generic accesskey is empty")
+	}
+	dest, err := NormalizeGenericDest(data.Mobile)
+	if err != nil {
+		return nil, err
+	}
+
+	msgItem := map[string]interface{}{
+		"dest":        []string{dest},
+		"msg":         message,
+		"header":      strings.TrimSpace(header),
+		"type":        "PM",
+		"app_country": "1",
+		"country_cd":  "91",
+	}
+	// QS/Generic link flags (Pinnacle docs): required for URL delivery on CLEARTRUST.
+	// Without these, submit can ACCEPTED while the SMS never delivers.
+	if messageContainsURL(message) {
+		msgItem["url_shortner"] = "1"
+		msgItem["urltrack"] = "1"
+	}
+	if data.DltTemplateId != 0 {
+		msgItem["dlt_template_id"] = strconv.FormatInt(data.DltTemplateId, 10)
+	}
+	if strings.TrimSpace(entityID) != "" {
+		msgItem["dlt_entity_id"] = strings.TrimSpace(entityID)
+	}
+	if uid := sanitizeClientUID(data.CommId); uid != "" {
+		msgItem["cust_ref"] = uid
+	}
+	if base := strings.TrimSpace(data.Base); base != "" {
+		msgItem["msg_tag"] = base
+	}
+
+	return map[string]interface{}{
+		"version":   "1.0",
+		"encrypt":   "0",
+		"accesskey": accessKey,
+		"messages":  []map[string]interface{}{msgItem},
+	}, nil
+}
+
+// NormalizeGenericDest returns a 10-digit Indian mobile for Generic dest[].
+func NormalizeGenericDest(mobile string) (string, error) {
+	digits := onlyDigits(mobile)
+	switch {
+	case len(digits) == 10:
+		return digits, nil
+	case len(digits) == 12 && strings.HasPrefix(digits, "91"):
+		return digits[2:], nil
+	case len(digits) == 11 && strings.HasPrefix(digits, "0"):
+		return digits[1:], nil
+	default:
+		return "", fmt.Errorf("invalid mobile for Pinnacle Generic SMS")
+	}
+}
+
+func messageContainsURL(message string) bool {
+	lower := strings.ToLower(message)
+	return strings.Contains(lower, "http://") || strings.Contains(lower, "https://")
 }
 
 // BuildConsoleJSONPayload builds the Console SMS JSON body for the given resolved fields.
