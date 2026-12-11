@@ -76,7 +76,8 @@ func ApplySinchTemplateVariables(data extapimodels.SmsRequestBody) (string, erro
 
 func SinchSMSCredentials(client string, config models.Config) (username, password, appID, sender string, err error) {
 	switch strings.ToLower(strings.TrimSpace(client)) {
-	case "wecredit":
+	case "wecredit", "api-engine-wecredit":
+		// Inventory stamp still falls back to WeCredit ENV when VendorAccounts has no row.
 		username, password, appID, sender = config.SinchSmsApiUserName, config.SinchSmsApiPassword, config.SinchSmsApiAppID, config.SinchSmsApiSender
 	case variables.CreditSea:
 		username, password, appID, sender = config.CreditSeaSinchSmsApiUserName, config.CreditSeaSinchSmsApiPassword, config.CreditSeaSinchSmsApiAppID, config.CreditSeaSinchSmsApiSender

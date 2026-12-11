@@ -175,6 +175,22 @@ func TestSnapshotRetainsSameWhatsappTemplateNameSameAppId(t *testing.T) {
 	}
 }
 
+func TestSnapshotUppercasesProcessInCacheKey(t *testing.T) {
+	stage := 0.0
+	row := apiModels.Templatedetails{
+		Id: 40, Process: "trustfin_jetfund", Stage: &stage, Client: "api-engine-trustfin",
+		Channel: "sms", Vendor: "pinnacle", IsActive: true,
+	}
+	snapshot, err := cache.BuildTemplateSnapshot([]apiModels.Templatedetails{row})
+	if err != nil {
+		t.Fatalf("BuildTemplateSnapshot() error = %v", err)
+	}
+	want := "Process:TRUSTFIN_JETFUND|Stage:0.00|Client:api-engine-trustfin|Channel:SMS|Vendor:PINNACLE"
+	if _, ok := snapshot.Templates[want]; !ok {
+		t.Fatalf("cache keys = %v, want %q", snapshot.Templates, want)
+	}
+}
+
 func stageTemplate(id int, stage float64, channel string) apiModels.Templatedetails {
 	return apiModels.Templatedetails{
 		Id: id, Process: "COLLECTION", Stage: &stage, Client: "wecredit",

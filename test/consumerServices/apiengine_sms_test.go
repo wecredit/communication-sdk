@@ -135,6 +135,8 @@ func TestValidateConsumerQueueURLsRejectsApiEngineMarketingCollision(t *testing.
 	config.Configs.AwsApiEngineWeCreditSmsQueueUrl = "https://sqs.example/api-engine-wecredit-sms"
 	config.Configs.AwsApiEngineTrustfinSmsQueueUrl = "https://sqs.example/api-engine-trustfin-sms"
 	config.Configs.AwsWeCreditSmsQueueUrl = "https://sqs.example/wecredit-sms"
+	config.Configs.AwsQueueUrl = "https://sqs.example/priority"
+	config.Configs.AwsWeCreditWhatsappQueueUrl = "https://sqs.example/wecredit-whatsapp"
 	config.Configs.AwsTrustfinWhatsappQueueUrl = ""
 	config.Configs.AwsZapCashWhatsappQueueUrl = ""
 	config.Configs.AwsZapCashRcsQueueUrl = ""
@@ -142,6 +144,16 @@ func TestValidateConsumerQueueURLsRejectsApiEngineMarketingCollision(t *testing.
 	config.Configs.AwsZapCashPushQueueUrl = ""
 	if err := services.ValidateConsumerQueueURLs(); err != nil {
 		t.Fatalf("rejected distinct api-engine SMS URLs: %v", err)
+	}
+
+	config.Configs.AwsApiEngineWeCreditSmsQueueUrl = config.Configs.AwsQueueUrl
+	if err := services.ValidateConsumerQueueURLs(); err == nil {
+		t.Fatal("accepted api-engine WeCredit SMS URL equal to AWS_QUEUE_URL")
+	}
+	config.Configs.AwsApiEngineWeCreditSmsQueueUrl = "https://sqs.example/api-engine-wecredit-sms"
+	config.Configs.AwsApiEngineTrustfinSmsQueueUrl = config.Configs.AwsWeCreditWhatsappQueueUrl
+	if err := services.ValidateConsumerQueueURLs(); err == nil {
+		t.Fatal("accepted api-engine Trustfin SMS URL equal to WeCredit WhatsApp URL")
 	}
 }
 

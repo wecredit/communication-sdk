@@ -108,7 +108,8 @@ func handleApiEngineSMS(ctx context.Context, data sdkModels.CommApiRequestBody, 
 
 	if skipSend {
 		if !marketingRedisClaimBlank(redisTxn, redisErr) {
-			replay := sms.TerminalReplayResult(data, redisTxn, redisErr)
+			data.CommId = sdkServices.ResolveCommID(data.CommId, data.Client)
+			replay := enrichApiEngineReplayResult(data, sms.TerminalReplayResult(data, redisTxn, redisErr))
 			if err := persistApiEngineSMSOutput(ctx, data, replay); err != nil {
 				utils.Error(fmt.Errorf("[Client:%s EventId:%s] api-engine SMS replay audit failed: %v", data.Client, data.EventId, err))
 				return false, false
@@ -150,15 +151,64 @@ func handleApiEngineSMS(ctx context.Context, data sdkModels.CommApiRequestBody, 
 	return false, false
 }
 
+// enrichApiEngineReplayResult fills account/sender from inventory when Redis
+// terminal replay has no Hit* request overlay (AccountName/SenderId blank).
+func enrichApiEngineReplayResult(data sdkModels.CommApiRequestBody, result sms.SendSmsResult) sms.SendSmsResult {
+	if strings.TrimSpace(result.AccountName) != "" && strings.TrimSpace(result.SenderId) != "" {
+		return result
+	}
+	vendor := channelHelper.FirstNonEmpty(result.ResolvedVendor, data.Vendor)
+	acct, ok := channelHelper.SelectVendorAccount(
+		channelHelper.InventoryClient(data.Client, data.Source),
+		data.Channel,
+		vendor,
+	)
+	if !ok {
+		return result
+	}
+	if strings.TrimSpace(result.AccountName) == "" {
+		result.AccountName = acct.AccountName
+	}
+	if strings.TrimSpace(result.SenderId) == "" {
+		result.SenderId = acct.SenderId
+	}
+	return result
+}
+
 func persistApiEngineSMSOutput(ctx context.Context, data sdkModels.CommApiRequestBody, result sms.SendSmsResult) error {
 	if !apiEngineSMSOutputWriteEnabled() {
 		return nil
 	}
 	inventory := channelHelper.InventoryClient(data.Client, data.Source)
+	if exists, err := apiEngineSMSOutputExists(inventory, data.EventId); err != nil {
+		return err
+	} else if exists {
+		return nil
+	}
 	if apiEngineAsyncActive(inventory, data.Channel) {
 		return enqueueApiEngineSMS(ctx, data, result)
 	}
 	return writeApiEngineSMSOutputSync(data, result)
+}
+
+func apiEngineSMSOutputExists(inventoryClient, eventID string) (bool, error) {
+	eventID = strings.TrimSpace(eventID)
+	if eventID == "" {
+		return false, nil
+	}
+	db, table := ApiEngineSmsOutputTarget(inventoryClient)
+	if db == nil || table == "" {
+		return false, nil
+	}
+	var n int64
+	err := db.Raw(fmt.Sprintf("SELECT TOP 1 1 FROM %s WHERE event_id = ?", table), eventID).Scan(&n).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("api-engine SMS output exists check: %w", err)
+	}
+	return n == 1, nil
 }
 
 func enqueueApiEngineSMS(ctx context.Context, data sdkModels.CommApiRequestBody, result sms.SendSmsResult) error {
@@ -232,7 +282,15 @@ func writeApiEngineSMSOutputSync(data sdkModels.CommApiRequestBody, result sms.S
 		vendor = strings.TrimSpace(data.Vendor)
 	}
 
+	// Prefer sealed pre-call HitAt so slow sends / replay keep the attempt time.
 	hitTime := time.Now().UTC().Add(5*time.Hour + 30*time.Minute)
+	if terminal, termErr := channelHelper.GetRedisTerminalResult(data); termErr == nil {
+		if raw := strings.TrimSpace(terminal.HitAt); raw != "" {
+			if parsed, parseErr := time.Parse(time.RFC3339Nano, raw); parseErr == nil {
+				hitTime = parsed.In(apiEngineMarketingLocation)
+			}
+		}
+	}
 
 	row := map[string]interface{}{
 		"mobile":           strings.TrimSpace(data.Mobile),
@@ -253,3 +311,5 @@ func writeApiEngineSMSOutputSync(data sdkModels.CommApiRequestBody, result sms.S
 
 	return database.InsertData(table, db, row)
 }
+
+var apiEngineMarketingLocation = time.FixedZone("IST", 5*60*60+30*60)

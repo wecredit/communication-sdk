@@ -68,6 +68,7 @@ func TestSinchSMSCredentialsByClient(t *testing.T) {
 
 	for _, test := range []struct{ client, wantUser string }{
 		{"wecredit", "wecredit-user"},
+		{"api-engine-wecredit", "wecredit-user"},
 		{"creditsea", "creditsea-user"},
 	} {
 		t.Run(test.client, func(t *testing.T) {

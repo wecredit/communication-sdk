@@ -362,6 +362,8 @@ func ValidateConsumerQueueURLs() error {
 		envName string
 		url     string
 	}{
+		{"AWS_QUEUE_URL", config.Configs.AwsQueueUrl},
+		{"AWS_WECREDIT_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditWhatsappQueueUrl},
 		{"AWS_ZAPCASH_QUEUE_URL", config.Configs.AwsZapCashQueueUrl},
 		{"AWS_ZAPCASH_WHATSAPP_QUEUE_URL", config.Configs.AwsZapCashWhatsappQueueUrl},
 		{"AWS_ZAPCASH_RCS_QUEUE_URL", config.Configs.AwsZapCashRcsQueueUrl},

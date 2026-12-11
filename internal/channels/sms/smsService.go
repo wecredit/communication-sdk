@@ -104,9 +104,11 @@ func SendSmsByProcessWithContext(ctx context.Context, msg sdkModels.CommApiReque
 
 	var resolvedText string
 	var applyErr error
-	if channelHelper.IsWeCreditFamily(req.Client) && format == templatevars.TemplateFormatNamed {
+	switch format {
+	case templatevars.TemplateFormatNamed:
+		// Named placeholders are client-agnostic (api-engine-trustfin / wecredit family).
 		resolvedText, applyErr = templatevars.ApplyNamedTemplateVariables(req)
-	} else if format == templatevars.TemplateFormatLegacy {
+	case templatevars.TemplateFormatLegacy:
 		resolvedText, applyErr = templatevars.ApplyTemplateVariables(req)
 	}
 
@@ -336,7 +338,8 @@ func buildSmsResult(msg sdkModels.CommApiRequestBody, req extapimodels.SmsReques
 		TemplateVariables: req.TemplateVariables,
 		TransactionID:     response.TransactionId,
 		AccountName:       req.AccountName,
-		SenderId:          channelHelper.FirstNonEmpty(req.AccountSenderId, req.TemplateHeader),
-		DBData:            dbMappedData,
+		// Providers prefer TemplateHeader when set; keep audit aligned with the sent sender.
+		SenderId: channelHelper.FirstNonEmpty(req.TemplateHeader, req.AccountSenderId),
+		DBData:   dbMappedData,
 	}, nil
 }

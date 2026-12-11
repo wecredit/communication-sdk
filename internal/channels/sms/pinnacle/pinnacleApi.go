@@ -23,9 +23,9 @@ import (
 // Redacts 10–15 digit sequences (typically mobiles) from Pinnacle response logs.
 var pinnacleSensitiveNumber = regexp.MustCompile(`\b[0-9]{10,15}\b`)
 
-// HitPinnacleApi sends SMS via Pinnacle Console JSON API:
-// POST https://api.pinnacle.in/index.php/sms/json
-// (avoids GET path encoding issues with https:// links that contain '/').
+// HitPinnacleApi sends SMS via VendorAccounts.ApiUrl (or ENV fallback):
+//   - Generic: POST …/genericapi/JSONGenericReceiver (CLEARTRUST / api-engine-trustfin)
+//   - Console: POST …/index.php/sms/json (legacy WeCredit marketing)
 func HitPinnacleApi(data extapimodels.SmsRequestBody) extapimodels.SmsResponse {
 	return HitPinnacleApiWithContext(context.Background(), data)
 }
@@ -35,8 +35,15 @@ func HitPinnacleApiWithContext(ctx context.Context, data extapimodels.SmsRequest
 	pinnacleSmsResponse.IsSent = false
 	pinnacleSmsResponse.Outcome = outcome.FailedFinal
 
-	apiURL := ResolvePinnacleJSONURL(channelHelper.FirstNonEmpty(data.AccountApiUrl, config.Configs.PinnacleSmsApiUrl))
+	rawURL := channelHelper.FirstNonEmpty(data.AccountApiUrl, config.Configs.PinnacleSmsApiUrl)
 	apiKey := strings.TrimSpace(channelHelper.FirstNonEmpty(data.AccountApiKey, config.Configs.PinnacleSmsAccessKey))
+	generic := IsPinnacleGenericURL(rawURL)
+	apiURL := rawURL
+	if !generic {
+		apiURL = ResolvePinnacleJSONURL(rawURL)
+	} else {
+		apiURL = strings.TrimRight(strings.TrimSpace(rawURL), "/")
+	}
 
 	if apiURL == "" || apiKey == "" {
 		utils.Error(fmt.Errorf("Pinnacle SMS URL or Access Key is missing for client: %s", data.Client))
@@ -45,7 +52,13 @@ func HitPinnacleApiWithContext(ctx context.Context, data extapimodels.SmsRequest
 		return pinnacleSmsResponse
 	}
 
-	apiPayload, err := pinnaclepayloads.GetTemplatePayload(data, config.Configs)
+	var apiPayload map[string]interface{}
+	var err error
+	if generic {
+		apiPayload, err = pinnaclepayloads.GetGenericTemplatePayload(data, config.Configs, apiKey)
+	} else {
+		apiPayload, err = pinnaclepayloads.GetTemplatePayload(data, config.Configs)
+	}
 	if err != nil {
 		utils.Error(fmt.Errorf("error occured while getting SMS payload: %v", err))
 		pinnacleSmsResponse.ResponseMessage = fmt.Sprintf("error occured in Pinnacle SMS payload: %v for %s", err, data.Client)
@@ -53,7 +66,7 @@ func HitPinnacleApiWithContext(ctx context.Context, data extapimodels.SmsRequest
 		return pinnacleSmsResponse
 	}
 
-	logPinnacleJSONRequest(data, apiURL, apiPayload)
+	logPinnacleJSONRequest(data, apiURL, apiPayload, generic)
 
 	if err := ratelimit.WaitFor(ctx, ratelimit.KeyWithChannel(variables.PINNACLE, channelHelper.RateLimitClient(data.Client, data.Source), "sms")); err != nil {
 		pinnacleSmsResponse.ResponseMessage = fmt.Sprintf("rate limit wait cancelled: %v", err)
@@ -72,7 +85,12 @@ func HitPinnacleApiWithContext(ctx context.Context, data extapimodels.SmsRequest
 		return pinnacleSmsResponse
 	}
 
-	apiResponse, err := callPinnacleJSON(apiURL, apiKey, apiPayload, data)
+	var apiResponse map[string]interface{}
+	if generic {
+		apiResponse, err = callPinnacleGenericJSON(apiURL, apiPayload, data)
+	} else {
+		apiResponse, err = callPinnacleJSON(apiURL, apiKey, apiPayload, data)
+	}
 	if err != nil {
 		utils.Error(fmt.Errorf("Pinnacle SMS API call failed client=%s commId=%s sourceRowId=%d: %v",
 			data.Client, data.CommId, data.SourceRowId, err))
@@ -92,12 +110,28 @@ func HitPinnacleApiWithContext(ctx context.Context, data extapimodels.SmsRequest
 	return pinnacleSmsResponse
 }
 
+// IsPinnacleGenericURL reports whether VendorAccounts.ApiUrl (or ENV) targets
+// transapi Generic JSONReceiver rather than Console /sms/json.
+func IsPinnacleGenericURL(configured string) bool {
+	lower := strings.ToLower(strings.TrimSpace(configured))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "jsongenericreceiver") ||
+		strings.Contains(lower, "/genericapi/") ||
+		strings.Contains(lower, "transapi.pinnacle.in")
+}
+
 // ResolvePinnacleJSONURL normalizes configured send URL to the Console JSON endpoint.
 // PINNACLE_SMS_API_URL may still point at /sms/send for older envs.
+// Generic URLs must not pass through here — use IsPinnacleGenericURL first.
 func ResolvePinnacleJSONURL(configured string) string {
 	configured = strings.TrimRight(strings.TrimSpace(configured), "/")
 	if configured == "" {
 		return ""
+	}
+	if IsPinnacleGenericURL(configured) {
+		return configured
 	}
 	lower := strings.ToLower(configured)
 	switch {
@@ -113,21 +147,44 @@ func ResolvePinnacleJSONURL(configured string) string {
 	}
 }
 
-func logPinnacleJSONRequest(data extapimodels.SmsRequestBody, apiURL string, payload map[string]interface{}) {
-	sender, _ := payload["sender"].(string)
-	msgType, _ := payload["messagetype"].(string)
-	entityID, _ := payload["dltentityid"].(string)
+func logPinnacleJSONRequest(data extapimodels.SmsRequestBody, apiURL string, payload map[string]interface{}, generic bool) {
+	mode := "console"
+	sender := ""
+	msgType := ""
+	entityID := ""
 	messageLen := 0
 	unresolvedVar := false
-	if msgs, ok := payload["message"].([]map[string]interface{}); ok && len(msgs) > 0 {
-		if text, ok := msgs[0]["text"].(string); ok {
-			messageLen = len(text)
-			unresolvedVar = strings.Contains(text, "{#var#}")
+	if generic {
+		mode = "generic"
+		if msgs, ok := payload["messages"].([]map[string]interface{}); ok && len(msgs) > 0 {
+			if h, ok := msgs[0]["header"].(string); ok {
+				sender = h
+			}
+			if t, ok := msgs[0]["type"].(string); ok {
+				msgType = t
+			}
+			if e, ok := msgs[0]["dlt_entity_id"].(string); ok {
+				entityID = e
+			}
+			if text, ok := msgs[0]["msg"].(string); ok {
+				messageLen = len(text)
+				unresolvedVar = strings.Contains(text, "{#var#}")
+			}
+		}
+	} else {
+		sender, _ = payload["sender"].(string)
+		msgType, _ = payload["messagetype"].(string)
+		entityID, _ = payload["dltentityid"].(string)
+		if msgs, ok := payload["message"].([]map[string]interface{}); ok && len(msgs) > 0 {
+			if text, ok := msgs[0]["text"].(string); ok {
+				messageLen = len(text)
+				unresolvedVar = strings.Contains(text, "{#var#}")
+			}
 		}
 	}
 	utils.Info(fmt.Sprintf(
-		"Pinnacle SMS JSON request client=%s commId=%s sourceRowId=%d url=%s sender=%s dltTemplateId=%d entityId=%s mobileLen=%d mobileTail=%s messageLen=%d unresolvedVar=%t messagetype=%s",
-		data.Client, data.CommId, data.SourceRowId, apiURL, sender, data.DltTemplateId, entityID,
+		"Pinnacle SMS JSON request client=%s commId=%s sourceRowId=%d mode=%s url=%s sender=%s dltTemplateId=%d entityId=%s mobileLen=%d mobileTail=%s messageLen=%d unresolvedVar=%t messagetype=%s",
+		data.Client, data.CommId, data.SourceRowId, mode, apiURL, sender, data.DltTemplateId, entityID,
 		len(strings.TrimSpace(data.Mobile)), mobileTail(data.Mobile), messageLen,
 		unresolvedVar, msgType,
 	))
@@ -195,11 +252,33 @@ func callPinnacleJSON(apiURL, apiKey string, payload map[string]interface{}, dat
 	return apiResponse, nil
 }
 
+// callPinnacleGenericJSON posts to JSONGenericReceiver.
+// Auth is accesskey inside the JSON body only (matches working CLEARTRUST Postman).
+// Do not send HTTP Basic here — Username+ApiKey Basic caused 306 Account Invalid
+// while the same accesskey in body alone was ACCEPTED.
+func callPinnacleGenericJSON(apiURL string, payload map[string]interface{}, data extapimodels.SmsRequestBody) (map[string]interface{}, error) {
+	headers := map[string]string{
+		"Content-Type": "application/json",
+		"Accept":       "application/json",
+	}
+	apiResponse, err := utils.ApiHit(variables.PostMethod, apiURL, headers, "", "", payload, variables.ContentTypeJSON)
+	if err != nil {
+		if qErr := queue.SendMessageWithSubject(queue.SQSClient, data, config.Configs.AwsErrorQueueUrl, variables.ApiHitsFails, err.Error()); qErr != nil {
+			utils.Error(fmt.Errorf("error sending message to error queue: %v", qErr))
+		}
+		return nil, err
+	}
+	return apiResponse, nil
+}
+
 // ExtractTransactionId pulls common transaction id fields from Pinnacle response.
-// Observed SMS success body: {"code":200,"status":"success","data":[{"uniqueid":"..."}]}.
+// Console: data[].uniqueid. Generic: top-level req_id.
 func ExtractTransactionId(apiResponse map[string]interface{}) string {
 	if apiResponse == nil {
 		return ""
+	}
+	if reqID, ok := apiResponse["req_id"].(string); ok && strings.TrimSpace(reqID) != "" && strings.ToUpper(reqID) != "N/A" {
+		return strings.TrimSpace(reqID)
 	}
 	if tx, ok := apiResponse["transactionId"].(string); ok && tx != "" {
 		return tx
@@ -238,9 +317,14 @@ func uniqueIDFromPinnacleData(data interface{}) string {
 }
 
 // ClassifyPinnacleResponse returns (providerOutcome, sanitizedMessage).
+// Handles Console flat {code,status} and Generic nested {status:{code,info,reason}}.
 func ClassifyPinnacleResponse(apiResponse map[string]interface{}) (string, string) {
 	if apiResponse == nil {
 		return outcome.Unknown, "empty response"
+	}
+
+	if nested, ok := apiResponse["status"].(map[string]interface{}); ok {
+		return classifyPinnacleGenericStatus(apiResponse, nested)
 	}
 
 	bodyCode, bodyCodeSet, bodyCodeRaw := pinnacleBodyCode(apiResponse)
@@ -273,6 +357,52 @@ func ClassifyPinnacleResponse(apiResponse map[string]interface{}) (string, strin
 		return outcome.Submitted, sanitized
 	}
 	return outcome.Unknown, sanitized
+}
+
+func classifyPinnacleGenericStatus(apiResponse map[string]interface{}, nested map[string]interface{}) (string, string) {
+	code, codeSet, codeRaw := pinnacleNestedStatusCode(nested)
+	info := strings.TrimSpace(fmt.Sprint(nested["info"]))
+	reason := strings.TrimSpace(fmt.Sprint(nested["reason"]))
+	httpCode := pinnacleHTTPCode(apiResponse)
+	sanitized := fmt.Sprintf("generic info:%s reason:%s bodyCode=%s httpCode=%d", info, reason, codeRaw, httpCode)
+	combined := strings.ToLower(info + " " + reason + " " + codeRaw)
+
+	if codeSet && code == 200 {
+		return outcome.Submitted, sanitized
+	}
+	if strings.EqualFold(info, "ACCEPTED") || strings.Contains(combined, "application accepted") {
+		return outcome.Submitted, sanitized
+	}
+	if codeSet && (code == 398 || code == 399) {
+		return outcome.FailedRetryable, sanitized
+	}
+	if codeSet && code >= 300 {
+		return outcome.FailedFinal, sanitized
+	}
+	if httpCode == 429 || httpCode >= 500 {
+		return outcome.FailedRetryable, sanitized
+	}
+	if httpCode >= 400 && httpCode < 500 {
+		return outcome.FailedFinal, sanitized
+	}
+	return outcome.Unknown, sanitized
+}
+
+func pinnacleNestedStatusCode(nested map[string]interface{}) (code int, set bool, raw string) {
+	switch v := nested["code"].(type) {
+	case int:
+		return v, true, strconv.Itoa(v)
+	case float64:
+		return int(v), true, strconv.Itoa(int(v))
+	case string:
+		raw = strings.TrimSpace(v)
+		if n, err := strconv.Atoi(raw); err == nil {
+			return n, true, raw
+		}
+		return 0, false, raw
+	default:
+		return 0, false, ""
+	}
 }
 
 func pinnacleLooksSubmitted(status, msg, combined string) bool {

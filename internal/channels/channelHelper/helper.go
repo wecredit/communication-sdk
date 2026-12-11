@@ -32,8 +32,15 @@ func ConstructTemplateKey(msg sdkModels.CommApiRequestBody) (string, error) {
 		return "", err
 	}
 
+	// Match BuildTemplateSnapshot: Process/Channel/Vendor upper, Client as stored
+	// after consume ToLower. Wire ProcessName may be mixed/lower case.
+	process := strings.ToUpper(strings.TrimSpace(msg.ProcessName))
+	client := strings.TrimSpace(msg.Client)
+	channel := strings.ToUpper(strings.TrimSpace(msg.Channel))
+	vendor := strings.ToUpper(strings.TrimSpace(msg.Vendor))
+
 	return fmt.Sprintf("Process:%s|Stage:%s|Client:%s|Channel:%s|Vendor:%s",
-		msg.ProcessName, stage, msg.Client, msg.Channel, msg.Vendor), nil
+		process, stage, client, channel, vendor), nil
 }
 
 // ResolveTemplateData uses TemplateReference lookup for CommMarketingInput dispatch rows;
@@ -212,11 +219,15 @@ func FetchTemplateData(msg sdkModels.CommApiRequestBody, templateDetails map[str
 	// 2. Stage fallback (same Process, same Client, same Channel, same Vendor, but any sub-stage in same integer part)
 	canonicalStage, _ := cache.CanonicalTemplateStage(msg.Stage)
 	stageWhole := strings.SplitN(canonicalStage, ".", 2)[0]
-	stagePrefix := fmt.Sprintf("Process:%s|Stage:%s.", msg.ProcessName, stageWhole)
+	process := strings.ToUpper(strings.TrimSpace(msg.ProcessName))
+	client := strings.TrimSpace(msg.Client)
+	channel := strings.ToUpper(strings.TrimSpace(msg.Channel))
+	vendor := strings.ToUpper(strings.TrimSpace(msg.Vendor))
+	stagePrefix := fmt.Sprintf("Process:%s|Stage:%s.", process, stageWhole)
 
 	utils.Debug(fmt.Sprintf(
 		"No exact template found for Stage %.2f; Trying stage fallback within stage %s for vendor %s, channel %s...",
-		msg.Stage, stageWhole, msg.Vendor, msg.Channel))
+		msg.Stage, stageWhole, vendor, channel))
 
 	var stageMatches []map[string]interface{}
 	for _, otherKey := range sortedTemplateKeys(templateDetails) {
@@ -224,9 +235,9 @@ func FetchTemplateData(msg sdkModels.CommApiRequestBody, templateDetails map[str
 		if strings.HasPrefix(otherKey, stagePrefix) && val["IsActive"] == variables.Active {
 			parts := strings.Split(otherKey, "|")
 			if len(parts) >= 5 &&
-				parts[2] == "Client:"+msg.Client &&
-				parts[3] == "Channel:"+msg.Channel &&
-				parts[4] == "Vendor:"+msg.Vendor {
+				parts[2] == "Client:"+client &&
+				parts[3] == "Channel:"+channel &&
+				parts[4] == "Vendor:"+vendor {
 				stageMatches = append(stageMatches, val)
 			}
 		}
@@ -246,7 +257,7 @@ func FetchTemplateData(msg sdkModels.CommApiRequestBody, templateDetails map[str
 	utils.Debug(fmt.Sprintf("No template found for the given Process: %s, Stage: %.2f, Client: %s, Channel: %s; Fetching cross-vendor fallback template",
 		msg.ProcessName, msg.Stage, msg.Client, msg.Channel))
 	prefix := fmt.Sprintf("Process:%s|Stage:%s|Client:%s|Channel:%s|Vendor:",
-		msg.ProcessName, canonicalStage, msg.Client, msg.Channel)
+		process, canonicalStage, client, channel)
 	for _, otherKey := range sortedTemplateKeys(templateDetails) {
 		val := templateDetails[otherKey]
 		if strings.HasPrefix(otherKey, prefix) && val["IsActive"] == variables.Active {
