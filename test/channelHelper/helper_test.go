@@ -25,6 +25,25 @@ func TestPopulateSmsFieldsConvertsTemplateEntityID(t *testing.T) {
 	}
 }
 
+func TestPopulateSmsFieldsFillsPaymentLinkFromTemplateLinkMobile(t *testing.T) {
+	request := extapimodels.SmsRequestBody{Mobile: "9876543210"}
+	channelHelper.PopulateSmsFields(&request, map[string]interface{}{
+		"Link": "https://loanapply.jetfund.in/auth?partner_id=Trustfin&utm_medium=SMS&utm_campaign=<mobile>_RJ",
+	})
+	want := "https://loanapply.jetfund.in/auth?partner_id=Trustfin&utm_medium=SMS&utm_campaign=9876543210_RJ"
+	if request.PaymentLink != want {
+		t.Fatalf("PaymentLink = %q, want %q", request.PaymentLink, want)
+	}
+
+	request.PaymentLink = "https://wecredit.co.in/pre_auth=token"
+	channelHelper.PopulateSmsFields(&request, map[string]interface{}{
+		"Link": "https://loanapply.jetfund.in/auth?partner_id=Trustfin&utm_medium=SMS&utm_campaign=<mobile>_RJ",
+	})
+	if request.PaymentLink != "https://wecredit.co.in/pre_auth=token" {
+		t.Fatalf("payload PaymentLink should win, got %q", request.PaymentLink)
+	}
+}
+
 func TestFetchTemplateDataByReference(t *testing.T) {
 	msg := sdkModels.CommApiRequestBody{
 		ProcessName:       "fatakpay",

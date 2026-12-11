@@ -69,6 +69,35 @@ func TestApplyTemplateVariablesReplacesPaymentLink(t *testing.T) {
 	}
 }
 
+func TestSubstituteTemplateLinkMobile(t *testing.T) {
+	got := templatevars.SubstituteTemplateLinkMobile(
+		"https://loanapply.jetfund.in/auth?partner_id=Trustfin&utm_medium=SMS&utm_campaign=<mobile>_RJ",
+		"9876543210",
+	)
+	want := "https://loanapply.jetfund.in/auth?partner_id=Trustfin&utm_medium=SMS&utm_campaign=9876543210_RJ"
+	if got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+	if got := templatevars.SubstituteTemplateLinkMobile("https://static", "9876543210"); got != "https://static" {
+		t.Fatalf("static link = %q", got)
+	}
+}
+
+func TestApplyTemplateVariablesLinkFromResolvedTemplateLink(t *testing.T) {
+	text, err := templatevars.ApplyTemplateVariables(extapimodels.SmsRequestBody{
+		TemplateText:      "Jet Fund par apna option abhi explore karein. {#var#} TRUSTFIN",
+		TemplateVariables: "Link",
+		PaymentLink:       "https://loanapply.jetfund.in/auth?partner_id=Trustfin&utm_medium=SMS&utm_campaign=9876543210_RJ",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := "Jet Fund par apna option abhi explore karein. https://loanapply.jetfund.in/auth?partner_id=Trustfin&utm_medium=SMS&utm_campaign=9876543210_RJ TRUSTFIN"
+	if text != want {
+		t.Fatalf("text = %q, want %q", text, want)
+	}
+}
+
 func TestApplyTemplateVariablesMapsDynamicNamedValuesOntoVarPlaceholders(t *testing.T) {
 	text, err := templatevars.ApplyTemplateVariables(extapimodels.SmsRequestBody{
 		TemplateText:           "Chhoti zaroorat, sahi support. Salaried users ke liye Credittplus se Rs 35000 tak loan. Abhi explore karein {#var#} WeCredit",

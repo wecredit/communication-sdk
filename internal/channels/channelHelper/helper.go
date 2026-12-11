@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/wecredit/communication-sdk/config"
+	"github.com/wecredit/communication-sdk/internal/channels/sms/templatevars"
 	extapimodels "github.com/wecredit/communication-sdk/internal/models/extApiModels"
 	"github.com/wecredit/communication-sdk/pkg/cache"
 	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
@@ -385,6 +386,17 @@ func PopulateSmsFields(req *extapimodels.SmsRequestBody, data map[string]interfa
 	}
 	if val, ok := data["TemplateCategory"].(int64); ok {
 		req.TemplateCategory = fmt.Sprintf("%d", val)
+	}
+	// WhatsApp-style: TemplateDetails.Link holds the pattern (may include <mobile>).
+	// Prefer TemplateVariables=Link for that slot — not PaymentLink (PaymentLink/SQS paymentLink
+	// is reserved for Auth pre_auth overrides). When paymentLink is blank, resolve Link here
+	// in communication-sdk only (substitute <mobile>).
+	if strings.TrimSpace(req.PaymentLink) == "" {
+		if val, ok := data["Link"].(string); ok {
+			if link := strings.TrimSpace(val); link != "" {
+				req.PaymentLink = templatevars.SubstituteTemplateLinkMobile(link, req.Mobile)
+			}
+		}
 	}
 }
 
