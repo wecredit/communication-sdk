@@ -145,11 +145,12 @@ func SelectVendorAccount(inventoryClient, channel, vendor string) (VendorAccount
 }
 
 // ApplyVendorAccountToSmsRequest overlays inventory credentials onto the SMS request.
-// Empty account fields leave existing request/ENV values alone at Hit* time.
+// Sets AccountResolved so Hit* refuses ENV credential splice for this attempt.
 func ApplyVendorAccountToSmsRequest(req *extapimodels.SmsRequestBody, acct VendorAccount) {
 	if req == nil {
 		return
 	}
+	req.AccountResolved = true
 	req.AccountName = strings.TrimSpace(acct.AccountName)
 	req.AccountApiUrl = strings.TrimSpace(acct.ApiUrl)
 	req.AccountApiKey = strings.TrimSpace(acct.ApiKey)

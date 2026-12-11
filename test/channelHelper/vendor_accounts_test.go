@@ -128,3 +128,38 @@ func TestFirstNonEmpty(t *testing.T) {
 		t.Fatalf("got %q want empty", got)
 	}
 }
+
+func TestSmsAccountOrEnvNoEnvSpliceWhenResolved(t *testing.T) {
+	if got := channelHelper.SmsAccountOrEnv("acct-url", "env-url", true); got != "acct-url" {
+		t.Fatalf("resolved account URL = %q", got)
+	}
+	if got := channelHelper.SmsAccountOrEnv("", "env-key", true); got != "" {
+		t.Fatalf("resolved blank must not splice ENV, got %q", got)
+	}
+	if got := channelHelper.SmsAccountOrEnv("", "env-key", false); got != "env-key" {
+		t.Fatalf("unresolved blank must use ENV, got %q", got)
+	}
+	if got := channelHelper.SmsAccountOrEnv("acct-key", "env-key", false); got != "acct-key" {
+		t.Fatalf("unresolved prefers account when set, got %q", got)
+	}
+}
+
+func TestApplyVendorAccountMarksResolved(t *testing.T) {
+	req := extapimodels.SmsRequestBody{}
+	channelHelper.ApplyVendorAccountToSmsRequest(&req, channelHelper.VendorAccount{
+		AccountName: "acct",
+		ApiUrl:      "https://transapi.example/genericapi/JSONGenericReceiver",
+		ApiKey:      "",
+		SenderId:    "TRUSFN",
+	})
+	if !req.AccountResolved {
+		t.Fatal("expected AccountResolved after inventory overlay")
+	}
+	if req.AccountApiKey != "" {
+		t.Fatal("blank inventory ApiKey must stay blank")
+	}
+	// Hit* must not splice ENV when AccountResolved — SmsAccountOrEnv gate.
+	if got := channelHelper.SmsAccountOrEnv(req.AccountApiKey, "wecredit-console-key", req.AccountResolved); got != "" {
+		t.Fatalf("must not mix Generic URL row with Console ENV key, got %q", got)
+	}
+}

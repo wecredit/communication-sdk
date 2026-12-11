@@ -3,7 +3,6 @@ package sinchSms
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/wecredit/communication-sdk/config"
 	"github.com/wecredit/communication-sdk/internal/channels/channelHelper"
@@ -22,10 +21,7 @@ func HitSinchSmsApi(data extapimodels.SmsRequestBody) extapimodels.SmsResponse {
 	sinchSmsResponse.IsSent = false
 	sinchSmsResponse.Outcome = outcome.FailedFinal
 
-	apiUrl := strings.TrimSpace(data.AccountApiUrl)
-	if apiUrl == "" {
-		apiUrl = config.Configs.SinchSmsApiUrl
-	}
+	apiUrl := channelHelper.SmsAccountOrEnv(data.AccountApiUrl, config.Configs.SinchSmsApiUrl, data.AccountResolved)
 	apiHeader := map[string]string{
 		"Content-Type": "application/json",
 	}

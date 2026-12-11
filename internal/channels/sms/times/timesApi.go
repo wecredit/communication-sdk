@@ -21,9 +21,9 @@ func HitTimesSmsApi(data extapimodels.SmsRequestBody) extapimodels.SmsResponse {
 	timesSmsResponse.IsSent = false
 	timesSmsResponse.Outcome = outcome.FailedFinal
 
-	apiUrl := channelHelper.FirstNonEmpty(data.AccountApiUrl, config.Configs.TimesSmsApiUrl)
-	username := channelHelper.FirstNonEmpty(data.AccountUsername, config.Configs.TimesSmsApiUserName)
-	password := channelHelper.FirstNonEmpty(data.AccountPassword, config.Configs.TimesSmsApiPassword)
+	apiUrl := channelHelper.SmsAccountOrEnv(data.AccountApiUrl, config.Configs.TimesSmsApiUrl, data.AccountResolved)
+	username := channelHelper.SmsAccountOrEnv(data.AccountUsername, config.Configs.TimesSmsApiUserName, data.AccountResolved)
+	password := channelHelper.SmsAccountOrEnv(data.AccountPassword, config.Configs.TimesSmsApiPassword, data.AccountResolved)
 	apiHeader := map[string]string{
 		"Content-Type": "application/json",
 	}

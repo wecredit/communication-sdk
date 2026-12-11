@@ -35,8 +35,8 @@ func HitPinnacleApiWithContext(ctx context.Context, data extapimodels.SmsRequest
 	pinnacleSmsResponse.IsSent = false
 	pinnacleSmsResponse.Outcome = outcome.FailedFinal
 
-	rawURL := channelHelper.FirstNonEmpty(data.AccountApiUrl, config.Configs.PinnacleSmsApiUrl)
-	apiKey := strings.TrimSpace(channelHelper.FirstNonEmpty(data.AccountApiKey, config.Configs.PinnacleSmsAccessKey))
+	rawURL := channelHelper.SmsAccountOrEnv(data.AccountApiUrl, config.Configs.PinnacleSmsApiUrl, data.AccountResolved)
+	apiKey := channelHelper.SmsAccountOrEnv(data.AccountApiKey, config.Configs.PinnacleSmsAccessKey, data.AccountResolved)
 	generic := IsPinnacleGenericURL(rawURL)
 	apiURL := rawURL
 	if !generic {

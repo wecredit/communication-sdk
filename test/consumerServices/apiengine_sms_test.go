@@ -1,14 +1,19 @@
 package consumerServices_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/wecredit/communication-sdk/config"
 	"github.com/wecredit/communication-sdk/internal/channels/channelHelper"
+	"github.com/wecredit/communication-sdk/internal/channels/sms"
+	"github.com/wecredit/communication-sdk/internal/database"
 	services "github.com/wecredit/communication-sdk/internal/services/consumerServices"
+	"github.com/wecredit/communication-sdk/pkg/cache"
 	"github.com/wecredit/communication-sdk/sdk/models"
 	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
 	"github.com/wecredit/communication-sdk/sdk/variables"
+	"gorm.io/gorm"
 )
 
 func TestIsApiEngineSMSDispatch(t *testing.T) {
@@ -177,5 +182,130 @@ func TestApiEngineEventIdDoesNotLookLikeMarketing(t *testing.T) {
 	mKey := channelHelper.GenerateRedisKeyForRequest(marketing)
 	if mKey == key {
 		t.Fatal("apiengine EventId must not collide with marketing redis field")
+	}
+}
+
+func TestEnsureApiEngineSMSAuditTargetNilTrustfinPool(t *testing.T) {
+	prev := database.DBTrustfinMarketing
+	database.DBTrustfinMarketing = nil
+	t.Cleanup(func() { database.DBTrustfinMarketing = prev })
+
+	err := services.EnsureApiEngineSMSAuditTargetForTest("trustfin", "apiengine")
+	if err == nil {
+		t.Fatal("nil Trustfin Marketing pool must fail closed before send")
+	}
+	if !strings.Contains(err.Error(), "no api-engine SMS output target") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	err = services.EnsureApiEngineSMSAuditTargetForTest("wecredit", "marketing")
+	if err == nil {
+		t.Fatal("non-inventory client must fail closed")
+	}
+}
+
+func TestEnsureApiEngineSMSAuditTargetLivePool(t *testing.T) {
+	prev := database.DBTrustfinMarketing
+	database.DBTrustfinMarketing = &gorm.DB{}
+	t.Cleanup(func() { database.DBTrustfinMarketing = prev })
+
+	if err := services.EnsureApiEngineSMSAuditTargetForTest(channelHelper.InventoryAPIEngineTrustfin, "apiengine"); err != nil {
+		t.Fatalf("live pool must pass: %v", err)
+	}
+}
+
+func TestValidateApiEngineSMSAuditTargetsQueueWithoutPool(t *testing.T) {
+	prevCfg := config.Configs
+	prevTF := database.DBTrustfinMarketing
+	prevMkt := database.DBMarketing
+	t.Cleanup(func() {
+		config.Configs = prevCfg
+		database.DBTrustfinMarketing = prevTF
+		database.DBMarketing = prevMkt
+	})
+
+	config.Configs = models.Config{
+		AwsApiEngineTrustfinSmsQueueUrl: "https://sqs.example/api-engine-trustfin-sms",
+	}
+	database.DBTrustfinMarketing = nil
+	if err := services.ValidateApiEngineSMSAuditTargets(); err == nil {
+		t.Fatal("Trustfin queue without Marketing pool must refuse startup")
+	}
+
+	database.DBTrustfinMarketing = &gorm.DB{}
+	config.Configs.AwsApiEngineWeCreditSmsQueueUrl = "https://sqs.example/api-engine-wecredit-sms"
+	database.DBMarketing = nil
+	if err := services.ValidateApiEngineSMSAuditTargets(); err == nil {
+		t.Fatal("WeCredit api-engine queue without Marketing pool must refuse startup")
+	}
+
+	database.DBMarketing = &gorm.DB{}
+	if err := services.ValidateApiEngineSMSAuditTargets(); err != nil {
+		t.Fatalf("both pools live must pass: %v", err)
+	}
+}
+
+func TestQueueLaneRejectsApiEngineSource(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
+	config.Configs = models.Config{
+		AwsApiEngineTrustfinSmsQueueUrl: "https://sqs.example/api-engine-trustfin-sms",
+		AwsApiEngineWeCreditSmsQueueUrl: "https://sqs.example/api-engine-wecredit-sms",
+		AwsWeCreditSmsQueueUrl:          "https://sqs.example/wecredit-sms",
+	}
+
+	if !services.QueueLaneRejectsApiEngineSource("https://sqs.example/api-engine-trustfin-sms", "marketing") {
+		t.Fatal("marketing Source on api-engine Trustfin lane must be rejected")
+	}
+	if !services.QueueLaneRejectsApiEngineSource("https://sqs.example/api-engine-wecredit-sms", "") {
+		t.Fatal("blank Source on api-engine WeCredit lane must be rejected")
+	}
+	if services.QueueLaneRejectsApiEngineSource("https://sqs.example/api-engine-trustfin-sms", "apiengine") {
+		t.Fatal("apiengine Source must be accepted")
+	}
+	if services.QueueLaneRejectsApiEngineSource("https://sqs.example/wecredit-sms", "marketing") {
+		t.Fatal("marketing WeCredit SMS lane must not enforce apiengine Source")
+	}
+}
+
+func TestApiEngineAssignVendorRejectResult(t *testing.T) {
+	got := services.ApiEngineAssignVendorRejectResultForTest(
+		sdkModels.CommApiRequestBody{Vendor: "PINNACLE"},
+		"requested vendor is not active",
+	)
+	if got.Accepted || !got.AckSQS {
+		t.Fatalf("reject must be terminal failed: %#v", got)
+	}
+	if got.ResolvedVendor != "PINNACLE" {
+		t.Fatalf("vendor = %q", got.ResolvedVendor)
+	}
+	if got.DBData["ResponseMessage"] != "requested vendor is not active" {
+		t.Fatalf("response = %#v", got.DBData["ResponseMessage"])
+	}
+}
+
+func TestEnrichApiEngineReplayResultFillsVendorAndAccount(t *testing.T) {
+	cache.InitializeCache()
+	c := cache.GetCache()
+	rows := []cache.VendorAccountRow{{
+		Id: 1, Client: channelHelper.InventoryAPIEngineTrustfin, Channel: "SMS", Vendor: "PINNACLE",
+		AccountName: "cleartrust", Priority: 1, IsActive: 1, HealthStatus: "healthy",
+		ApiUrl: "https://transapi.example/genericapi/JSONGenericReceiver", ApiKey: "secret", SenderId: "TRUSFN",
+	}}
+	if !c.Set(cache.VendorAccountsData, rows) {
+		t.Fatal("failed to set vendor accounts")
+	}
+	c.Wait()
+
+	data := sdkModels.CommApiRequestBody{
+		Client: channelHelper.InventoryAPIEngineTrustfin, Source: "apiengine", Channel: "SMS",
+		Vendor: "PINNACLE",
+	}
+	replay := services.EnrichApiEngineReplayResultForTest(data, sms.TerminalReplayResult(data, "txn-1", ""))
+	if replay.ResolvedVendor != "PINNACLE" {
+		t.Fatalf("ResolvedVendor=%q", replay.ResolvedVendor)
+	}
+	if replay.AccountName != "cleartrust" || replay.SenderId != "TRUSFN" {
+		t.Fatalf("account overlay missing: account=%q sender=%q", replay.AccountName, replay.SenderId)
 	}
 }

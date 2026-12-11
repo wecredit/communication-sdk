@@ -71,9 +71,25 @@ func ApiEngineSmsOutputTarget(inventoryClient string) (*gorm.DB, string) {
 	}
 }
 
+// EnsureApiEngineSMSAuditTarget fails closed when the inventory client has no
+// live Marketing/TrustFin pool (or is not an api-engine inventory client).
+func EnsureApiEngineSMSAuditTarget(wireOrInventoryClient, source string) error {
+	inventory := channelHelper.InventoryClient(wireOrInventoryClient, source)
+	db, table := ApiEngineSmsOutputTarget(inventory)
+	if db == nil || table == "" {
+		return fmt.Errorf("no api-engine SMS output target for inventory client %q", inventory)
+	}
+	return nil
+}
+
 // ApiEngineSmsOutputTargetForTest exposes ApiEngineSmsOutputTarget.
 func ApiEngineSmsOutputTargetForTest(inventoryClient string) (*gorm.DB, string) {
 	return ApiEngineSmsOutputTarget(inventoryClient)
+}
+
+// EnsureApiEngineSMSAuditTargetForTest exposes EnsureApiEngineSMSAuditTarget.
+func EnsureApiEngineSMSAuditTargetForTest(wireOrInventoryClient, source string) error {
+	return EnsureApiEngineSMSAuditTarget(wireOrInventoryClient, source)
 }
 
 func handleApiEngineSMS(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {
@@ -84,6 +100,13 @@ func handleApiEngineSMS(ctx context.Context, data sdkModels.CommApiRequestBody, 
 			utils.Error(fmt.Errorf("failed to delete api-engine SMS without EventId: %v", delErr))
 		}
 		return true, deleted
+	}
+
+	// Fail closed before claim/send: a nil Marketing pool after a successful
+	// vendor hit leaves Redis sealed, SQS hold-ACK'd, and ops with no durable row.
+	if err := EnsureApiEngineSMSAuditTarget(data.Client, data.Source); err != nil {
+		utils.Error(fmt.Errorf("[Client:%s EventId:%s] api-engine SMS refusing send: %v", data.Client, data.EventId, err))
+		return false, false
 	}
 
 	receiveCount := approximateReceiveCount(msg)
@@ -125,7 +148,13 @@ func handleApiEngineSMS(ctx context.Context, data sdkModels.CommApiRequestBody, 
 	data.CommId = sdkServices.ResolveCommID(data.CommId, data.Client)
 
 	if !AssignVendor(&data) {
-		_ = channelHelper.UpdateRedisErrorMessage(data, "requested vendor is not active")
+		const inactiveVendorMsg = "requested vendor is not active"
+		_ = channelHelper.UpdateRedisErrorMessage(data, inactiveVendorMsg)
+		rejectResult := apiEngineAssignVendorRejectResult(data, inactiveVendorMsg)
+		if writeErr := persistApiEngineSMSOutput(ctx, data, rejectResult); writeErr != nil {
+			utils.Error(fmt.Errorf("[Client:%s EventId:%s] api-engine SMS AssignVendor reject audit failed: %v", data.Client, data.EventId, writeErr))
+			return false, false
+		}
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
 	}
 
@@ -151,13 +180,25 @@ func handleApiEngineSMS(ctx context.Context, data sdkModels.CommApiRequestBody, 
 	return false, false
 }
 
-// enrichApiEngineReplayResult fills account/sender from inventory when Redis
-// terminal replay has no Hit* request overlay (AccountName/SenderId blank).
+// enrichApiEngineReplayResult re-resolves vendor + account/sender for sealed
+// Redis replay when the wire payload omitted them (common on repair audits).
 func enrichApiEngineReplayResult(data sdkModels.CommApiRequestBody, result sms.SendSmsResult) sms.SendSmsResult {
+	vendor := channelHelper.FirstNonEmpty(result.ResolvedVendor, data.Vendor)
+	if strings.TrimSpace(vendor) == "" {
+		tmp := data
+		if AssignVendor(&tmp) {
+			vendor = strings.TrimSpace(tmp.Vendor)
+		}
+	}
+	if strings.TrimSpace(result.ResolvedVendor) == "" {
+		result.ResolvedVendor = vendor
+	}
 	if strings.TrimSpace(result.AccountName) != "" && strings.TrimSpace(result.SenderId) != "" {
 		return result
 	}
-	vendor := channelHelper.FirstNonEmpty(result.ResolvedVendor, data.Vendor)
+	if strings.TrimSpace(vendor) == "" {
+		return result
+	}
 	acct, ok := channelHelper.SelectVendorAccount(
 		channelHelper.InventoryClient(data.Client, data.Source),
 		data.Channel,
@@ -173,6 +214,35 @@ func enrichApiEngineReplayResult(data sdkModels.CommApiRequestBody, result sms.S
 		result.SenderId = acct.SenderId
 	}
 	return result
+}
+
+// apiEngineAssignVendorRejectResult builds a terminal failed audit for catalog gaps.
+func apiEngineAssignVendorRejectResult(data sdkModels.CommApiRequestBody, message string) sms.SendSmsResult {
+	msg := strings.TrimSpace(message)
+	if msg == "" {
+		msg = "requested vendor is not active"
+	}
+	return sms.SendSmsResult{
+		Processed:      true,
+		AckSQS:         true,
+		Accepted:       false,
+		ResolvedVendor: strings.TrimSpace(data.Vendor),
+		DBData: map[string]interface{}{
+			"IsSent":          0,
+			"ResponseMessage": msg,
+			"TransactionId":   "",
+		},
+	}
+}
+
+// EnrichApiEngineReplayResultForTest exposes enrichApiEngineReplayResult.
+func EnrichApiEngineReplayResultForTest(data sdkModels.CommApiRequestBody, result sms.SendSmsResult) sms.SendSmsResult {
+	return enrichApiEngineReplayResult(data, result)
+}
+
+// ApiEngineAssignVendorRejectResultForTest exposes apiEngineAssignVendorRejectResult.
+func ApiEngineAssignVendorRejectResultForTest(data sdkModels.CommApiRequestBody, message string) sms.SendSmsResult {
+	return apiEngineAssignVendorRejectResult(data, message)
 }
 
 func persistApiEngineSMSOutput(ctx context.Context, data sdkModels.CommApiRequestBody, result sms.SendSmsResult) error {

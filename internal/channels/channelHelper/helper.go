@@ -16,6 +16,16 @@ import (
 	"github.com/wecredit/communication-sdk/sdk/variables"
 )
 
+// SmsAccountOrEnv returns the inventory account value when a VendorAccounts row
+// was applied; otherwise FirstNonEmpty(account, envFallback). Prevents mixing
+// inventory URL with ENV keys (or vice versa) after ResolveSmsVendorAccount.
+func SmsAccountOrEnv(accountValue, envFallback string, accountResolved bool) string {
+	if accountResolved {
+		return strings.TrimSpace(accountValue)
+	}
+	return FirstNonEmpty(accountValue, envFallback)
+}
+
 // FirstNonEmpty returns the first non-blank trimmed value, or "".
 func FirstNonEmpty(values ...string) string {
 	for _, v := range values {

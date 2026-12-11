@@ -33,9 +33,9 @@ func HitVapioSmsApiWithContext(ctx context.Context, data extapimodels.SmsRequest
 	vapioSmsResponse.IsSent = false
 	vapioSmsResponse.Outcome = outcome.FailedFinal
 
-	apiURL := ResolveVapioURL(channelHelper.FirstNonEmpty(data.AccountApiUrl, config.Configs.WeCreditVapioSmsApiUrl))
-	username := channelHelper.FirstNonEmpty(data.AccountUsername, config.Configs.WeCreditVapioSmsUsername)
-	apiKey := channelHelper.FirstNonEmpty(data.AccountApiKey, config.Configs.WeCreditVapioSmsApiKey)
+	apiURL := ResolveVapioURL(channelHelper.SmsAccountOrEnv(data.AccountApiUrl, config.Configs.WeCreditVapioSmsApiUrl, data.AccountResolved))
+	username := channelHelper.SmsAccountOrEnv(data.AccountUsername, config.Configs.WeCreditVapioSmsUsername, data.AccountResolved)
+	apiKey := channelHelper.SmsAccountOrEnv(data.AccountApiKey, config.Configs.WeCreditVapioSmsApiKey, data.AccountResolved)
 	route := strings.TrimSpace(config.Configs.WeCreditVapioSmsRoute)
 	if username == "" || apiKey == "" || route == "" {
 		utils.Error(fmt.Errorf("Vapio SMS credentials are incomplete for client: %s", data.Client))

@@ -392,6 +392,18 @@ func ValidateConsumerQueueURLs() error {
 	return nil
 }
 
+// ValidateApiEngineSMSAuditTargets refuses startup when an api-engine SMS queue
+// is configured without the Marketing pool that owns its durable output table.
+func ValidateApiEngineSMSAuditTargets() error {
+	if strings.TrimSpace(config.Configs.AwsApiEngineTrustfinSmsQueueUrl) != "" && database.DBTrustfinMarketing == nil {
+		return fmt.Errorf("AWS_API_ENGINE_TRUSTFIN_SMS_QUEUE_URL is set but TrustFin Marketing DB is not connected (set DB_NAME_TRUSTFIN_MARKETING and dedicated Trustfin Marketing credentials)")
+	}
+	if strings.TrimSpace(config.Configs.AwsApiEngineWeCreditSmsQueueUrl) != "" && database.DBMarketing == nil {
+		return fmt.Errorf("AWS_API_ENGINE_WECREDIT_SMS_QUEUE_URL is set but Marketing DB is not connected")
+	}
+	return nil
+}
+
 func LoadWhatsappRedriveMaxReceiveCount(client sqsQueueAttributesAPI, queueURL string) (int, error) {
 	if client == nil {
 		return 0, fmt.Errorf("SQS client is not initialized")
@@ -566,6 +578,10 @@ func ConsumerService(_ string) {
 		utils.Error(err)
 		return
 	}
+	if err := ValidateApiEngineSMSAuditTargets(); err != nil {
+		utils.Error(err)
+		return
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -712,6 +728,18 @@ func QueueLaneRejectsClient(queueURL, client string) bool {
 	return laneClient != "" && !laneMatchesPayloadClient(laneClient, client)
 }
 
+// QueueLaneRejectsApiEngineSource is true when an api-engine SMS queue receives a
+// payload whose Source is not apiengine (blocks misrouted marketing traffic).
+func QueueLaneRejectsApiEngineSource(queueURL, source string) bool {
+	laneClient, _ := queuePersistenceLane(queueURL)
+	switch strings.ToLower(strings.TrimSpace(laneClient)) {
+	case channelHelper.InventoryAPIEngineWeCredit, channelHelper.InventoryAPIEngineTrustfin:
+		return !channelHelper.IsApiEngineSource(source)
+	default:
+		return false
+	}
+}
+
 // laneMatchesPayloadClient accepts an exact lane match, or the wire client that
 // maps onto an api-engine inventory lane (templates/Vendors stay on wire Client).
 func laneMatchesPayloadClient(laneClient, payloadClient string) bool {
@@ -766,6 +794,23 @@ func refuseQueueClientMismatch(ctx context.Context, sqsClient *sqs.SQS, queueURL
 		utils.Error(fmt.Errorf("failed to delete queue client mismatch message: %v", err))
 	}
 
+	return true, deleted
+}
+
+// refuseQueueApiEngineSourceMismatch deletes non-apiengine payloads on api-engine
+// SMS lanes without writing Redis claims (same poisoning rule as client mismatch).
+func refuseQueueApiEngineSourceMismatch(ctx context.Context, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, data sdkModels.CommApiRequestBody) (bool, bool) {
+	laneClient, _ := queuePersistenceLane(queueURL)
+	utils.Error(fmt.Errorf(
+		"[Client:%s CommId:%s Channel:%s Source:%s] api-engine SMS lane %q requires Source=apiengine; refusing send",
+		data.Client, data.CommId, data.Channel, data.Source, laneClient,
+	))
+
+	releaseZapCashClaimIfUnsent(data, queueURL, false)
+	deleted, err := deleteMessage(ctx, sqsClient, queueURL, msg, data)
+	if !deleted {
+		utils.Error(fmt.Errorf("failed to delete api-engine Source mismatch message: %v", err))
+	}
 	return true, deleted
 }
 
@@ -1255,6 +1300,9 @@ func processMessage(ctx context.Context, sqsClient *sqs.SQS, queueURL string, ms
 
 	if QueueLaneRejectsClient(queueURL, data.Client) {
 		return refuseQueueClientMismatch(ctx, sqsClient, queueURL, msg, data)
+	}
+	if QueueLaneRejectsApiEngineSource(queueURL, data.Source) {
+		return refuseQueueApiEngineSourceMismatch(ctx, sqsClient, queueURL, msg, data)
 	}
 
 	// After lane accept: map Source=apiengine wire clients onto inventory Names so
