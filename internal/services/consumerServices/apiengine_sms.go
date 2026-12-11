@@ -33,10 +33,14 @@ func isApiEngineSMSDispatch(data sdkModels.CommApiRequestBody) bool {
 	return IsApiEngineSMSDispatch(data)
 }
 
-// stampApiEngineInventoryClient rewrites Client to api-engine-* for Source=apiengine
+// stampApiEngineInventoryClient rewrites Client to api-engine-* for Source=apiengine SMS
 // so Clients/Vendors/TemplateDetails/AssignVendor share inventory identity.
+// Non-SMS apiengine payloads keep the wire client (WA/RCS/etc. are out of scope).
 func stampApiEngineInventoryClient(data *sdkModels.CommApiRequestBody) {
 	if data == nil || !channelHelper.IsApiEngineSource(data.Source) {
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(data.Channel), variables.SMS) {
 		return
 	}
 	data.Client = channelHelper.InventoryClient(data.Client, data.Source)

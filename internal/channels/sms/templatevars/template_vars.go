@@ -109,9 +109,19 @@ func ApplyNamedTemplateVariables(data extapimodels.SmsRequestBody) (string, erro
 	}
 	values := splitCSV(data.TemplateVariableValues)
 	if len(values) == 0 {
-		return "", fmt.Errorf("named template requires TemplateVariableValues for %d placeholders", len(placeholders))
-	}
-	if len(values) != len(placeholders) {
+		// CSV optional when payload fields are set (e.g. PopulateSmsFields → PaymentLink for #LINK#).
+		values = make([]string, len(placeholders))
+		for i, placeholder := range placeholders {
+			value, _, err := resolveNamedVariable(placeholder.Name, data)
+			if err != nil {
+				return "", err
+			}
+			if strings.TrimSpace(value) == "" {
+				return "", fmt.Errorf("missing value for named template variable %q", placeholder.Name)
+			}
+			values[i] = value
+		}
+	} else if len(values) != len(placeholders) {
 		return "", fmt.Errorf("named template has %d placeholders but TemplateVariableValues contains %d values", len(placeholders), len(values))
 	}
 

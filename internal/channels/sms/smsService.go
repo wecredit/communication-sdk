@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wecredit/communication-sdk/config"
 	"github.com/wecredit/communication-sdk/internal/channels/channelHelper"
 	"github.com/wecredit/communication-sdk/internal/channels/sms/outcome"
 	pinnacleSms "github.com/wecredit/communication-sdk/internal/channels/sms/pinnacle"
@@ -338,8 +339,27 @@ func buildSmsResult(msg sdkModels.CommApiRequestBody, req extapimodels.SmsReques
 		TemplateVariables: req.TemplateVariables,
 		TransactionID:     response.TransactionId,
 		AccountName:       req.AccountName,
-		// Providers prefer TemplateHeader when set; keep audit aligned with the sent sender.
-		SenderId: channelHelper.FirstNonEmpty(req.TemplateHeader, req.AccountSenderId),
+		// Prefer request senders; fall back to vendor ENV when Hit* uses those (both blank).
+		SenderId: smsAuditSender(req, msg.Vendor, msg.Client),
 		DBData:   dbMappedData,
 	}, nil
+}
+
+// smsAuditSender mirrors Times/Sinch/Pinnacle sender selection for api-engine output rows.
+func smsAuditSender(req extapimodels.SmsRequestBody, vendor, client string) string {
+	if s := channelHelper.FirstNonEmpty(req.TemplateHeader, req.AccountSenderId); s != "" {
+		return s
+	}
+	cfg := config.Configs
+	switch strings.ToUpper(strings.TrimSpace(vendor)) {
+	case variables.TIMES, variables.PINNACLE:
+		return strings.TrimSpace(cfg.TimesSmsApiSender)
+	case variables.SINCH:
+		if strings.EqualFold(strings.TrimSpace(client), variables.CreditSea) {
+			return strings.TrimSpace(cfg.CreditSeaSinchSmsApiSender)
+		}
+		return strings.TrimSpace(cfg.SinchSmsApiSender)
+	default:
+		return ""
+	}
 }

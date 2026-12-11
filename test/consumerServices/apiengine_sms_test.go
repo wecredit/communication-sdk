@@ -45,12 +45,17 @@ func TestStampApiEngineInventoryClient(t *testing.T) {
 	if data.Client != channelHelper.InventoryAPIEngineWeCredit {
 		t.Fatalf("wecredit wire → %q", data.Client)
 	}
-	data = sdkModels.CommApiRequestBody{Client: channelHelper.InventoryAPIEngineTrustfin, Source: "apiengine"}
+	data = sdkModels.CommApiRequestBody{Client: channelHelper.InventoryAPIEngineTrustfin, Source: "apiengine", Channel: "SMS"}
 	services.StampApiEngineInventoryClientForTest(&data)
 	if data.Client != channelHelper.InventoryAPIEngineTrustfin {
 		t.Fatalf("inventory identity must stay %q", data.Client)
 	}
-	data = sdkModels.CommApiRequestBody{Client: "trustfin", Source: "marketing"}
+	data = sdkModels.CommApiRequestBody{Client: "trustfin", Source: "apiengine", Channel: "WHATSAPP"}
+	services.StampApiEngineInventoryClientForTest(&data)
+	if data.Client != "trustfin" {
+		t.Fatalf("non-SMS apiengine must keep wire client, got %q", data.Client)
+	}
+	data = sdkModels.CommApiRequestBody{Client: "trustfin", Source: "marketing", Channel: "SMS"}
 	services.StampApiEngineInventoryClientForTest(&data)
 	if data.Client != "trustfin" {
 		t.Fatalf("non-apiengine must not stamp, got %q", data.Client)
@@ -58,15 +63,26 @@ func TestStampApiEngineInventoryClient(t *testing.T) {
 }
 
 func TestApiEngineSmsOutputTarget(t *testing.T) {
-	_, table := services.ApiEngineSmsOutputTargetForTest(channelHelper.InventoryAPIEngineWeCredit)
-	if table != variables.ApiEngineWeCreditSMSOutputTable {
-		t.Fatalf("wecredit table=%q", table)
+	prevWC := database.DBMarketing
+	prevTF := database.DBTrustfinMarketing
+	wcDB := &gorm.DB{}
+	tfDB := &gorm.DB{}
+	database.DBMarketing = wcDB
+	database.DBTrustfinMarketing = tfDB
+	t.Cleanup(func() {
+		database.DBMarketing = prevWC
+		database.DBTrustfinMarketing = prevTF
+	})
+
+	db, table := services.ApiEngineSmsOutputTargetForTest(channelHelper.InventoryAPIEngineWeCredit)
+	if table != variables.ApiEngineWeCreditSMSOutputTable || db != wcDB {
+		t.Fatalf("wecredit target db/table = %v %q", db, table)
 	}
-	_, table = services.ApiEngineSmsOutputTargetForTest(channelHelper.InventoryAPIEngineTrustfin)
-	if table != variables.ApiEngineTrustfinSMSOutputTable {
-		t.Fatalf("trustfin table=%q", table)
+	db, table = services.ApiEngineSmsOutputTargetForTest(channelHelper.InventoryAPIEngineTrustfin)
+	if table != variables.ApiEngineTrustfinSMSOutputTable || db != tfDB {
+		t.Fatalf("trustfin target db/table = %v %q", db, table)
 	}
-	db, table := services.ApiEngineSmsOutputTargetForTest("wecredit")
+	db, table = services.ApiEngineSmsOutputTargetForTest("wecredit")
 	if db != nil || table != "" {
 		t.Fatalf("plain wecredit must not map to api-engine output, got %v %q", db, table)
 	}
@@ -167,21 +183,27 @@ func TestApiEngineEventIdDoesNotLookLikeMarketing(t *testing.T) {
 		Client:  "wecredit",
 		Channel: "SMS",
 		Source:  "apiengine",
-		EventId: "apiengine-sms-ivr-1",
+		EventId: "apiengine-sms-9",
 	}
 	if !services.IsApiEngineSMSDispatch(data) {
 		t.Fatal("expected apiengine dispatch")
 	}
-	key := channelHelper.GenerateRedisKeyForRequest(data)
-	if key != "apiengine-sms-ivr-1" {
-		t.Fatalf("EventId redis key = %q", key)
+	apiKey := channelHelper.GenerateRedisKeyForRequest(data)
+	if apiKey != "apiengine-sms-9" {
+		t.Fatalf("apiengine redis key = %q, want bare EventId", apiKey)
 	}
-	marketing := sdkModels.CommApiRequestBody{
+	if channelHelper.IsMarketingCampaignRequest(data) {
+		t.Fatal("apiengine-sms-* EventId must not classify as marketing campaign")
+	}
+
+	mKey := channelHelper.GenerateRedisKeyForRequest(sdkModels.CommApiRequestBody{
 		Client: "wecredit", Channel: "SMS", Source: "marketing", SourceRowId: 9, EventId: "marketing-9",
+	})
+	if mKey != "marketing-9_wecredit_sms" {
+		t.Fatalf("marketing redis key = %q", mKey)
 	}
-	mKey := channelHelper.GenerateRedisKeyForRequest(marketing)
-	if mKey == key {
-		t.Fatal("apiengine EventId must not collide with marketing redis field")
+	if apiKey == mKey {
+		t.Fatalf("apiengine/marketing redis fields collided: %q", apiKey)
 	}
 }
 
