@@ -20,7 +20,7 @@ func verifyMobile(mobile string) string {
 func GetTemplatePayload(data extapimodels.SmsRequestBody, config models.Config) (map[string]interface{}, error) {
 	username, password, appId, sender, err := SinchSMSCredentials(data.Client, config)
 	if err != nil {
-		// VendorAccounts overlay can supply Trustfin/api-engine Sinch SMS without ENV.
+		// VendorAccountsConfig overlay can supply Trustfin/api-engine Sinch SMS without ENV.
 		if !accountHasSinchCreds(data) {
 			return nil, err
 		}
@@ -77,7 +77,7 @@ func ApplySinchTemplateVariables(data extapimodels.SmsRequestBody) (string, erro
 func SinchSMSCredentials(client string, config models.Config) (username, password, appID, sender string, err error) {
 	switch strings.ToLower(strings.TrimSpace(client)) {
 	case "wecredit", "api-engine-wecredit":
-		// Inventory stamp still falls back to WeCredit ENV when VendorAccounts has no row.
+		// Inventory stamp still falls back to WeCredit ENV when VendorAccountsConfig has no row.
 		username, password, appID, sender = config.SinchSmsApiUserName, config.SinchSmsApiPassword, config.SinchSmsApiAppID, config.SinchSmsApiSender
 	case variables.CreditSea:
 		username, password, appID, sender = config.CreditSeaSinchSmsApiUserName, config.CreditSeaSinchSmsApiPassword, config.CreditSeaSinchSmsApiAppID, config.CreditSeaSinchSmsApiSender

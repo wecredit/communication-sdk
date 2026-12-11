@@ -162,9 +162,9 @@ type Config struct {
 	VendorTable          string `envconfig:"VENDORS_TABLE"`
 	ClientsTable         string `envconfig:"CLIENTS_TABLE"`
 	TemplateDetailsTable string `envconfig:"TEMPLATE_TABLE"`
-	// VendorAccounts holds multi-account vendor credentials (Client×Channel×Vendor×Account).
+	// VendorAccountsTable is Communication.VendorAccountsConfig (Client×Channel×Vendor×Account).
 	// Blank skips cache load; Hit* keeps ENV fallback.
-	VendorAccountsTable string `envconfig:"VENDOR_ACCOUNTS_TABLE" default:"VendorAccounts"`
+	VendorAccountsTable string `envconfig:"VENDOR_ACCOUNTS_TABLE" default:"VendorAccountsConfig"`
 	// Api-engine SMS durable output into Marketing / TrustFin_Marketing. "false" disables inserts.
 	ApiEngineSmsOutputWrite string `envconfig:"APIENGINE_SMS_OUTPUT_WRITE" default:"true"`
 	LenderStagesTable       string `envconfig:"LENDER_STAGES_TABLE_NAME" default:"LendersStages"`

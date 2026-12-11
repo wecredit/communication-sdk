@@ -9,13 +9,13 @@ import (
 	"github.com/wecredit/communication-sdk/sdk/variables"
 )
 
-// Inventory client names for VendorAccounts.Client (hyphenated api-engine keys).
+// Inventory client names for VendorAccountsConfig.Client (hyphenated api-engine keys).
 const (
 	InventoryAPIEngineWeCredit = "api-engine-wecredit"
 	InventoryAPIEngineTrustfin = "api-engine-trustfin"
 )
 
-// VendorAccount is one active credential row from Communication.VendorAccounts.
+// VendorAccount is one active credential row from Communication.VendorAccountsConfig.
 type VendorAccount struct {
 	Id           int64
 	Client       string
@@ -36,7 +36,7 @@ type VendorAccount struct {
 	Priority     int64
 }
 
-// InventoryClient maps wire Client + Source to VendorAccounts.Client.
+// InventoryClient maps wire Client + Source to VendorAccountsConfig.Client.
 // Also used as the runtime identity for worker pools and provider RPS keys so
 // api-engine traffic does not share marketing wecredit/trustfin budgets.
 func InventoryClient(wireClient, source string) string {

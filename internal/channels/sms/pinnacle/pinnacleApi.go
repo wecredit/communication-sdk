@@ -23,7 +23,7 @@ import (
 // Redacts 10–15 digit sequences (typically mobiles) from Pinnacle response logs.
 var pinnacleSensitiveNumber = regexp.MustCompile(`\b[0-9]{10,15}\b`)
 
-// HitPinnacleApi sends SMS via VendorAccounts.ApiUrl (or ENV fallback):
+// HitPinnacleApi sends SMS via VendorAccountsConfig.ApiUrl (or ENV fallback):
 //   - Generic: POST …/genericapi/JSONGenericReceiver (CLEARTRUST / api-engine-trustfin)
 //   - Console: POST …/index.php/sms/json (legacy WeCredit marketing)
 func HitPinnacleApi(data extapimodels.SmsRequestBody) extapimodels.SmsResponse {
@@ -110,7 +110,7 @@ func HitPinnacleApiWithContext(ctx context.Context, data extapimodels.SmsRequest
 	return pinnacleSmsResponse
 }
 
-// IsPinnacleGenericURL reports whether VendorAccounts.ApiUrl (or ENV) targets
+// IsPinnacleGenericURL reports whether VendorAccountsConfig.ApiUrl (or ENV) targets
 // transapi Generic JSONReceiver rather than Console /sms/json.
 func IsPinnacleGenericURL(configured string) bool {
 	lower := strings.ToLower(strings.TrimSpace(configured))

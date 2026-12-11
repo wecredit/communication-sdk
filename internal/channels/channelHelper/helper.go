@@ -16,7 +16,7 @@ import (
 	"github.com/wecredit/communication-sdk/sdk/variables"
 )
 
-// SmsAccountOrEnv returns the inventory account value when a VendorAccounts row
+// SmsAccountOrEnv returns the inventory account value when a VendorAccountsConfig row
 // was applied; otherwise FirstNonEmpty(account, envFallback). Prevents mixing
 // inventory URL with ENV keys (or vice versa) after ResolveSmsVendorAccount.
 func SmsAccountOrEnv(accountValue, envFallback string, accountResolved bool) string {

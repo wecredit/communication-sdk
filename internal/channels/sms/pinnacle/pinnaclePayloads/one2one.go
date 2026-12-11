@@ -17,7 +17,7 @@ const (
 	DefaultSender = "WECRLP"
 )
 
-// ResolveSenderMessageEntity picks header/text/entity with VendorAccounts overlay + ENV fallbacks.
+// ResolveSenderMessageEntity picks header/text/entity with VendorAccountsConfig overlay + ENV fallbacks.
 func ResolveSenderMessageEntity(data extapimodels.SmsRequestBody, cfg models.Config) (sender, message, entityID string, err error) {
 	sender = strings.TrimSpace(data.TemplateHeader)
 	if sender == "" {
@@ -60,7 +60,7 @@ func GetTemplatePayload(data extapimodels.SmsRequestBody, cfg models.Config) (ma
 }
 
 // GetGenericTemplatePayload builds the Generic JSONGenericReceiver body.
-// accessKey is placed in the JSON as accesskey (VendorAccounts.ApiKey). Do not log it.
+// accessKey is placed in the JSON as accesskey (VendorAccountsConfig.ApiKey). Do not log it.
 func GetGenericTemplatePayload(data extapimodels.SmsRequestBody, cfg models.Config, accessKey string) (map[string]interface{}, error) {
 	sender, message, entityID, err := ResolveSenderMessageEntity(data, cfg)
 	if err != nil {

@@ -10,7 +10,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// VendorAccountRow is a typed Communication.VendorAccounts scan target.
+// VendorAccountRow is a typed Communication.VendorAccountsConfig scan target.
 type VendorAccountRow struct {
 	Id           int64  `gorm:"column:Id"`
 	Client       string `gorm:"column:Client"`
@@ -76,16 +76,16 @@ func (c *Cache) GetVendorAccounts() ([]VendorAccountRow, bool) {
 	return rows, true
 }
 
-// loadVendorAccountsIntoCache loads Communication.VendorAccounts as typed rows.
+// loadVendorAccountsIntoCache loads Communication.VendorAccountsConfig as typed rows.
 // Blank table name skips load. Failure is non-fatal — Hit* falls back to ENV credentials.
 func loadVendorAccountsIntoCache(config models.Config) {
 	table := strings.TrimSpace(config.VendorAccountsTable)
 	if table == "" {
-		utils.Info("VENDOR_ACCOUNTS_TABLE blank; skipping VendorAccounts cache load")
+		utils.Info("VENDOR_ACCOUNTS_TABLE blank; skipping VendorAccountsConfig cache load")
 		return
 	}
 	if err := storeVendorAccountsTyped(table, database.DBtechRead); err != nil {
-		utils.Warn(fmt.Sprintf("VendorAccounts cache load failed (ENV SMS fallback remains): %v", err))
+		utils.Warn(fmt.Sprintf("VendorAccountsConfig cache load failed (ENV SMS fallback remains): %v", err))
 	}
 }
 
@@ -97,7 +97,7 @@ func storeVendorAccountsTyped(table string, db *gorm.DB) error {
 
 	var rows []VendorAccountRow
 	if err := db.Table(table).Find(&rows).Error; err != nil {
-		return fmt.Errorf("failed to fetch VendorAccounts from %s: %w", table, err)
+		return fmt.Errorf("failed to fetch VendorAccountsConfig from %s: %w", table, err)
 	}
 	if len(rows) == 0 {
 		utils.Warn(fmt.Sprintf("cache init: table %s returned 0 records (key: %s)", table, VendorAccountsData))
