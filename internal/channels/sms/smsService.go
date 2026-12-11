@@ -350,6 +350,9 @@ func smsAuditSender(req extapimodels.SmsRequestBody, vendor, client string) stri
 	if s := channelHelper.FirstNonEmpty(req.TemplateHeader, req.AccountSenderId); s != "" {
 		return s
 	}
+	if req.AccountResolved {
+		return ""
+	}
 	cfg := config.Configs
 	switch strings.ToUpper(strings.TrimSpace(vendor)) {
 	case variables.TIMES, variables.PINNACLE:

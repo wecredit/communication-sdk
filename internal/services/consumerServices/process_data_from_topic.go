@@ -731,10 +731,19 @@ func QueueLaneRejectsClient(queueURL, client string) bool {
 // QueueLaneRejectsApiEngineSource is true when an api-engine SMS queue receives a
 // payload whose Source is not apiengine (blocks misrouted marketing traffic).
 func QueueLaneRejectsApiEngineSource(queueURL, source string) bool {
+	return QueueLaneRejectsApiEnginePayload(queueURL, source, variables.SMS)
+}
+
+// QueueLaneRejectsApiEnginePayload is true when an api-engine SMS queue receives a
+// non-apiengine Source or a non-SMS Channel (queues are SMS-only).
+func QueueLaneRejectsApiEnginePayload(queueURL, source, channel string) bool {
 	laneClient, _ := queuePersistenceLane(queueURL)
 	switch strings.ToLower(strings.TrimSpace(laneClient)) {
 	case channelHelper.InventoryAPIEngineWeCredit, channelHelper.InventoryAPIEngineTrustfin:
-		return !channelHelper.IsApiEngineSource(source)
+		if !channelHelper.IsApiEngineSource(source) {
+			return true
+		}
+		return !strings.EqualFold(strings.TrimSpace(channel), variables.SMS)
 	default:
 		return false
 	}
@@ -797,19 +806,19 @@ func refuseQueueClientMismatch(ctx context.Context, sqsClient *sqs.SQS, queueURL
 	return true, deleted
 }
 
-// refuseQueueApiEngineSourceMismatch deletes non-apiengine payloads on api-engine
-// SMS lanes without writing Redis claims (same poisoning rule as client mismatch).
+// refuseQueueApiEngineSourceMismatch deletes non-apiengine or non-SMS payloads on
+// api-engine SMS lanes without writing Redis claims (same poisoning rule as client mismatch).
 func refuseQueueApiEngineSourceMismatch(ctx context.Context, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, data sdkModels.CommApiRequestBody) (bool, bool) {
 	laneClient, _ := queuePersistenceLane(queueURL)
 	utils.Error(fmt.Errorf(
-		"[Client:%s CommId:%s Channel:%s Source:%s] api-engine SMS lane %q requires Source=apiengine; refusing send",
+		"[Client:%s CommId:%s Channel:%s Source:%s] api-engine SMS lane %q requires Source=apiengine and Channel=SMS; refusing send",
 		data.Client, data.CommId, data.Channel, data.Source, laneClient,
 	))
 
 	releaseZapCashClaimIfUnsent(data, queueURL, false)
 	deleted, err := deleteMessage(ctx, sqsClient, queueURL, msg, data)
 	if !deleted {
-		utils.Error(fmt.Errorf("failed to delete api-engine Source mismatch message: %v", err))
+		utils.Error(fmt.Errorf("failed to delete api-engine Source/Channel mismatch message: %v", err))
 	}
 	return true, deleted
 }
@@ -1301,7 +1310,7 @@ func processMessage(ctx context.Context, sqsClient *sqs.SQS, queueURL string, ms
 	if QueueLaneRejectsClient(queueURL, data.Client) {
 		return refuseQueueClientMismatch(ctx, sqsClient, queueURL, msg, data)
 	}
-	if QueueLaneRejectsApiEngineSource(queueURL, data.Source) {
+	if QueueLaneRejectsApiEnginePayload(queueURL, data.Source, data.Channel) {
 		return refuseQueueApiEngineSourceMismatch(ctx, sqsClient, queueURL, msg, data)
 	}
 

@@ -18,16 +18,20 @@ const (
 )
 
 // ResolveSenderMessageEntity picks header/text/entity with VendorAccountsConfig overlay + ENV fallbacks.
+// When AccountResolved is true, ENV/global sender and DLT entity are not spliced in.
 func ResolveSenderMessageEntity(data extapimodels.SmsRequestBody, cfg models.Config) (sender, message, entityID string, err error) {
 	sender = strings.TrimSpace(data.TemplateHeader)
 	if sender == "" {
 		sender = strings.TrimSpace(data.AccountSenderId)
 	}
-	if sender == "" {
+	if sender == "" && !data.AccountResolved {
 		sender = strings.TrimSpace(cfg.TimesSmsApiSender)
 	}
-	if sender == "" {
+	if sender == "" && !data.AccountResolved {
 		sender = DefaultSender
+	}
+	if sender == "" {
+		return "", "", "", fmt.Errorf("Pinnacle SMS sender is incomplete for client: %s", data.Client)
 	}
 
 	message = strings.TrimSpace(data.TemplateText)
@@ -42,7 +46,7 @@ func ResolveSenderMessageEntity(data extapimodels.SmsRequestBody, cfg models.Con
 	if entityID == "" {
 		entityID = strings.TrimSpace(data.AccountDltEntityId)
 	}
-	if entityID == "" {
+	if entityID == "" && !data.AccountResolved {
 		entityID = strings.TrimSpace(cfg.PinnacleSmsDltEntityId)
 	}
 	return sender, message, entityID, nil

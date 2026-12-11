@@ -91,3 +91,34 @@ func TestSinchSMSCredentialsRejectUnknownOrIncompleteClient(t *testing.T) {
 		t.Fatal("expected incomplete credentials to be rejected")
 	}
 }
+
+func TestGetTemplatePayloadAccountResolvedNoEnvSplice(t *testing.T) {
+	config := models.Config{
+		SinchSmsApiUserName: "env-user", SinchSmsApiPassword: "env-password",
+		SinchSmsApiAppID: "env-app", SinchSmsApiSender: "ENVSND",
+	}
+	_, err := sinchSmsPayload.GetTemplatePayload(extapimodels.SmsRequestBody{
+		Client: "api-engine-trustfin", AccountResolved: true,
+		AccountUsername: "acct-user", AccountPassword: "acct-password",
+		AccountAppId: "acct-app", // blank AccountSenderId + TemplateHeader
+		Process: "txn", Description: "otp", TemplateText: "hello", Mobile: "9876543210",
+		DltTemplateId: 1, TemplateCategory: "3",
+	}, config)
+	if err == nil {
+		t.Fatal("AccountResolved with blank sender must not fall back to ENV sender")
+	}
+
+	payload, err := sinchSmsPayload.GetTemplatePayload(extapimodels.SmsRequestBody{
+		Client: "api-engine-trustfin", AccountResolved: true,
+		AccountUsername: "acct-user", AccountPassword: "acct-password",
+		AccountAppId: "acct-app", AccountSenderId: "ACCTSND",
+		Process: "txn", Description: "otp", TemplateText: "hello", Mobile: "9876543210",
+		DltTemplateId: 1, TemplateCategory: "3",
+	}, config)
+	if err != nil {
+		t.Fatalf("complete account creds: %v", err)
+	}
+	if payload["userId"] != "acct-user" || payload["from"] != "ACCTSND" {
+		t.Fatalf("payload = %#v", payload)
+	}
+}

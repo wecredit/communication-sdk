@@ -290,6 +290,29 @@ func TestQueueLaneRejectsApiEngineSource(t *testing.T) {
 	}
 }
 
+func TestQueueLaneRejectsApiEngineNonSMSChannel(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
+	config.Configs = models.Config{
+		AwsApiEngineTrustfinSmsQueueUrl: "https://sqs.example/api-engine-trustfin-sms",
+		AwsApiEngineWeCreditSmsQueueUrl: "https://sqs.example/api-engine-wecredit-sms",
+		AwsWeCreditSmsQueueUrl:          "https://sqs.example/wecredit-sms",
+	}
+
+	if !services.QueueLaneRejectsApiEnginePayload("https://sqs.example/api-engine-wecredit-sms", "apiengine", "WHATSAPP") {
+		t.Fatal("apiengine WhatsApp on SMS-only api-engine lane must be rejected")
+	}
+	if !services.QueueLaneRejectsApiEnginePayload("https://sqs.example/api-engine-trustfin-sms", "apiengine", "RCS") {
+		t.Fatal("apiengine RCS on SMS-only api-engine lane must be rejected")
+	}
+	if services.QueueLaneRejectsApiEnginePayload("https://sqs.example/api-engine-trustfin-sms", "apiengine", "SMS") {
+		t.Fatal("apiengine SMS must be accepted")
+	}
+	if services.QueueLaneRejectsApiEnginePayload("https://sqs.example/wecredit-sms", "apiengine", "WHATSAPP") {
+		t.Fatal("marketing WeCredit SMS lane must not enforce api-engine channel")
+	}
+}
+
 func TestApiEngineAssignVendorRejectResult(t *testing.T) {
 	got := services.ApiEngineAssignVendorRejectResultForTest(
 		sdkModels.CommApiRequestBody{Vendor: "PINNACLE"},

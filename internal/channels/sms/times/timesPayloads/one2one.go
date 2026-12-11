@@ -20,8 +20,11 @@ func GetTemplatePayload(data extapimodels.SmsRequestBody, config models.Config) 
 	if sender == "" {
 		sender = strings.TrimSpace(data.AccountSenderId)
 	}
-	if sender == "" {
+	if sender == "" && !data.AccountResolved {
 		sender = strings.TrimSpace(config.TimesSmsApiSender)
+	}
+	if sender == "" {
+		return nil, fmt.Errorf("Times SMS sender is incomplete for client: %s", data.Client)
 	}
 	templatePayload := map[string]interface{}{
 		"extra": map[string]string{
