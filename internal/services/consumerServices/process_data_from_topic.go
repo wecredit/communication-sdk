@@ -726,6 +726,16 @@ func QueueLaneRejectsClient(queueURL, client string) bool {
 	return laneClient != "" && !strings.EqualFold(strings.TrimSpace(client), laneClient)
 }
 
+// QueueLaneRejectsCsvFallbackSource is true when the dedicated CSV WhatsApp queue
+// receives a payload whose Source is not csvfallback (must not take marketing path).
+func QueueLaneRejectsCsvFallbackSource(queueURL, source string) bool {
+	csvURL := strings.TrimSpace(config.Configs.AwsWeCreditCsvWhatsappQueueUrl)
+	if csvURL == "" || strings.TrimSpace(queueURL) != csvURL {
+		return false
+	}
+	return !strings.EqualFold(strings.TrimSpace(source), "csvfallback")
+}
+
 // queueClientMismatchRedisAction reports whether a queue-client mismatch may
 // terminal a Redis claim for the payload client. Always false: GenerateRedisKeyForRequest
 // scopes blank Client to wecredit, so writing "queue client mismatch" would poison
@@ -757,6 +767,20 @@ func refuseQueueClientMismatch(ctx context.Context, sqsClient *sqs.SQS, queueURL
 	deleted, err := deleteMessage(ctx, sqsClient, queueURL, msg, data)
 	if !deleted {
 		utils.Error(fmt.Errorf("failed to delete queue client mismatch message: %v", err))
+	}
+	return true, deleted
+}
+
+// refuseQueueCsvFallbackSourceMismatch deletes a non-csvfallback body on the CSV WA queue
+// without marketing / SdkWhatsapp writes (lane isolation).
+func refuseQueueCsvFallbackSourceMismatch(ctx context.Context, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, data sdkModels.CommApiRequestBody) (bool, bool) {
+	utils.Error(fmt.Errorf(
+		"[Client:%s CommId:%s EventId:%s] csv whatsapp queue requires Source=csvfallback but got %q; refusing send",
+		data.Client, data.CommId, data.EventId, data.Source,
+	))
+	deleted, err := deleteMessage(ctx, sqsClient, queueURL, msg, data)
+	if !deleted {
+		utils.Error(fmt.Errorf("failed to delete csvfallback source mismatch message: %v", err))
 	}
 
 	return true, deleted
@@ -1241,6 +1265,9 @@ func processMessage(ctx context.Context, sqsClient *sqs.SQS, queueURL string, ms
 
 	if QueueLaneRejectsClient(queueURL, data.Client) {
 		return refuseQueueClientMismatch(ctx, sqsClient, queueURL, msg, data)
+	}
+	if QueueLaneRejectsCsvFallbackSource(queueURL, data.Source) {
+		return refuseQueueCsvFallbackSourceMismatch(ctx, sqsClient, queueURL, msg, data)
 	}
 
 	// redis check : mobile_channel already exists. no api hit. upsert query.  redis key : mobile_channel -> sinch_responseid -> database insert.

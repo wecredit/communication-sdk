@@ -32,7 +32,16 @@ type JobState struct {
 	PauseRequested bool
 }
 
-const runLockTTL = 2 * time.Minute
+const (
+	// runLockTTL must outlive one SQS SendMessageBatch under load; publishers
+	// refresh inside each SQS chunk as well as after Redis cursor advances.
+	runLockTTL = 2 * time.Minute
+)
+
+// RefuseDoneRestart is true when a DONE job would silently no-op under resume=true.
+func RefuseDoneRestart(status string, resume bool) bool {
+	return resume && strings.EqualFold(strings.TrimSpace(status), JobStatusDone)
+}
 
 // Token-owned lock scripts so a stale publisher cannot refresh/delete a newer owner's lock.
 const renewRunLockLua = `

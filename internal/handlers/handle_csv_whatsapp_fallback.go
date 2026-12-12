@@ -63,8 +63,14 @@ func writeStartJobError(c *gin.Context, err error) {
 	switch {
 	case strings.Contains(msg, "already running"):
 		writeCsvFallbackError(c, http.StatusConflict, "JOB_RUNNING", msg)
-	case strings.Contains(msg, "required"), strings.Contains(msg, "not readable"), strings.Contains(msg, "only client"),
-		strings.Contains(msg, "must contain only"):
+	case strings.Contains(msg, "is DONE"):
+		writeCsvFallbackError(c, http.StatusConflict, "JOB_DONE", msg)
+	case strings.Contains(msg, "required"),
+		strings.Contains(msg, "not readable"),
+		strings.Contains(msg, "only client"),
+		strings.Contains(msg, "must contain only"),
+		strings.Contains(msg, "must be under upload dir"),
+		strings.Contains(msg, "job name"):
 		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", msg)
 	default:
 		writeCsvFallbackError(c, http.StatusInternalServerError, "INTERNAL_ERROR", msg)
@@ -150,11 +156,12 @@ func (h *CsvWhatsappFallbackHandler) startJobMultipart(c *gin.Context) {
 		resume = v
 	}
 	req := csvfallback.StartRequest{
-		JobName: jobName,
-		CSVPath: path,
-		DryRun:  dryRun,
-		Resume:  &resume,
-		Batch:   parseFormInt(c.PostForm("batch"), 0),
+		JobName:       jobName,
+		CSVPath:       path,
+		DryRun:        dryRun,
+		Resume:        &resume,
+		Batch:         parseFormInt(c.PostForm("batch"), 0),
+		ReplaceUpload: true,
 	}
 
 	state, err := csvfallback.StartJob(c.Request.Context(), req)

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -21,11 +20,25 @@ import (
 )
 
 const (
-	defaultBatchSize  = 5000
+	// MaxBatchSize is the default and upper bound for publish batches so one flush
+	// cannot starve run-lock refresh under SQS latency (lock also refreshes per SQS chunk).
+	MaxBatchSize      = 2000
+	defaultBatchSize  = MaxBatchSize
 	defaultBatchDelay = 500 * time.Millisecond
 	sqsBatchSize      = 10
 	istSendCutoffHour = 20
 )
+
+// ClampBatchSize applies default / max bounds for publish batches.
+func ClampBatchSize(n int) int {
+	if n < 1 {
+		return defaultBatchSize
+	}
+	if n > MaxBatchSize {
+		return MaxBatchSize
+	}
+	return n
+}
 
 // istLocation is loaded once; used for the 20:00 WeCredit WA publish cutoff.
 var istLocation = func() *time.Location {
@@ -72,9 +85,7 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 	if strings.TrimSpace(opts.CSVPath) == "" {
 		return out, fmt.Errorf("csv path is required")
 	}
-	if opts.BatchSize < 1 {
-		opts.BatchSize = defaultBatchSize
-	}
+	opts.BatchSize = ClampBatchSize(opts.BatchSize)
 	if opts.BatchDelay <= 0 {
 		opts.BatchDelay = defaultBatchDelay
 	}
@@ -84,13 +95,17 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	if opts.Redis == nil {
+	if opts.Redis == nil && !opts.DryRun {
 		opts.Redis = internalredis.RDB
 	}
 
-	state, err := LoadJobState(ctx, opts.Redis, opts.JobName)
-	if err != nil {
-		return out, err
+	var state JobState
+	if opts.Redis != nil {
+		loaded, loadErr := LoadJobState(ctx, opts.Redis, opts.JobName)
+		if loadErr != nil {
+			return out, loadErr
+		}
+		state = loaded
 	}
 	afterLine := int64(0)
 	if opts.Resume {
@@ -98,16 +113,22 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		out.PublishedCount = state.PublishedCount
 		out.SkippedCount = state.SkippedCount
 		// Replacement CSV must not reuse the previous file's cursor.
-		if prev := strings.TrimSpace(state.FilePath); prev != "" &&
-			filepath.Clean(prev) != filepath.Clean(opts.CSVPath) {
+		if prev := strings.TrimSpace(state.FilePath); prev != "" && !SameCSVFile(prev, opts.CSVPath) {
 			afterLine = 0
 			out.PublishedCount = 0
 			out.SkippedCount = 0
 		}
+	} else {
+		afterLine = 0
+		out.PublishedCount = 0
+		out.SkippedCount = 0
+		state.LastLineNo = 0
+		state.PublishedCount = 0
+		state.SkippedCount = 0
 	}
 	// Seed cursor so an already-at-EOF resume cannot overwrite Redis with LastLineNo=0.
 	out.LastLineNo = afterLine
-	state.FilePath = opts.CSVPath
+	state.FilePath = StoreableCSVPath(opts.CSVPath)
 	state.Status = JobStatusRunning
 	if !opts.DryRun {
 		if err := SaveJobState(ctx, opts.Redis, opts.JobName, state); err != nil {
@@ -195,6 +216,12 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		if len(batch) == 0 && skippedInBatch == 0 {
 			return nil
 		}
+		// Cutoff / API pause must win before any publish — including the final partial batch.
+		if shouldPause() {
+			batch = batch[:0]
+			skippedInBatch = 0
+			return errPaused
+		}
 		if opts.DryRun {
 			out.PublishedCount += int64(len(batch))
 			out.SkippedCount += skippedInBatch
@@ -262,12 +289,12 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 			return err
 		}
 		if shouldPause() {
-			markPaused()
 			return errPaused
 		}
 		return nil
 	})
 	if err == errPaused {
+		markPaused()
 		return out, nil
 	}
 	if err != nil {
@@ -281,7 +308,17 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		out.Status = JobStatusFailed
 		return out, err
 	}
+	if shouldPause() {
+		batch = batch[:0]
+		skippedInBatch = 0
+		markPaused()
+		return out, nil
+	}
 	if err := flush(); err != nil {
+		if err == errPaused {
+			markPaused()
+			return out, nil
+		}
 		state.Status = JobStatusFailed
 		state.LastLineNo = out.LastLineNo
 		state.PublishedCount = out.PublishedCount
@@ -311,6 +348,11 @@ var errPaused = fmt.Errorf("csvfallback paused (20:00 IST or API pause)")
 
 func pastWeCreditWhatsappCutoff(now time.Time) bool {
 	return now.In(istLocation).Hour() >= istSendCutoffHour
+}
+
+// PastWeCreditWhatsappCutoff reports whether now is at/after the 20:00 IST publish stop.
+func PastWeCreditWhatsappCutoff(now time.Time) bool {
+	return pastWeCreditWhatsappCutoff(now)
 }
 
 func buildPayload(

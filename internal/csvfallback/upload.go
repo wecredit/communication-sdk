@@ -40,15 +40,110 @@ func UploadDir() string {
 	return dir
 }
 
+// AbsoluteUploadDir returns the cleaned absolute upload directory.
+func AbsoluteUploadDir() (string, error) {
+	abs, err := filepath.Abs(UploadDir())
+	if err != nil {
+		return "", fmt.Errorf("resolve upload dir: %w", err)
+	}
+	return filepath.Clean(abs), nil
+}
+
+func pathEscapesDir(dir, candidate string) bool {
+	rel, err := filepath.Rel(dir, candidate)
+	if err != nil {
+		return true
+	}
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+// ResolveAllowedCSVPath requires csvPath to resolve under UploadDir (no host-path escape).
+// Relative paths are joined under UploadDir. Absolute paths outside UploadDir are rejected.
+// Missing files return a multi-task / shared-storage hint (ephemeral /tmp is task-local).
+func ResolveAllowedCSVPath(csvPath string) (string, error) {
+	csvPath = strings.TrimSpace(csvPath)
+	if csvPath == "" {
+		return "", fmt.Errorf("csvPath is required")
+	}
+	uploadDir, err := AbsoluteUploadDir()
+	if err != nil {
+		return "", err
+	}
+	var abs string
+	if filepath.IsAbs(csvPath) {
+		abs, err = filepath.Abs(csvPath)
+	} else {
+		abs, err = filepath.Abs(filepath.Join(uploadDir, csvPath))
+	}
+	if err != nil {
+		return "", fmt.Errorf("resolve csvPath: %w", err)
+	}
+	abs = filepath.Clean(abs)
+	if pathEscapesDir(uploadDir, abs) {
+		return "", fmt.Errorf("csvPath must be under upload dir %s", uploadDir)
+	}
+	if _, err := os.Stat(abs); err != nil {
+		return "", fmt.Errorf(
+			"csvPath not readable on this SDK task (multipart CSV is task-local under %s; pin to one task, shared UploadDir/EFS, or Monday S3): %w",
+			uploadDir, err,
+		)
+	}
+	return abs, nil
+}
+
+// StoreableCSVPath returns a Redis-friendly path relative to UploadDir when possible
+// so a shared mount at the same UploadDir can resume across tasks.
+func StoreableCSVPath(absPath string) string {
+	absPath = strings.TrimSpace(absPath)
+	if absPath == "" {
+		return ""
+	}
+	uploadDir, err := AbsoluteUploadDir()
+	if err != nil {
+		return absPath
+	}
+	abs, err := filepath.Abs(absPath)
+	if err != nil {
+		return absPath
+	}
+	abs = filepath.Clean(abs)
+	if pathEscapesDir(uploadDir, abs) {
+		return abs
+	}
+	rel, err := filepath.Rel(uploadDir, abs)
+	if err != nil {
+		return abs
+	}
+	return rel
+}
+
+// SameCSVFile reports whether two paths (absolute or UploadDir-relative) refer to the same file.
+func SameCSVFile(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	absA, errA := ResolveAllowedCSVPath(a)
+	absB, errB := ResolveAllowedCSVPath(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return absA == absB
+}
+
 // SaveUpload streams src to {uploadDir}/{jobName}.csv (finalize via rename).
 // Uses a unique partial path so concurrent same-job uploads cannot truncate each other.
-// Enforces maxBytes; returns the final path and bytes written.
+// Enforces maxBytes; returns the final absolute path and bytes written.
 func SaveUpload(jobName string, src io.Reader, maxBytes int64) (string, int64, error) {
 	jobName = SanitizeJobName(jobName)
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxUploadBytes
 	}
-	dir := UploadDir()
+	dir, err := AbsoluteUploadDir()
+	if err != nil {
+		return "", 0, err
+	}
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", 0, fmt.Errorf("create upload dir: %w", err)
 	}

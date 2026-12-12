@@ -3,7 +3,6 @@ package csvfallback
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -24,6 +23,9 @@ type StartRequest struct {
 	Resume *bool `json:"resume"`
 	Batch  int   `json:"batch"`
 	Client string `json:"client"`
+	// ReplaceUpload is set by multipart when a new CSV was just written for this jobName.
+	// When true and Redis status is DONE, resume defaults to false so the new file is published.
+	ReplaceUpload bool `json:"-"`
 }
 
 func (r StartRequest) resumeOrDefault() bool {
@@ -50,11 +52,9 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		}
 		csvPath = strings.TrimSpace(existing.FilePath)
 	}
-	if csvPath == "" {
-		return state, fmt.Errorf("csvPath is required")
-	}
-	if _, err := os.Stat(csvPath); err != nil {
-		return state, fmt.Errorf("csvPath not readable on this SDK task: %w", err)
+	resolvedPath, err := ResolveAllowedCSVPath(csvPath)
+	if err != nil {
+		return state, err
 	}
 
 	client := strings.TrimSpace(req.Client)
@@ -68,6 +68,22 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 	rdb := internalredis.RDB
 	if rdb == nil {
 		return state, fmt.Errorf("redis client not initialized")
+	}
+
+	// Load before lock so DONE+resume can fail fast without holding the runlock.
+	existing, err := LoadJobState(ctx, rdb, req.JobName)
+	if err != nil {
+		return state, err
+	}
+	resume := req.resumeOrDefault()
+	if req.ReplaceUpload && req.Resume == nil && strings.EqualFold(existing.Status, JobStatusDone) {
+		resume = false
+	}
+	if RefuseDoneRestart(existing.Status, resume) {
+		return existing, fmt.Errorf(
+			"job %s is DONE; set resume=false to restart from line 0 (or re-upload multipart), or use a new jobName",
+			req.JobName,
+		)
 	}
 
 	lockToken, acquired, err := TryAcquireRunLock(ctx, rdb, req.JobName)
@@ -88,14 +104,15 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		return state, fmt.Errorf("SQS client is not initialized")
 	}
 
-	state, err = LoadJobState(ctx, rdb, req.JobName)
-	if err != nil {
-		_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
-		return state, err
-	}
-	state.FilePath = csvPath
+	state = existing
+	state.FilePath = StoreableCSVPath(resolvedPath)
 	state.Status = JobStatusRunning
 	state.UpdatedOn = time.Now().Format(time.RFC3339)
+	if !resume {
+		state.LastLineNo = 0
+		state.PublishedCount = 0
+		state.SkippedCount = 0
+	}
 	if !req.DryRun {
 		if err := SaveJobState(ctx, rdb, req.JobName, state); err != nil {
 			_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
@@ -109,12 +126,12 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 	}
 
 	opts := PublishOptions{
-		CSVPath:      csvPath,
+		CSVPath:      resolvedPath,
 		JobName:      req.JobName,
 		QueueURL:     queueURL,
 		DryRun:       req.DryRun,
-		Resume:       req.resumeOrDefault(),
-		BatchSize:    req.Batch,
+		Resume:       resume,
+		BatchSize:    ClampBatchSize(req.Batch),
 		Client:       client,
 		SQS:          queue.SQSClient,
 		Redis:        rdb,

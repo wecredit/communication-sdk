@@ -164,6 +164,28 @@ func TestQueueLaneRejectsClientTrustfinIsolation(t *testing.T) {
 	}
 }
 
+func TestQueueLaneRejectsCsvFallbackSource(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
+
+	csvURL := "https://sqs.example/wecredit-csv-whatsapp"
+	config.Configs.AwsWeCreditCsvWhatsappQueueUrl = csvURL
+	config.Configs.AwsWeCreditWhatsappQueueUrl = "https://sqs.example/wecredit-whatsapp"
+
+	if !services.QueueLaneRejectsCsvFallbackSource(csvURL, "marketing") {
+		t.Fatal("marketing Source on CSV queue must be rejected")
+	}
+	if !services.QueueLaneRejectsCsvFallbackSource(csvURL, "") {
+		t.Fatal("blank Source on CSV queue must be rejected")
+	}
+	if services.QueueLaneRejectsCsvFallbackSource(csvURL, "csvfallback") {
+		t.Fatal("csvfallback Source on CSV queue must be accepted")
+	}
+	if services.QueueLaneRejectsCsvFallbackSource("https://sqs.example/wecredit-whatsapp", "marketing") {
+		t.Fatal("non-CSV queue must not enforce csvfallback Source")
+	}
+}
+
 func TestQueueClientMismatchDoesNotStampPayloadClientClaim(t *testing.T) {
 	// Blank Client scopes to wecredit — writing Redis on mismatch would poison
 	// the real WeCredit claim for the same marketing Id.
