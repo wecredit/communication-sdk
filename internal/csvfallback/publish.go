@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -37,17 +38,18 @@ var istLocation = func() *time.Location {
 
 // PublishOptions configures the CSV → SQS publisher.
 type PublishOptions struct {
-	CSVPath   string
-	JobName   string
-	QueueURL  string
-	DryRun    bool
-	Resume    bool
-	BatchSize int
-	BatchDelay time.Duration
-	Client    string
-	SQS       *sqs.SQS
-	Redis     *goredis.Client
-	Now       func() time.Time
+	CSVPath      string
+	JobName      string
+	QueueURL     string
+	DryRun       bool
+	Resume       bool
+	BatchSize    int
+	BatchDelay   time.Duration
+	Client       string
+	SQS          *sqs.SQS
+	Redis        *goredis.Client
+	Now          func() time.Time
+	RunLockToken string
 }
 
 // PublishResult summarizes one CLI run.
@@ -95,7 +97,16 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		afterLine = state.LastLineNo
 		out.PublishedCount = state.PublishedCount
 		out.SkippedCount = state.SkippedCount
+		// Replacement CSV must not reuse the previous file's cursor.
+		if prev := strings.TrimSpace(state.FilePath); prev != "" &&
+			filepath.Clean(prev) != filepath.Clean(opts.CSVPath) {
+			afterLine = 0
+			out.PublishedCount = 0
+			out.SkippedCount = 0
+		}
 	}
+	// Seed cursor so an already-at-EOF resume cannot overwrite Redis with LastLineNo=0.
+	out.LastLineNo = afterLine
 	state.FilePath = opts.CSVPath
 	state.Status = JobStatusRunning
 	if !opts.DryRun {
@@ -113,19 +124,29 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 
 	f, err := os.Open(opts.CSVPath)
 	if err != nil {
+		state.Status = JobStatusFailed
+		state.LastLineNo = out.LastLineNo
+		state.PublishedCount = out.PublishedCount
+		state.SkippedCount = out.SkippedCount
+		state.UpdatedOn = opts.Now().Format(time.RFC3339)
+		if !opts.DryRun {
+			_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
+		}
+		out.Status = JobStatusFailed
 		return out, fmt.Errorf("open csv: %w", err)
 	}
 	defer f.Close()
 
 	if pastWeCreditWhatsappCutoff(opts.Now()) && !opts.DryRun {
 		state.Status = JobStatusPaused
-		state.PauseRequested = false
+		state.LastLineNo = afterLine
+		state.PublishedCount = out.PublishedCount
+		state.SkippedCount = out.SkippedCount
 		state.UpdatedOn = opts.Now().Format(time.RFC3339)
 		_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
+		_ = ClearPauseRequested(ctx, opts.Redis, opts.JobName)
 		out.Status = JobStatusPaused
 		out.LastLineNo = afterLine
-		out.PublishedCount = state.PublishedCount
-		out.SkippedCount = state.SkippedCount
 		return out, nil
 	}
 
@@ -136,13 +157,13 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 
 	markPaused := func() {
 		state.Status = JobStatusPaused
-		state.PauseRequested = false
 		state.LastLineNo = out.LastLineNo
 		state.PublishedCount = out.PublishedCount
 		state.SkippedCount = out.SkippedCount
 		state.UpdatedOn = opts.Now().Format(time.RFC3339)
 		if !opts.DryRun {
 			_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
+			_ = ClearPauseRequested(ctx, opts.Redis, opts.JobName)
 		}
 		out.Status = JobStatusPaused
 	}
@@ -163,6 +184,13 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		return pause
 	}
 
+	refreshLock := func() error {
+		if opts.DryRun || opts.RunLockToken == "" {
+			return nil
+		}
+		return RefreshRunLock(ctx, opts.Redis, opts.JobName, opts.RunLockToken)
+	}
+
 	flush := func() error {
 		if len(batch) == 0 && skippedInBatch == 0 {
 			return nil
@@ -178,7 +206,7 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 			return nil
 		}
 		if len(batch) > 0 {
-			if err := sendSQSBatches(opts.SQS, opts.QueueURL, batch); err != nil {
+			if err := sendSQSBatches(opts.SQS, opts.QueueURL, batch, refreshLock); err != nil {
 				return err
 			}
 		}
@@ -195,7 +223,9 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		if err := SaveJobState(ctx, opts.Redis, opts.JobName, state); err != nil {
 			return err
 		}
-		_ = RefreshRunLock(ctx, opts.Redis, opts.JobName)
+		if err := refreshLock(); err != nil {
+			return err
+		}
 		batch = batch[:0]
 		skippedInBatch = 0
 		time.Sleep(opts.BatchDelay)
@@ -242,6 +272,9 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 	}
 	if err != nil {
 		state.Status = JobStatusFailed
+		state.LastLineNo = out.LastLineNo
+		state.PublishedCount = out.PublishedCount
+		state.SkippedCount = out.SkippedCount
 		if !opts.DryRun {
 			_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
 		}
@@ -250,6 +283,9 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 	}
 	if err := flush(); err != nil {
 		state.Status = JobStatusFailed
+		state.LastLineNo = out.LastLineNo
+		state.PublishedCount = out.PublishedCount
+		state.SkippedCount = out.SkippedCount
 		if !opts.DryRun {
 			_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
 		}
@@ -357,8 +393,13 @@ func buildPayload(
 	return payload, nil
 }
 
-func sendSQSBatches(client *sqs.SQS, queueURL string, payloads []sdkModels.CommApiRequestBody) error {
+func sendSQSBatches(client *sqs.SQS, queueURL string, payloads []sdkModels.CommApiRequestBody, refreshLock func() error) error {
 	for start := 0; start < len(payloads); start += sqsBatchSize {
+		if refreshLock != nil {
+			if err := refreshLock(); err != nil {
+				return err
+			}
+		}
 		end := start + sqsBatchSize
 		if end > len(payloads) {
 			end = len(payloads)

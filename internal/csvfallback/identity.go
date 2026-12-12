@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"unicode"
 )
 
 const (
@@ -16,7 +15,14 @@ const (
 	EventIdPrefix = "csvfallback/"
 )
 
-// SanitizeJobName keeps [A-Za-z0-9_-] only; empty becomes "job".
+func isAllowedJobNameRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') ||
+		(r >= 'A' && r <= 'Z') ||
+		(r >= '0' && r <= '9') ||
+		r == '-' || r == '_'
+}
+
+// SanitizeJobName keeps ASCII [A-Za-z0-9_-] only; other runes become '_'; empty becomes "job".
 func SanitizeJobName(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -25,10 +31,9 @@ func SanitizeJobName(raw string) string {
 	var b strings.Builder
 	b.Grow(len(raw))
 	for _, r := range raw {
-		switch {
-		case unicode.IsLetter(r), unicode.IsDigit(r), r == '-', r == '_':
+		if isAllowedJobNameRune(r) {
 			b.WriteRune(r)
-		default:
+		} else {
 			b.WriteByte('_')
 		}
 	}
@@ -37,6 +42,20 @@ func SanitizeJobName(raw string) string {
 		return "job"
 	}
 	return out
+}
+
+// ValidateJobName rejects names that would collide after sanitization (e.g. batch/a vs batch?a).
+func ValidateJobName(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("job name is required")
+	}
+	for _, r := range trimmed {
+		if !isAllowedJobNameRune(r) {
+			return "", fmt.Errorf("job name must contain only ASCII letters, digits, '_' or '-'")
+		}
+	}
+	return trimmed, nil
 }
 
 // EventID builds csvfallback/{jobName}/{lineNo}.

@@ -25,6 +25,23 @@ func TestSanitizeJobName(t *testing.T) {
 	if got := csvfallback.SanitizeJobName(""); got != "job" {
 		t.Fatalf("empty => %q", got)
 	}
+	// Non-ASCII letters must not pass through as-is (ASCII allowlist).
+	if got := csvfallback.SanitizeJobName("café"); got != "caf_" {
+		t.Fatalf("non-ASCII SanitizeJobName=%q", got)
+	}
+}
+
+func TestValidateJobNameRejectsCollisionRisk(t *testing.T) {
+	if _, err := csvfallback.ValidateJobName("batch/a"); err == nil {
+		t.Fatal("expected reject for batch/a")
+	}
+	if _, err := csvfallback.ValidateJobName("batch?a"); err == nil {
+		t.Fatal("expected reject for batch?a")
+	}
+	got, err := csvfallback.ValidateJobName("batch_a")
+	if err != nil || got != "batch_a" {
+		t.Fatalf("ValidateJobName batch_a => %q %v", got, err)
+	}
 }
 
 func TestStickyID(t *testing.T) {

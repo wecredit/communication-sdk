@@ -2,7 +2,6 @@ package redis_test
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -57,7 +56,8 @@ func TestCsvFallbackStickyNamespaceDoesNotCollide(t *testing.T) {
 		{TemplateName: "t2", Vendor: "SINCH", AppId: "a1"},
 	}
 	ctx := context.Background()
-	a1, err := redis.ResolveWhatsappTemplateIdentity(ctx, "wecredit", "demo", "csvfallback", "job/1", "", "a1", "SINCH", "", catalog)
+	// Same sticky id "1" under different sources must not share the sticky key.
+	a1, err := redis.ResolveWhatsappTemplateIdentity(ctx, "wecredit", "demo", "csvfallback", "1", "", "a1", "SINCH", "", catalog)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,20 +65,31 @@ func TestCsvFallbackStickyNamespaceDoesNotCollide(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Different sticky namespaces → independent sticky keys; counters still shared so
-	// second call advances RR within AppId.
-	if a1.TemplateName == "" || a2.TemplateName == "" {
-		t.Fatalf("empty assignment a1=%+v a2=%+v", a1, a2)
+	csvKey := "wa:tmpl:assigned:wecredit:demo:csvfallback:1"
+	mktKey := "wa:tmpl:assigned:wecredit:demo:marketing:1"
+	if _, ok := store.values[csvKey]; !ok {
+		t.Fatalf("missing sticky key %s keys=%v", csvKey, store.values)
 	}
-	stickyAgain, err := redis.ResolveWhatsappTemplateIdentity(ctx, "wecredit", "demo", "csvfallback", "job/1", "", "a1", "SINCH", "", catalog)
+	if _, ok := store.values[mktKey]; !ok {
+		t.Fatalf("missing sticky key %s keys=%v", mktKey, store.values)
+	}
+	if len(store.values) < 2 {
+		t.Fatalf("expected separate sticky keys, got %v", store.values)
+	}
+
+	// Shared AppId counter advances RR: consecutive assigns with a 2-template catalog must differ.
+	if a1.TemplateName == a2.TemplateName {
+		t.Fatalf("expected RR to advance across sources sharing counters; both=%s", a1.TemplateName)
+	}
+	if a1.TemplateName != "t1" || a2.TemplateName != "t2" {
+		t.Fatalf("RR order got a1=%s a2=%s want t1 then t2", a1.TemplateName, a2.TemplateName)
+	}
+
+	stickyAgain, err := redis.ResolveWhatsappTemplateIdentity(ctx, "wecredit", "demo", "csvfallback", "1", "", "a1", "SINCH", "", catalog)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if stickyAgain.TemplateName != a1.TemplateName {
 		t.Fatalf("sticky miss: got %s want %s", stickyAgain.TemplateName, a1.TemplateName)
-	}
-	key := fmt.Sprintf("wa:tmpl:assigned:wecredit:demo:csvfallback:job/1")
-	if _, ok := store.values[key]; !ok {
-		t.Fatalf("missing sticky key %s keys=%v", key, store.values)
 	}
 }

@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -62,7 +63,8 @@ func writeStartJobError(c *gin.Context, err error) {
 	switch {
 	case strings.Contains(msg, "already running"):
 		writeCsvFallbackError(c, http.StatusConflict, "JOB_RUNNING", msg)
-	case strings.Contains(msg, "required"), strings.Contains(msg, "not readable"), strings.Contains(msg, "only client"):
+	case strings.Contains(msg, "required"), strings.Contains(msg, "not readable"), strings.Contains(msg, "only client"),
+		strings.Contains(msg, "must contain only"):
 		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", msg)
 	default:
 		writeCsvFallbackError(c, http.StatusInternalServerError, "INTERNAL_ERROR", msg)
@@ -102,9 +104,9 @@ func (h *CsvWhatsappFallbackHandler) startJobMultipart(c *gin.Context) {
 	maxBytes := csvfallback.MaxUploadBytes()
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes+1024*1024) // allow multipart overhead
 
-	jobName := strings.TrimSpace(c.PostForm("jobName"))
-	if jobName == "" {
-		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", "jobName is required")
+	jobName, err := csvfallback.ValidateJobName(c.PostForm("jobName"))
+	if err != nil {
+		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
 
@@ -132,15 +134,27 @@ func (h *CsvWhatsappFallbackHandler) startJobMultipart(c *gin.Context) {
 		return
 	}
 
+	dryRun, err := parseFormBool(c.PostForm("dryRun"), false)
+	if err != nil {
+		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", "dryRun must be true or false")
+		return
+	}
+	// New multipart upload defaults resume=false so a replacement CSV is not skipped by the old cursor.
+	resume := false
+	if raw := strings.TrimSpace(c.PostForm("resume")); raw != "" {
+		v, parseErr := parseFormBool(raw, false)
+		if parseErr != nil {
+			writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", "resume must be true or false")
+			return
+		}
+		resume = v
+	}
 	req := csvfallback.StartRequest{
 		JobName: jobName,
 		CSVPath: path,
-		DryRun:  parseFormBool(c.PostForm("dryRun"), false),
+		DryRun:  dryRun,
+		Resume:  &resume,
 		Batch:   parseFormInt(c.PostForm("batch"), 0),
-	}
-	if raw := strings.TrimSpace(c.PostForm("resume")); raw != "" {
-		v := parseFormBool(raw, true)
-		req.Resume = &v
 	}
 
 	state, err := csvfallback.StartJob(c.Request.Context(), req)
@@ -153,16 +167,16 @@ func (h *CsvWhatsappFallbackHandler) startJobMultipart(c *gin.Context) {
 	writeCsvFallbackSuccess(c, http.StatusAccepted, data, "csv whatsapp fallback upload accepted")
 }
 
-func parseFormBool(raw string, defaultVal bool) bool {
+func parseFormBool(raw string, defaultVal bool) (bool, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return defaultVal
+		return defaultVal, nil
 	}
 	v, err := strconv.ParseBool(raw)
 	if err != nil {
-		return defaultVal
+		return false, fmt.Errorf("invalid boolean %q", raw)
 	}
-	return v
+	return v, nil
 }
 
 func parseFormInt(raw string, defaultVal int) int {
@@ -183,9 +197,9 @@ func (h *CsvWhatsappFallbackHandler) GetJob(c *gin.Context) {
 		writeCsvFallbackError(c, http.StatusForbidden, "FORBIDDEN", "access denied for this client")
 		return
 	}
-	jobName := strings.TrimSpace(c.Query("jobName"))
-	if jobName == "" {
-		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", "jobName is required")
+	jobName, err := csvfallback.ValidateJobName(c.Query("jobName"))
+	if err != nil {
+		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
 	state, err := csvfallback.GetJob(c.Request.Context(), internalredis.RDB, jobName)
@@ -205,16 +219,21 @@ func (h *CsvWhatsappFallbackHandler) PauseJob(c *gin.Context) {
 	var body struct {
 		JobName string `json:"jobName"`
 	}
-	if err := c.ShouldBindJSON(&body); err != nil || strings.TrimSpace(body.JobName) == "" {
+	if err := c.ShouldBindJSON(&body); err != nil {
 		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", "jobName is required")
 		return
 	}
-	state, err := csvfallback.PauseJob(c.Request.Context(), internalredis.RDB, body.JobName)
+	jobName, err := csvfallback.ValidateJobName(body.JobName)
+	if err != nil {
+		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return
+	}
+	state, err := csvfallback.PauseJob(c.Request.Context(), internalredis.RDB, jobName)
 	if err != nil {
 		writeCsvFallbackError(c, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 		return
 	}
-	writeCsvFallbackSuccess(c, http.StatusOK, jobStateResponse(state, body.JobName), "pause requested")
+	writeCsvFallbackSuccess(c, http.StatusOK, jobStateResponse(state, jobName), "pause requested")
 }
 
 // ResumeJob POST /csv-whatsapp-fallback/jobs/resume  body: { jobName, csvPath?, dryRun?, batch? }

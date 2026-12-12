@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/wecredit/communication-sdk/config"
 )
 
@@ -40,6 +41,7 @@ func UploadDir() string {
 }
 
 // SaveUpload streams src to {uploadDir}/{jobName}.csv (finalize via rename).
+// Uses a unique partial path so concurrent same-job uploads cannot truncate each other.
 // Enforces maxBytes; returns the final path and bytes written.
 func SaveUpload(jobName string, src io.Reader, maxBytes int64) (string, int64, error) {
 	jobName = SanitizeJobName(jobName)
@@ -51,9 +53,9 @@ func SaveUpload(jobName string, src io.Reader, maxBytes int64) (string, int64, e
 		return "", 0, fmt.Errorf("create upload dir: %w", err)
 	}
 	finalPath := filepath.Join(dir, jobName+".csv")
-	partialPath := finalPath + ".partial"
+	partialPath := filepath.Join(dir, fmt.Sprintf("%s.%s.csv.partial", jobName, uuid.NewString()))
 
-	f, err := os.OpenFile(partialPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	f, err := os.OpenFile(partialPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o640)
 	if err != nil {
 		return "", 0, fmt.Errorf("open upload file: %w", err)
 	}

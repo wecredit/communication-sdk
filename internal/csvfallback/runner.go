@@ -37,16 +37,16 @@ func (r StartRequest) resumeOrDefault() bool {
 // Returns the accepted job state (status RUNNING unless dry-run finishes sync — dry-run still async).
 func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 	var state JobState
-	rawJob := strings.TrimSpace(req.JobName)
-	if rawJob == "" {
-		return state, fmt.Errorf("jobName is required")
+	jobName, err := ValidateJobName(req.JobName)
+	if err != nil {
+		return state, err
 	}
-	req.JobName = SanitizeJobName(rawJob)
+	req.JobName = jobName
 	csvPath := strings.TrimSpace(req.CSVPath)
 	if csvPath == "" {
-		existing, err := LoadJobState(ctx, internalredis.RDB, req.JobName)
-		if err != nil {
-			return state, err
+		existing, loadErr := LoadJobState(ctx, internalredis.RDB, req.JobName)
+		if loadErr != nil {
+			return state, loadErr
 		}
 		csvPath = strings.TrimSpace(existing.FilePath)
 	}
@@ -70,7 +70,7 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		return state, fmt.Errorf("redis client not initialized")
 	}
 
-	acquired, err := TryAcquireRunLock(ctx, rdb, req.JobName)
+	lockToken, acquired, err := TryAcquireRunLock(ctx, rdb, req.JobName)
 	if err != nil {
 		return state, err
 	}
@@ -80,45 +80,50 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 
 	queueURL := config.Configs.AwsWeCreditCsvWhatsappQueueUrl
 	if !req.DryRun && strings.TrimSpace(queueURL) == "" {
-		_ = ReleaseRunLock(ctx, rdb, req.JobName)
+		_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
 		return state, fmt.Errorf("AWS_WECREDIT_CSV_WHATSAPP_QUEUE_URL is required")
 	}
 	if !req.DryRun && queue.SQSClient == nil {
-		_ = ReleaseRunLock(ctx, rdb, req.JobName)
+		_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
 		return state, fmt.Errorf("SQS client is not initialized")
 	}
 
 	state, err = LoadJobState(ctx, rdb, req.JobName)
 	if err != nil {
-		_ = ReleaseRunLock(ctx, rdb, req.JobName)
+		_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
 		return state, err
 	}
 	state.FilePath = csvPath
 	state.Status = JobStatusRunning
-	state.PauseRequested = false
 	state.UpdatedOn = time.Now().Format(time.RFC3339)
 	if !req.DryRun {
 		if err := SaveJobState(ctx, rdb, req.JobName, state); err != nil {
-			_ = ReleaseRunLock(ctx, rdb, req.JobName)
+			_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
 			return state, err
 		}
+		if err := ClearPauseRequested(ctx, rdb, req.JobName); err != nil {
+			_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
+			return state, err
+		}
+		state.PauseRequested = false
 	}
 
 	opts := PublishOptions{
-		CSVPath:   csvPath,
-		JobName:   req.JobName,
-		QueueURL:  queueURL,
-		DryRun:    req.DryRun,
-		Resume:    req.resumeOrDefault(),
-		BatchSize: req.Batch,
-		Client:    client,
-		SQS:       queue.SQSClient,
-		Redis:     rdb,
+		CSVPath:      csvPath,
+		JobName:      req.JobName,
+		QueueURL:     queueURL,
+		DryRun:       req.DryRun,
+		Resume:       req.resumeOrDefault(),
+		BatchSize:    req.Batch,
+		Client:       client,
+		SQS:          queue.SQSClient,
+		Redis:        rdb,
+		RunLockToken: lockToken,
 	}
 
 	go func() {
 		defer func() {
-			_ = ReleaseRunLock(context.Background(), rdb, req.JobName)
+			_ = ReleaseRunLock(context.Background(), rdb, req.JobName, lockToken)
 		}()
 		result, runErr := RunPublish(context.Background(), opts)
 		if runErr != nil {
@@ -136,7 +141,10 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 
 // PauseJob requests a cooperative pause; the publisher stops after the current batch.
 func PauseJob(ctx context.Context, rdb *goredis.Client, jobName string) (JobState, error) {
-	jobName = SanitizeJobName(jobName)
+	jobName, err := ValidateJobName(jobName)
+	if err != nil {
+		return JobState{}, err
+	}
 	if err := RequestPause(ctx, rdb, jobName); err != nil {
 		return JobState{}, err
 	}
@@ -145,5 +153,9 @@ func PauseJob(ctx context.Context, rdb *goredis.Client, jobName string) (JobStat
 
 // GetJob returns Redis job state (zero values if never started).
 func GetJob(ctx context.Context, rdb *goredis.Client, jobName string) (JobState, error) {
-	return LoadJobState(ctx, rdb, SanitizeJobName(jobName))
+	jobName, err := ValidateJobName(jobName)
+	if err != nil {
+		return JobState{}, err
+	}
+	return LoadJobState(ctx, rdb, jobName)
 }
