@@ -144,8 +144,10 @@ func normalizePhone(raw string) string {
 		}
 	}
 	digits := b.String()
-	if len(digits) > 10 && strings.HasPrefix(digits, "91") {
-		return digits[len(digits)-10:]
+	// Only strip a country code when the value is exactly 91 + 10-digit mobile.
+	// Do not take the last 10 digits of arbitrary overlong "91…" strings.
+	if len(digits) == 12 && strings.HasPrefix(digits, "91") {
+		return digits[2:]
 	}
 	return digits
 }

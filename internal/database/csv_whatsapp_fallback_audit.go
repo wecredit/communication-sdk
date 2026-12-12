@@ -115,25 +115,24 @@ func InsertCsvWhatsappFallbackAudit(db *gorm.DB, data sdkModels.CommApiRequestBo
 }
 
 // csvFallbackJobLine prefers SourceRowId for LineNo; JobName comes from EventId when shaped
-// csvfallback/{job}/{line}. Avoids a second digit-scan when SourceRowId is already set.
+// csvfallback/{job}/{run}/{line} or legacy csvfallback/{job}/{line}.
 func csvFallbackJobLine(data sdkModels.CommApiRequestBody) (jobName string, lineNo int64) {
 	lineNo = data.SourceRowId
 	eventID := strings.TrimSpace(data.EventId)
 	const prefix = "csvfallback/"
 	if strings.HasPrefix(eventID, prefix) {
-		rest := eventID[len(prefix):]
-		if slash := strings.LastIndexByte(rest, '/'); slash > 0 {
-			jobName = rest[:slash]
+		parts := strings.Split(eventID[len(prefix):], "/")
+		switch len(parts) {
+		case 2:
+			jobName = parts[0]
 			if lineNo < 1 {
-				var n int64
-				for _, r := range rest[slash+1:] {
-					if r < '0' || r > '9' {
-						n = 0
-						break
-					}
-					n = n*10 + int64(r-'0')
-				}
-				lineNo = n
+				lineNo = parsePositiveInt64(parts[1])
+			}
+		case 3:
+			// Persist job only (run id is in EventId for claim uniqueness).
+			jobName = parts[0]
+			if lineNo < 1 {
+				lineNo = parsePositiveInt64(parts[2])
 			}
 		}
 	}
@@ -141,6 +140,20 @@ func csvFallbackJobLine(data sdkModels.CommApiRequestBody) (jobName string, line
 		jobName = strings.TrimSpace(data.ProcessName)
 	}
 	return jobName, lineNo
+}
+
+func parsePositiveInt64(raw string) int64 {
+	var n int64
+	for _, r := range raw {
+		if r < '0' || r > '9' {
+			return 0
+		}
+		n = n*10 + int64(r-'0')
+	}
+	if n < 1 {
+		return 0
+	}
+	return n
 }
 
 func csvFallbackMapString(data map[string]interface{}, key string) string {

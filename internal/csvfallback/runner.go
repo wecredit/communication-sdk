@@ -112,18 +112,21 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		state.LastLineNo = 0
 		state.PublishedCount = 0
 		state.SkippedCount = 0
+		state.RunID = NewRunID()
+	} else if strings.TrimSpace(state.RunID) == "" {
+		// Upgrade older job hashes that predate runId; keep for this resume only.
+		state.RunID = NewRunID()
 	}
-	if !req.DryRun {
-		if err := SaveJobState(ctx, rdb, req.JobName, state); err != nil {
-			_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
-			return state, err
-		}
-		if err := ClearPauseRequested(ctx, rdb, req.JobName); err != nil {
-			_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
-			return state, err
-		}
-		state.PauseRequested = false
+	// Persist job state for dry-run too so GetJob reflects RUNNING/DONE (no SQS publish).
+	if err := SaveJobState(ctx, rdb, req.JobName, state); err != nil {
+		_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
+		return state, err
 	}
+	if err := ClearPauseRequested(ctx, rdb, req.JobName); err != nil {
+		_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
+		return state, err
+	}
+	state.PauseRequested = false
 
 	opts := PublishOptions{
 		CSVPath:      resolvedPath,
@@ -136,6 +139,7 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		SQS:          queue.SQSClient,
 		Redis:        rdb,
 		RunLockToken: lockToken,
+		RunID:        state.RunID,
 	}
 
 	go func() {

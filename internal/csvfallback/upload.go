@@ -132,8 +132,9 @@ func SameCSVFile(a, b string) bool {
 	return absA == absB
 }
 
-// SaveUpload streams src to {uploadDir}/{jobName}.csv (finalize via rename).
-// Uses a unique partial path so concurrent same-job uploads cannot truncate each other.
+// SaveUpload streams src to a unique {uploadDir}/{jobName}.{uuid}.csv.
+// The final path is never shared across uploads, so a rejected concurrent upload
+// cannot replace the CSV an accepted / running job opens or resumes.
 // Enforces maxBytes; returns the final absolute path and bytes written.
 func SaveUpload(jobName string, src io.Reader, maxBytes int64) (string, int64, error) {
 	jobName = SanitizeJobName(jobName)
@@ -147,8 +148,9 @@ func SaveUpload(jobName string, src io.Reader, maxBytes int64) (string, int64, e
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", 0, fmt.Errorf("create upload dir: %w", err)
 	}
-	finalPath := filepath.Join(dir, jobName+".csv")
-	partialPath := filepath.Join(dir, fmt.Sprintf("%s.%s.csv.partial", jobName, uuid.NewString()))
+	uploadID := uuid.NewString()
+	finalPath := filepath.Join(dir, fmt.Sprintf("%s.%s.csv", jobName, uploadID))
+	partialPath := finalPath + ".partial"
 
 	f, err := os.OpenFile(partialPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o640)
 	if err != nil {

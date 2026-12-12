@@ -50,6 +50,7 @@ func jobStateResponse(state csvfallback.JobState, jobName string) gin.H {
 		"jobName":        csvfallback.SanitizeJobName(jobName),
 		"filePath":       state.FilePath,
 		"status":         state.Status,
+		"runId":          state.RunID,
 		"lastLineNo":     state.LastLineNo,
 		"publishedCount": state.PublishedCount,
 		"skippedCount":   state.SkippedCount,

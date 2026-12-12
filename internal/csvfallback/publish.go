@@ -63,6 +63,7 @@ type PublishOptions struct {
 	Redis        *goredis.Client
 	Now          func() time.Time
 	RunLockToken string
+	RunID        string
 }
 
 // PublishResult summarizes one CLI run.
@@ -108,15 +109,20 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		state = loaded
 	}
 	afterLine := int64(0)
+	runID := strings.TrimSpace(opts.RunID)
+	if runID == "" {
+		runID = strings.TrimSpace(state.RunID)
+	}
 	if opts.Resume {
 		afterLine = state.LastLineNo
 		out.PublishedCount = state.PublishedCount
 		out.SkippedCount = state.SkippedCount
-		// Replacement CSV must not reuse the previous file's cursor.
+		// Replacement CSV must not reuse the previous file's cursor or EventId/sticky namespace.
 		if prev := strings.TrimSpace(state.FilePath); prev != "" && !SameCSVFile(prev, opts.CSVPath) {
 			afterLine = 0
 			out.PublishedCount = 0
 			out.SkippedCount = 0
+			runID = NewRunID()
 		}
 	} else {
 		afterLine = 0
@@ -125,12 +131,20 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		state.LastLineNo = 0
 		state.PublishedCount = 0
 		state.SkippedCount = 0
+		if runID == "" {
+			runID = NewRunID()
+		}
 	}
+	if runID == "" {
+		runID = NewRunID()
+	}
+	opts.RunID = runID
+	state.RunID = runID
 	// Seed cursor so an already-at-EOF resume cannot overwrite Redis with LastLineNo=0.
 	out.LastLineNo = afterLine
 	state.FilePath = StoreableCSVPath(opts.CSVPath)
 	state.Status = JobStatusRunning
-	if !opts.DryRun {
+	if opts.Redis != nil {
 		if err := SaveJobState(ctx, opts.Redis, opts.JobName, state); err != nil {
 			return out, err
 		}
@@ -150,7 +164,7 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		state.PublishedCount = out.PublishedCount
 		state.SkippedCount = out.SkippedCount
 		state.UpdatedOn = opts.Now().Format(time.RFC3339)
-		if !opts.DryRun {
+		if opts.Redis != nil {
 			_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
 		}
 		out.Status = JobStatusFailed
@@ -182,7 +196,7 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		state.PublishedCount = out.PublishedCount
 		state.SkippedCount = out.SkippedCount
 		state.UpdatedOn = opts.Now().Format(time.RFC3339)
-		if !opts.DryRun {
+		if opts.Redis != nil {
 			_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
 			_ = ClearPauseRequested(ctx, opts.Redis, opts.JobName)
 		}
@@ -227,6 +241,16 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 			out.SkippedCount += skippedInBatch
 			if batchMaxLine > out.LastLineNo {
 				out.LastLineNo = batchMaxLine
+			}
+			state.LastLineNo = out.LastLineNo
+			state.PublishedCount = out.PublishedCount
+			state.SkippedCount = out.SkippedCount
+			state.Status = JobStatusRunning
+			state.UpdatedOn = opts.Now().Format(time.RFC3339)
+			if opts.Redis != nil {
+				if err := SaveJobState(ctx, opts.Redis, opts.JobName, state); err != nil {
+					return err
+				}
 			}
 			batch = batch[:0]
 			skippedInBatch = 0
@@ -302,7 +326,7 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		state.LastLineNo = out.LastLineNo
 		state.PublishedCount = out.PublishedCount
 		state.SkippedCount = out.SkippedCount
-		if !opts.DryRun {
+		if opts.Redis != nil {
 			_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
 		}
 		out.Status = JobStatusFailed
@@ -323,7 +347,7 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		state.LastLineNo = out.LastLineNo
 		state.PublishedCount = out.PublishedCount
 		state.SkippedCount = out.SkippedCount
-		if !opts.DryRun {
+		if opts.Redis != nil {
 			_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
 		}
 		out.Status = JobStatusFailed
@@ -335,7 +359,7 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 	state.PublishedCount = out.PublishedCount
 	state.SkippedCount = out.SkippedCount
 	state.UpdatedOn = opts.Now().Format(time.RFC3339)
-	if !opts.DryRun {
+	if opts.Redis != nil {
 		if err := SaveJobState(ctx, opts.Redis, opts.JobName, state); err != nil {
 			return out, err
 		}
@@ -369,7 +393,7 @@ func buildPayload(
 		Mobile:                 row.Phone,
 		Source:                 Source,
 		SourceRowId:            row.LineNo,
-		EventId:                EventID(opts.JobName, row.LineNo),
+		EventId:                EventID(opts.JobName, opts.RunID, row.LineNo),
 		IsPriority:             true,
 		Vendor:                 strings.ToUpper(row.Vendor),
 		TemplateReference:      row.TemplateName,
@@ -418,7 +442,7 @@ func buildPayload(
 		client,
 		row.Process,
 		StickySource,
-		StickyID(opts.JobName, row.LineNo),
+		StickyID(opts.JobName, opts.RunID, row.LineNo),
 		row.TemplateName,
 		row.AppId,
 		row.Vendor,

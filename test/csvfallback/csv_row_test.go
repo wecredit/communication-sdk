@@ -34,6 +34,36 @@ func TestStreamRowsSkipsInvalidPhone(t *testing.T) {
 	}
 }
 
+func TestNormalizePhoneRejectsOverlong91Prefix(t *testing.T) {
+	raw := "Process,Phone\n" +
+		"demo,919876543210\n" + // valid 91 + 10
+		"demo,919876543210999\n" + // overlong — must NOT become 8765432109
+		"demo,9876543210\n"
+	var rows []csvfallback.Row
+	err := csvfallback.StreamRows(strings.NewReader(raw), 0, func(row csvfallback.Row) error {
+		rows = append(rows, row)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("rows=%d", len(rows))
+	}
+	if rows[0].SkipReason != "" || rows[0].Phone != "9876543210" {
+		t.Fatalf("row0=%+v", rows[0])
+	}
+	if rows[1].SkipReason == "" {
+		t.Fatalf("expected overlong 91… to be skipped, got phone=%q", rows[1].Phone)
+	}
+	if rows[1].Phone == "8765432109" || rows[1].Phone == "9876543210" {
+		t.Fatalf("overlong must not truncate into a valid mobile: %q", rows[1].Phone)
+	}
+	if rows[2].SkipReason != "" || rows[2].Phone != "9876543210" {
+		t.Fatalf("row2=%+v", rows[2])
+	}
+}
+
 func TestStreamRowsResumeAfterLine(t *testing.T) {
 	raw := "Process,Phone\n" +
 		"demo,9876543210\n" +

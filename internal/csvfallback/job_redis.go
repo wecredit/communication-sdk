@@ -25,6 +25,7 @@ const (
 type JobState struct {
 	FilePath       string
 	Status         string
+	RunID          string
 	LastLineNo     int64
 	PublishedCount int64
 	SkippedCount   int64
@@ -84,6 +85,7 @@ func LoadJobState(ctx context.Context, rdb *goredis.Client, jobName string) (Job
 	}
 	state.FilePath = vals["filePath"]
 	state.Status = vals["status"]
+	state.RunID = vals["runId"]
 	state.UpdatedOn = vals["updatedOn"]
 	state.LastLineNo, _ = strconv.ParseInt(vals["lastLineNo"], 10, 64)
 	state.PublishedCount, _ = strconv.ParseInt(vals["publishedCount"], 10, 64)
@@ -107,6 +109,7 @@ func SaveJobState(ctx context.Context, rdb *goredis.Client, jobName string, stat
 	pipe.HSet(ctx, key, map[string]interface{}{
 		"filePath":       state.FilePath,
 		"status":         state.Status,
+		"runId":          state.RunID,
 		"lastLineNo":     strconv.FormatInt(state.LastLineNo, 10),
 		"publishedCount": strconv.FormatInt(state.PublishedCount, 10),
 		"skippedCount":   strconv.FormatInt(state.SkippedCount, 10),
