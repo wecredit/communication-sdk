@@ -123,6 +123,15 @@ func StartConsumer(port string) {
 		stageMappings.DELETE("/id/:id", stageConfigurationHandler.DeleteStageMapping)
 	}
 
+	csvFallbackHandler := handlers.NewCsvWhatsappFallbackHandler()
+	csvFallback := admin.Group("/csv-whatsapp-fallback")
+	{
+		csvFallback.POST("/jobs", csvFallbackHandler.StartJob)
+		csvFallback.GET("/jobs", csvFallbackHandler.GetJob)
+		csvFallback.POST("/jobs/pause", csvFallbackHandler.PauseJob)
+		csvFallback.POST("/jobs/resume", csvFallbackHandler.ResumeJob)
+	}
+
 	// if err := r.Run(":" + port); err != nil {
 	if err := r.Run("0.0.0.0:" + port); err != nil {
 		log.Fatalf("Failed to start server: %v", err)

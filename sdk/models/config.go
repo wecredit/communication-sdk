@@ -81,6 +81,8 @@ type Config struct {
 
 	// WeCredit WhatsApp staging queue. Leave unset in production until rate limiting is approved.
 	AwsWeCreditWhatsappQueueUrl string `envconfig:"AWS_WECREDIT_WHATSAPP_QUEUE_URL"`
+	// WeCredit WhatsApp CSV fallback lane (Marketing bypass; WEC-128). Blank disables CLI publish + consumer poll.
+	AwsWeCreditCsvWhatsappQueueUrl string `envconfig:"AWS_WECREDIT_CSV_WHATSAPP_QUEUE_URL"`
 	// TrustFin WhatsApp marketing queue (Sinch-only; isolated Marketing DB).
 	AwsTrustfinWhatsappQueueUrl string `envconfig:"AWS_TRUSTFIN_WHATSAPP_QUEUE_URL"`
 	// Deprecated for WeCredit SMS isolation — kept only as optional SNS fallback if queue URL is empty.
@@ -138,6 +140,12 @@ type Config struct {
 	// SDK Tables
 	SdkWhatsappInputTable string `envconfig:"SDK_WHATSAPP_INPUT_TABLE"`
 	WhatsappOutputTable   string `envconfig:"WHATSAPP_OUTPUT_TABLE"`
+	// CsvWhatsappFallbackAuditTable is the Marketing-bypass SoT for Source=csvfallback (WEC-128).
+	CsvWhatsappFallbackAuditTable string `envconfig:"CSV_WHATSAPP_FALLBACK_AUDIT_TABLE" default:"CsvWhatsappFallbackAudit"`
+	// CsvWhatsappFallbackUploadDir is where multipart CSV uploads are stored on the SDK task.
+	CsvWhatsappFallbackUploadDir string `envconfig:"CSV_WHATSAPP_FALLBACK_UPLOAD_DIR" default:"/tmp/csv-whatsapp-fallback"`
+	// CsvWhatsappFallbackMaxUploadBytes caps multipart upload size (default 100 MiB ≈ 4 lakh rows).
+	CsvWhatsappFallbackMaxUploadBytes string `envconfig:"CSV_WHATSAPP_FALLBACK_MAX_UPLOAD_BYTES" default:"104857600"`
 
 	SdkRcsInputTable string `envconfig:"SDK_RCS_INPUT_TABLE" default:"RcsInputAuditTable"`
 	RcsOutputTable   string `envconfig:"RCS_OUTPUT_TABLE"`

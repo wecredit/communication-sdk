@@ -1,0 +1,170 @@
+package database
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
+	"gorm.io/gorm"
+)
+
+const defaultCsvWhatsappFallbackAuditTable = "CsvWhatsappFallbackAudit"
+
+var csvWhatsappFallbackAuditTableName = defaultCsvWhatsappFallbackAuditTable
+
+// SetCsvWhatsappFallbackAuditTableName configures the audit table (from ENV at startup).
+func SetCsvWhatsappFallbackAuditTableName(tableName string) {
+	tableName = strings.TrimSpace(tableName)
+	if tableName == "" {
+		tableName = defaultCsvWhatsappFallbackAuditTable
+	}
+	csvWhatsappFallbackAuditTableName = tableName
+}
+
+// CsvWhatsappFallbackAuditTable returns the configured audit table name.
+func CsvWhatsappFallbackAuditTable() string {
+	name := strings.TrimSpace(csvWhatsappFallbackAuditTableName)
+	if name == "" {
+		return defaultCsvWhatsappFallbackAuditTable
+	}
+	return name
+}
+
+// CsvWhatsappFallbackAuditExists reports whether EventId already has an audit row.
+func CsvWhatsappFallbackAuditExists(db *gorm.DB, eventID string) (bool, error) {
+	if db == nil {
+		return false, fmt.Errorf("communication database unavailable")
+	}
+	eventID = strings.TrimSpace(eventID)
+	if eventID == "" {
+		return false, fmt.Errorf("eventId is required")
+	}
+	table := CsvWhatsappFallbackAuditTable()
+	var count int64
+	err := db.Table(table).Where("EventId = ?", eventID).Count(&count).Error
+	if err != nil {
+		return false, fmt.Errorf("csvfallback audit exists: %w", err)
+	}
+	return count > 0, nil
+}
+
+// InsertCsvWhatsappFallbackAudit inserts one terminal audit row (ACK gate for csvfallback).
+// Duplicate EventId is treated as success (idempotent redelivery).
+func InsertCsvWhatsappFallbackAudit(db *gorm.DB, data sdkModels.CommApiRequestBody, output map[string]interface{}) error {
+	if db == nil {
+		return fmt.Errorf("communication database unavailable for csvfallback audit")
+	}
+
+	jobName, lineNo := csvFallbackJobLine(data)
+
+	status := "FAILED"
+	if csvFallbackMapBool(output, "IsSent") {
+		status = "SENT"
+	}
+
+	row := map[string]interface{}{
+		"JobName":        jobName,
+		"LineNo":         lineNo,
+		"EventId":        strings.TrimSpace(data.EventId),
+		"CommId":         strings.TrimSpace(data.CommId),
+		"Process":        strings.TrimSpace(data.ProcessName),
+		"Phone":          strings.TrimSpace(data.Mobile),
+		"Vendor":         strings.TrimSpace(data.Vendor),
+		"TemplateName":   strings.TrimSpace(data.TemplateReference),
+		"AppId":          strings.TrimSpace(data.AppId),
+		"VariablesValue": strings.TrimSpace(data.TemplateVariableValues),
+		"Link":           strings.TrimSpace(data.PaymentLink),
+		"Tag1":           strings.TrimSpace(data.Tag1),
+		"Tag2":           strings.TrimSpace(data.Tag2),
+		"DynamicMobile":  strings.TrimSpace(data.DynamicMobile),
+		"BatchId":        strings.TrimSpace(data.BatchId),
+		"UploadedBy":     strings.TrimSpace(data.UploadedBy),
+		"Status":         status,
+	}
+	if output != nil {
+		if v := csvFallbackMapString(output, "TransactionId"); v != "" {
+			row["ProviderMessageId"] = v
+		}
+		if v := csvFallbackMapString(output, "ResponseMessage"); v != "" {
+			msg := v
+			if len(msg) > 500 {
+				msg = msg[:500]
+			}
+			row["ErrorMessage"] = msg
+			if status == "FAILED" {
+				code := msg
+				if len(code) > 64 {
+					code = code[:64]
+				}
+				row["ErrorCode"] = code
+			}
+		}
+		if v := csvFallbackMapString(output, "AppId"); v != "" {
+			row["AppId"] = v
+		}
+	}
+
+	err := InsertData(CsvWhatsappFallbackAuditTable(), db, row)
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "duplicate") {
+		return nil
+	}
+	return err
+}
+
+// csvFallbackJobLine prefers SourceRowId for LineNo; JobName comes from EventId when shaped
+// csvfallback/{job}/{line}. Avoids a second digit-scan when SourceRowId is already set.
+func csvFallbackJobLine(data sdkModels.CommApiRequestBody) (jobName string, lineNo int64) {
+	lineNo = data.SourceRowId
+	eventID := strings.TrimSpace(data.EventId)
+	const prefix = "csvfallback/"
+	if strings.HasPrefix(eventID, prefix) {
+		rest := eventID[len(prefix):]
+		if slash := strings.LastIndexByte(rest, '/'); slash > 0 {
+			jobName = rest[:slash]
+			if lineNo < 1 {
+				var n int64
+				for _, r := range rest[slash+1:] {
+					if r < '0' || r > '9' {
+						n = 0
+						break
+					}
+					n = n*10 + int64(r-'0')
+				}
+				lineNo = n
+			}
+		}
+	}
+	if jobName == "" {
+		jobName = strings.TrimSpace(data.ProcessName)
+	}
+	return jobName, lineNo
+}
+
+func csvFallbackMapString(data map[string]interface{}, key string) string {
+	if data == nil {
+		return ""
+	}
+	value, _ := data[key].(string)
+	return strings.TrimSpace(value)
+}
+
+func csvFallbackMapBool(data map[string]interface{}, key string) bool {
+	if data == nil {
+		return false
+	}
+	switch value := data[key].(type) {
+	case bool:
+		return value
+	case int:
+		return value == 1
+	case int64:
+		return value == 1
+	case float64:
+		return value == 1
+	default:
+		return false
+	}
+}

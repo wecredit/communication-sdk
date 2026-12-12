@@ -74,6 +74,16 @@ func TestConsumerQueueURLs(t *testing.T) {
 	if tfClient != "trustfin" || tfChannel != "whatsapp" {
 		t.Fatalf("TrustFin WA lane = %s:%s", tfClient, tfChannel)
 	}
+
+	config.Configs.AwsWeCreditCsvWhatsappQueueUrl = "https://sqs.example/wecredit-csv-whatsapp"
+	got = services.ConsumerQueueURLs()
+	if len(got) != 10 {
+		t.Fatalf("CSV WhatsApp queue missing: %#v", got)
+	}
+	csvClient, csvChannel := services.QueuePersistenceLaneForTest("https://sqs.example/wecredit-csv-whatsapp")
+	if csvClient != "wecredit" || csvChannel != "whatsapp" {
+		t.Fatalf("CSV WA lane = %s:%s", csvClient, csvChannel)
+	}
 }
 
 func TestValidateConsumerQueueURLsRejectsZapCashLegacyCollision(t *testing.T) {

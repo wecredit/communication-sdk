@@ -168,6 +168,8 @@ func LoadEnvironmentConfigs() error {
 // logChannelAuditToggles records the resolved WeCredit, ZapCash, and Core write flags.
 func logChannelAuditToggles() {
 	database.SetChannelAuditFlags(Configs.CommInputOutputWriteWeCredit, Configs.CommInputOutputWriteZapCash, Configs.CommInputOutputWriteTrustfin, Configs.ZapCashV1InputOutputWrite)
+	database.SetWhatsappTemplateDetailsTableName(Configs.TemplateDetailsTable)
+	database.SetCsvWhatsappFallbackAuditTableName(Configs.CsvWhatsappFallbackAuditTable)
 
 	utils.Info(fmt.Sprintf("channel audit toggles: comm_wecredit=%t comm_zapcash=%t comm_trustfin=%t zapcash_v1=%t",
 		database.CommWriteEnabled(variables.WeCredit, Configs.CommInputOutputWriteWeCredit, Configs.CommInputOutputWriteZapCash),
