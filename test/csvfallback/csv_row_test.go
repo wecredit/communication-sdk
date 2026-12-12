@@ -1,0 +1,53 @@
+package csvfallback_test
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/wecredit/communication-sdk/internal/csvfallback"
+)
+
+func TestStreamRowsSkipsInvalidPhone(t *testing.T) {
+	raw := "Process,Phone,Vendor,TemplateName,AppId\n" +
+		"demo,9876543210,SINCH,,\n" +
+		"demo,123,SINCH,,\n" +
+		"demo,9876543211,TIMES,tpl,app\n"
+	var rows []csvfallback.Row
+	err := csvfallback.StreamRows(strings.NewReader(raw), 0, func(row csvfallback.Row) error {
+		rows = append(rows, row)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("rows=%d", len(rows))
+	}
+	if rows[0].SkipReason != "" || rows[0].Phone != "9876543210" {
+		t.Fatalf("row0=%+v", rows[0])
+	}
+	if rows[1].SkipReason == "" {
+		t.Fatal("expected invalid phone skip")
+	}
+	if rows[2].LineNo != 3 {
+		t.Fatalf("lineNo=%d", rows[2].LineNo)
+	}
+}
+
+func TestStreamRowsResumeAfterLine(t *testing.T) {
+	raw := "Process,Phone\n" +
+		"demo,9876543210\n" +
+		"demo,9876543211\n" +
+		"demo,9876543212\n"
+	var seen []int64
+	err := csvfallback.StreamRows(strings.NewReader(raw), 1, func(row csvfallback.Row) error {
+		seen = append(seen, row.LineNo)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 2 || seen[0] != 2 || seen[1] != 3 {
+		t.Fatalf("seen=%v", seen)
+	}
+}

@@ -1,0 +1,209 @@
+package csvfallback
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	goredis "github.com/redis/go-redis/v9"
+)
+
+const (
+	JobStatusRunning = "RUNNING"
+	JobStatusPaused  = "PAUSED"
+	JobStatusDone    = "DONE"
+	JobStatusFailed  = "FAILED"
+
+	// JobKeyTTL keeps finished job metadata briefly; active jobs refresh TTL.
+	JobKeyTTL = 7 * 24 * time.Hour
+)
+
+// JobState is the Redis hash for a CSV publish job.
+type JobState struct {
+	FilePath       string
+	Status         string
+	LastLineNo     int64
+	PublishedCount int64
+	SkippedCount   int64
+	UpdatedOn      string
+	PauseRequested bool
+}
+
+const runLockTTL = 2 * time.Minute
+
+// Token-owned lock scripts so a stale publisher cannot refresh/delete a newer owner's lock.
+const renewRunLockLua = `
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("PEXPIRE", KEYS[1], ARGV[2])
+end
+return 0
+`
+
+const releaseRunLockLua = `
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("DEL", KEYS[1])
+end
+return 0
+`
+
+var renewRunLockScript = goredis.NewScript(renewRunLockLua)
+var releaseRunLockScript = goredis.NewScript(releaseRunLockLua)
+
+func jobRedisKey(jobName string) string {
+	return "csvfallback:job:" + SanitizeJobName(jobName)
+}
+
+func runLockKey(jobName string) string {
+	return "csvfallback:runlock:" + SanitizeJobName(jobName)
+}
+
+// LoadJobState reads csvfallback:job:{jobName}. Missing key returns zero state.
+func LoadJobState(ctx context.Context, rdb *goredis.Client, jobName string) (JobState, error) {
+	var state JobState
+	if rdb == nil {
+		return state, fmt.Errorf("redis client not initialized")
+	}
+	vals, err := rdb.HGetAll(ctx, jobRedisKey(jobName)).Result()
+	if err != nil {
+		return state, fmt.Errorf("redis hgetall csvfallback job: %w", err)
+	}
+	if len(vals) == 0 {
+		return state, nil
+	}
+	state.FilePath = vals["filePath"]
+	state.Status = vals["status"]
+	state.UpdatedOn = vals["updatedOn"]
+	state.LastLineNo, _ = strconv.ParseInt(vals["lastLineNo"], 10, 64)
+	state.PublishedCount, _ = strconv.ParseInt(vals["publishedCount"], 10, 64)
+	state.SkippedCount, _ = strconv.ParseInt(vals["skippedCount"], 10, 64)
+	state.PauseRequested = vals["pauseRequested"] == "1" || strings.EqualFold(vals["pauseRequested"], "true")
+	return state, nil
+}
+
+// SaveJobState writes progress fields and refreshes TTL.
+// It never touches pauseRequested — RequestPause / ClearPauseRequested own that field
+// so a concurrent pause cannot be overwritten by a stale in-memory false.
+func SaveJobState(ctx context.Context, rdb *goredis.Client, jobName string, state JobState) error {
+	if rdb == nil {
+		return fmt.Errorf("redis client not initialized")
+	}
+	key := jobRedisKey(jobName)
+	if strings.TrimSpace(state.UpdatedOn) == "" {
+		state.UpdatedOn = time.Now().Format(time.RFC3339)
+	}
+	pipe := rdb.TxPipeline()
+	pipe.HSet(ctx, key, map[string]interface{}{
+		"filePath":       state.FilePath,
+		"status":         state.Status,
+		"lastLineNo":     strconv.FormatInt(state.LastLineNo, 10),
+		"publishedCount": strconv.FormatInt(state.PublishedCount, 10),
+		"skippedCount":   strconv.FormatInt(state.SkippedCount, 10),
+		"updatedOn":      state.UpdatedOn,
+	})
+	pipe.Expire(ctx, key, JobKeyTTL)
+	_, err := pipe.Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("redis save csvfallback job: %w", err)
+	}
+	return nil
+}
+
+// RequestPause marks the job for cooperative pause (API or ops).
+func RequestPause(ctx context.Context, rdb *goredis.Client, jobName string) error {
+	if rdb == nil {
+		return fmt.Errorf("redis client not initialized")
+	}
+	key := jobRedisKey(jobName)
+	pipe := rdb.TxPipeline()
+	pipe.HSet(ctx, key, "pauseRequested", "1", "updatedOn", time.Now().Format(time.RFC3339))
+	pipe.Expire(ctx, key, JobKeyTTL)
+	_, err := pipe.Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("redis request csvfallback pause: %w", err)
+	}
+	return nil
+}
+
+// ClearPauseRequested clears the cooperative pause flag after it has been honored (or on start).
+func ClearPauseRequested(ctx context.Context, rdb *goredis.Client, jobName string) error {
+	if rdb == nil {
+		return fmt.Errorf("redis client not initialized")
+	}
+	key := jobRedisKey(jobName)
+	pipe := rdb.TxPipeline()
+	pipe.HSet(ctx, key, "pauseRequested", "0", "updatedOn", time.Now().Format(time.RFC3339))
+	pipe.Expire(ctx, key, JobKeyTTL)
+	_, err := pipe.Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("redis clear csvfallback pause: %w", err)
+	}
+	return nil
+}
+
+// IsPauseRequested reports whether the running publisher should stop.
+func IsPauseRequested(ctx context.Context, rdb *goredis.Client, jobName string) (bool, error) {
+	if rdb == nil {
+		return false, fmt.Errorf("redis client not initialized")
+	}
+	val, err := rdb.HGet(ctx, jobRedisKey(jobName), "pauseRequested").Result()
+	if err == goredis.Nil {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("redis hget pauseRequested: %w", err)
+	}
+	return val == "1" || strings.EqualFold(val, "true"), nil
+}
+
+// TryAcquireRunLock SET NXs a short-lived token-owned run lock so two tasks cannot publish the same job.
+// Caller must pass the returned token to RefreshRunLock / ReleaseRunLock.
+func TryAcquireRunLock(ctx context.Context, rdb *goredis.Client, jobName string) (token string, ok bool, err error) {
+	if rdb == nil {
+		return "", false, fmt.Errorf("redis client not initialized")
+	}
+	token = uuid.NewString()
+	ok, err = rdb.SetNX(ctx, runLockKey(jobName), token, runLockTTL).Result()
+	if err != nil {
+		return "", false, fmt.Errorf("redis setnx csvfallback runlock: %w", err)
+	}
+	if !ok {
+		return "", false, nil
+	}
+	return token, true, nil
+}
+
+// RefreshRunLock extends the run lock TTL only when token still owns the lock.
+func RefreshRunLock(ctx context.Context, rdb *goredis.Client, jobName, token string) error {
+	if rdb == nil {
+		return fmt.Errorf("redis client not initialized")
+	}
+	if strings.TrimSpace(token) == "" {
+		return fmt.Errorf("csvfallback run lock token is required")
+	}
+	result, err := renewRunLockScript.Run(ctx, rdb, []string{runLockKey(jobName)}, token, runLockTTL.Milliseconds()).Int()
+	if err != nil {
+		return fmt.Errorf("redis refresh csvfallback runlock: %w", err)
+	}
+	if result != 1 {
+		return fmt.Errorf("csvfallback run lock lost or stolen")
+	}
+	return nil
+}
+
+// ReleaseRunLock drops the run lock only when token still owns it.
+func ReleaseRunLock(ctx context.Context, rdb *goredis.Client, jobName, token string) error {
+	if rdb == nil {
+		return fmt.Errorf("redis client not initialized")
+	}
+	if strings.TrimSpace(token) == "" {
+		return nil
+	}
+	_, err := releaseRunLockScript.Run(ctx, rdb, []string{runLockKey(jobName)}, token).Result()
+	if err != nil {
+		return fmt.Errorf("redis release csvfallback runlock: %w", err)
+	}
+	return nil
+}

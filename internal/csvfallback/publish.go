@@ -1,0 +1,432 @@
+package csvfallback
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/sqs"
+	goredis "github.com/redis/go-redis/v9"
+	"github.com/wecredit/communication-sdk/internal/database"
+	internalredis "github.com/wecredit/communication-sdk/internal/redis"
+	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
+	sdkServices "github.com/wecredit/communication-sdk/sdk/services"
+	"github.com/wecredit/communication-sdk/sdk/utils"
+	"github.com/wecredit/communication-sdk/sdk/variables"
+)
+
+const (
+	defaultBatchSize  = 5000
+	defaultBatchDelay = 500 * time.Millisecond
+	sqsBatchSize      = 10
+	istSendCutoffHour = 20
+)
+
+// istLocation is loaded once; used for the 20:00 WeCredit WA publish cutoff.
+var istLocation = func() *time.Location {
+	loc, err := time.LoadLocation("Asia/Kolkata")
+	if err != nil {
+		return time.FixedZone("IST", 5*3600+30*60)
+	}
+	return loc
+}()
+
+// PublishOptions configures the CSV → SQS publisher.
+type PublishOptions struct {
+	CSVPath      string
+	JobName      string
+	QueueURL     string
+	DryRun       bool
+	Resume       bool
+	BatchSize    int
+	BatchDelay   time.Duration
+	Client       string
+	SQS          *sqs.SQS
+	Redis        *goredis.Client
+	Now          func() time.Time
+	RunLockToken string
+}
+
+// PublishResult summarizes one CLI run.
+type PublishResult struct {
+	JobName        string
+	Status         string
+	PublishedCount int64
+	SkippedCount   int64
+	LastLineNo     int64
+}
+
+// RunPublish streams the CSV, allocates templates, and publishes SQS batches.
+func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error) {
+	var out PublishResult
+	if strings.TrimSpace(opts.JobName) == "" {
+		return out, fmt.Errorf("job name is required")
+	}
+	opts.JobName = SanitizeJobName(opts.JobName)
+	out.JobName = opts.JobName
+	if strings.TrimSpace(opts.CSVPath) == "" {
+		return out, fmt.Errorf("csv path is required")
+	}
+	if opts.BatchSize < 1 {
+		opts.BatchSize = defaultBatchSize
+	}
+	if opts.BatchDelay <= 0 {
+		opts.BatchDelay = defaultBatchDelay
+	}
+	if opts.Client == "" {
+		opts.Client = variables.WeCredit
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.Redis == nil {
+		opts.Redis = internalredis.RDB
+	}
+
+	state, err := LoadJobState(ctx, opts.Redis, opts.JobName)
+	if err != nil {
+		return out, err
+	}
+	afterLine := int64(0)
+	if opts.Resume {
+		afterLine = state.LastLineNo
+		out.PublishedCount = state.PublishedCount
+		out.SkippedCount = state.SkippedCount
+		// Replacement CSV must not reuse the previous file's cursor.
+		if prev := strings.TrimSpace(state.FilePath); prev != "" &&
+			filepath.Clean(prev) != filepath.Clean(opts.CSVPath) {
+			afterLine = 0
+			out.PublishedCount = 0
+			out.SkippedCount = 0
+		}
+	}
+	// Seed cursor so an already-at-EOF resume cannot overwrite Redis with LastLineNo=0.
+	out.LastLineNo = afterLine
+	state.FilePath = opts.CSVPath
+	state.Status = JobStatusRunning
+	if !opts.DryRun {
+		if err := SaveJobState(ctx, opts.Redis, opts.JobName, state); err != nil {
+			return out, err
+		}
+	}
+
+	if !opts.DryRun && strings.TrimSpace(opts.QueueURL) == "" {
+		return out, fmt.Errorf("AWS_WECREDIT_CSV_WHATSAPP_QUEUE_URL is required (refuse publish when blank)")
+	}
+	if !opts.DryRun && opts.SQS == nil {
+		return out, fmt.Errorf("SQS client is not initialized")
+	}
+
+	f, err := os.Open(opts.CSVPath)
+	if err != nil {
+		state.Status = JobStatusFailed
+		state.LastLineNo = out.LastLineNo
+		state.PublishedCount = out.PublishedCount
+		state.SkippedCount = out.SkippedCount
+		state.UpdatedOn = opts.Now().Format(time.RFC3339)
+		if !opts.DryRun {
+			_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
+		}
+		out.Status = JobStatusFailed
+		return out, fmt.Errorf("open csv: %w", err)
+	}
+	defer f.Close()
+
+	if pastWeCreditWhatsappCutoff(opts.Now()) && !opts.DryRun {
+		state.Status = JobStatusPaused
+		state.LastLineNo = afterLine
+		state.PublishedCount = out.PublishedCount
+		state.SkippedCount = out.SkippedCount
+		state.UpdatedOn = opts.Now().Format(time.RFC3339)
+		_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
+		_ = ClearPauseRequested(ctx, opts.Redis, opts.JobName)
+		out.Status = JobStatusPaused
+		out.LastLineNo = afterLine
+		return out, nil
+	}
+
+	catalogCache := map[string][]internalredis.WhatsappTemplateCatalogEntry{}
+	batch := make([]sdkModels.CommApiRequestBody, 0, opts.BatchSize)
+	var batchMaxLine int64
+	var skippedInBatch int64
+
+	markPaused := func() {
+		state.Status = JobStatusPaused
+		state.LastLineNo = out.LastLineNo
+		state.PublishedCount = out.PublishedCount
+		state.SkippedCount = out.SkippedCount
+		state.UpdatedOn = opts.Now().Format(time.RFC3339)
+		if !opts.DryRun {
+			_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
+			_ = ClearPauseRequested(ctx, opts.Redis, opts.JobName)
+		}
+		out.Status = JobStatusPaused
+	}
+
+	// Pause is cooperative at batch boundaries (20:00 IST or API pauseRequested).
+	shouldPause := func() bool {
+		if pastWeCreditWhatsappCutoff(opts.Now()) {
+			return true
+		}
+		if opts.DryRun {
+			return false
+		}
+		pause, pauseErr := IsPauseRequested(ctx, opts.Redis, opts.JobName)
+		if pauseErr != nil {
+			utils.Warn(fmt.Sprintf("csvfallback pause check failed job=%s: %v", opts.JobName, pauseErr))
+			return false
+		}
+		return pause
+	}
+
+	refreshLock := func() error {
+		if opts.DryRun || opts.RunLockToken == "" {
+			return nil
+		}
+		return RefreshRunLock(ctx, opts.Redis, opts.JobName, opts.RunLockToken)
+	}
+
+	flush := func() error {
+		if len(batch) == 0 && skippedInBatch == 0 {
+			return nil
+		}
+		if opts.DryRun {
+			out.PublishedCount += int64(len(batch))
+			out.SkippedCount += skippedInBatch
+			if batchMaxLine > out.LastLineNo {
+				out.LastLineNo = batchMaxLine
+			}
+			batch = batch[:0]
+			skippedInBatch = 0
+			return nil
+		}
+		if len(batch) > 0 {
+			if err := sendSQSBatches(opts.SQS, opts.QueueURL, batch, refreshLock); err != nil {
+				return err
+			}
+		}
+		out.PublishedCount += int64(len(batch))
+		out.SkippedCount += skippedInBatch
+		if batchMaxLine > out.LastLineNo {
+			out.LastLineNo = batchMaxLine
+		}
+		state.LastLineNo = out.LastLineNo
+		state.PublishedCount = out.PublishedCount
+		state.SkippedCount = out.SkippedCount
+		state.Status = JobStatusRunning
+		state.UpdatedOn = opts.Now().Format(time.RFC3339)
+		if err := SaveJobState(ctx, opts.Redis, opts.JobName, state); err != nil {
+			return err
+		}
+		if err := refreshLock(); err != nil {
+			return err
+		}
+		batch = batch[:0]
+		skippedInBatch = 0
+		time.Sleep(opts.BatchDelay)
+		return nil
+	}
+
+	err = StreamRows(f, afterLine, func(row Row) error {
+		if row.SkipReason != "" {
+			utils.Warn(fmt.Sprintf("csvfallback skip line=%d reason=%s", row.LineNo, row.SkipReason))
+			skippedInBatch++
+			if row.LineNo > batchMaxLine {
+				batchMaxLine = row.LineNo
+			}
+		} else {
+			payload, buildErr := buildPayload(ctx, opts, row, catalogCache)
+			if buildErr != nil {
+				utils.Warn(fmt.Sprintf("csvfallback skip line=%d reason=%v", row.LineNo, buildErr))
+				skippedInBatch++
+				if row.LineNo > batchMaxLine {
+					batchMaxLine = row.LineNo
+				}
+			} else {
+				batch = append(batch, payload)
+				if row.LineNo > batchMaxLine {
+					batchMaxLine = row.LineNo
+				}
+			}
+		}
+
+		if len(batch)+int(skippedInBatch) < opts.BatchSize {
+			return nil
+		}
+		if err := flush(); err != nil {
+			return err
+		}
+		if shouldPause() {
+			markPaused()
+			return errPaused
+		}
+		return nil
+	})
+	if err == errPaused {
+		return out, nil
+	}
+	if err != nil {
+		state.Status = JobStatusFailed
+		state.LastLineNo = out.LastLineNo
+		state.PublishedCount = out.PublishedCount
+		state.SkippedCount = out.SkippedCount
+		if !opts.DryRun {
+			_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
+		}
+		out.Status = JobStatusFailed
+		return out, err
+	}
+	if err := flush(); err != nil {
+		state.Status = JobStatusFailed
+		state.LastLineNo = out.LastLineNo
+		state.PublishedCount = out.PublishedCount
+		state.SkippedCount = out.SkippedCount
+		if !opts.DryRun {
+			_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
+		}
+		out.Status = JobStatusFailed
+		return out, err
+	}
+
+	state.Status = JobStatusDone
+	state.LastLineNo = out.LastLineNo
+	state.PublishedCount = out.PublishedCount
+	state.SkippedCount = out.SkippedCount
+	state.UpdatedOn = opts.Now().Format(time.RFC3339)
+	if !opts.DryRun {
+		if err := SaveJobState(ctx, opts.Redis, opts.JobName, state); err != nil {
+			return out, err
+		}
+	}
+	out.Status = JobStatusDone
+	return out, nil
+}
+
+var errPaused = fmt.Errorf("csvfallback paused (20:00 IST or API pause)")
+
+func pastWeCreditWhatsappCutoff(now time.Time) bool {
+	return now.In(istLocation).Hour() >= istSendCutoffHour
+}
+
+func buildPayload(
+	ctx context.Context,
+	opts PublishOptions,
+	row Row,
+	catalogCache map[string][]internalredis.WhatsappTemplateCatalogEntry,
+) (sdkModels.CommApiRequestBody, error) {
+	client := opts.Client
+	payload := sdkModels.CommApiRequestBody{
+		Client:                 client,
+		Channel:                variables.WhatsApp,
+		ProcessName:            row.Process,
+		Mobile:                 row.Phone,
+		Source:                 Source,
+		SourceRowId:            row.LineNo,
+		EventId:                EventID(opts.JobName, row.LineNo),
+		IsPriority:             true,
+		Vendor:                 strings.ToUpper(row.Vendor),
+		TemplateReference:      row.TemplateName,
+		TemplateVariableValues: row.VariablesValue,
+		AppId:                  row.AppId,
+		PaymentLink:            row.Link,
+		Tag1:                   row.Tag1,
+		Tag2:                   row.Tag2,
+		DynamicMobile:          row.DynamicMobile,
+		Base:                   row.Base,
+		BatchId:                row.BatchId,
+		UploadedBy:             row.UploadedBy,
+		IsFollowUpMessage:      row.IsFollowUpMessage,
+		ScheduledAt:            row.ScheduledAt,
+		CommId:                 sdkServices.GenerateCommID(client),
+	}
+
+	templateName := strings.TrimSpace(row.TemplateName)
+	appID := strings.TrimSpace(row.AppId)
+	if templateName != "" && appID != "" {
+		payload.TrustPayloadWhatsappIdentity = true
+		return payload, nil
+	}
+
+	cacheKey := strings.ToLower(client) + "|" + row.Process
+	catalog, ok := catalogCache[cacheKey]
+	if !ok {
+		rows, err := database.FetchActiveWhatsappTemplatesForProcess(ctx, row.Process, client)
+		if err != nil {
+			return payload, err
+		}
+		catalog = make([]internalredis.WhatsappTemplateCatalogEntry, 0, len(rows))
+		for _, r := range rows {
+			catalog = append(catalog, internalredis.WhatsappTemplateCatalogEntry{
+				TemplateName: r.TemplateName,
+				Vendor:       r.Vendor,
+				AppId:        r.AppId,
+				Link:         r.Link,
+			})
+		}
+		catalogCache[cacheKey] = catalog
+	}
+
+	assigned, err := internalredis.ResolveWhatsappTemplateIdentity(
+		ctx,
+		client,
+		row.Process,
+		StickySource,
+		StickyID(opts.JobName, row.LineNo),
+		row.TemplateName,
+		row.AppId,
+		row.Vendor,
+		row.Link,
+		catalog,
+	)
+	if err != nil {
+		return payload, err
+	}
+	payload.TemplateReference = assigned.TemplateName
+	payload.Vendor = strings.ToUpper(assigned.Vendor)
+	payload.AppId = assigned.AppId
+	payload.TrustPayloadWhatsappIdentity = true
+	return payload, nil
+}
+
+func sendSQSBatches(client *sqs.SQS, queueURL string, payloads []sdkModels.CommApiRequestBody, refreshLock func() error) error {
+	for start := 0; start < len(payloads); start += sqsBatchSize {
+		if refreshLock != nil {
+			if err := refreshLock(); err != nil {
+				return err
+			}
+		}
+		end := start + sqsBatchSize
+		if end > len(payloads) {
+			end = len(payloads)
+		}
+		chunk := payloads[start:end]
+		entries := make([]*sqs.SendMessageBatchRequestEntry, 0, len(chunk))
+		for i, p := range chunk {
+			body, err := json.Marshal(p)
+			if err != nil {
+				return fmt.Errorf("marshal payload: %w", err)
+			}
+			id := fmt.Sprintf("%d", start+i)
+			entries = append(entries, &sqs.SendMessageBatchRequestEntry{
+				Id:          aws.String(id),
+				MessageBody: aws.String(string(body)),
+			})
+		}
+		out, err := client.SendMessageBatch(&sqs.SendMessageBatchInput{
+			QueueUrl: aws.String(queueURL),
+			Entries:  entries,
+		})
+		if err != nil {
+			return fmt.Errorf("sqs SendMessageBatch: %w", err)
+		}
+		if out != nil && len(out.Failed) > 0 {
+			return fmt.Errorf("sqs SendMessageBatch partial failure: %s", aws.StringValue(out.Failed[0].Message))
+		}
+	}
+	return nil
+}
