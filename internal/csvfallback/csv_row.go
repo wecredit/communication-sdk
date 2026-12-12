@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 )
 
 // Row is one CSV audience line after header mapping.
@@ -73,6 +72,8 @@ func mapHeaders(header []string) (map[string]int, error) {
 	idx := make(map[string]int, len(header))
 	for i, h := range header {
 		name := strings.TrimSpace(h)
+		// Excel often writes a UTF-8 BOM on the first header cell.
+		name = strings.TrimPrefix(name, "\ufeff")
 		if name == "" {
 			continue
 		}
@@ -139,7 +140,8 @@ func normalizePhone(raw string) string {
 	var b strings.Builder
 	b.Grow(len(raw))
 	for _, r := range raw {
-		if unicode.IsDigit(r) {
+		// ASCII digits only — unicode.IsDigit + byte(r) corrupts non-ASCII numerals.
+		if r >= '0' && r <= '9' {
 			b.WriteByte(byte(r))
 		}
 	}

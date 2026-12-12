@@ -413,28 +413,28 @@ func buildPayload(
 
 	templateName := strings.TrimSpace(row.TemplateName)
 	appID := strings.TrimSpace(row.AppId)
-	if templateName != "" && appID != "" {
+	vendor := strings.TrimSpace(row.Vendor)
+	// Fully specified rows (template + AppId + vendor) skip RR.
+	// Template+AppId without vendor must still resolve vendor from the catalog —
+	// otherwise the consumer may pick an incompatible vendor.
+	if templateName != "" && appID != "" && vendor != "" {
 		payload.TrustPayloadWhatsappIdentity = true
 		return payload, nil
 	}
 
-	cacheKey := strings.ToLower(client) + "|" + row.Process
-	catalog, ok := catalogCache[cacheKey]
-	if !ok {
-		rows, err := database.FetchActiveWhatsappTemplatesForProcess(ctx, row.Process, client)
+	catalog, err := loadWhatsappCatalog(ctx, client, row.Process, catalogCache)
+	if err != nil {
+		return payload, err
+	}
+
+	if templateName != "" && appID != "" && vendor == "" {
+		resolvedVendor, err := vendorForTemplateApp(catalog, templateName, appID, row.Link)
 		if err != nil {
 			return payload, err
 		}
-		catalog = make([]internalredis.WhatsappTemplateCatalogEntry, 0, len(rows))
-		for _, r := range rows {
-			catalog = append(catalog, internalredis.WhatsappTemplateCatalogEntry{
-				TemplateName: r.TemplateName,
-				Vendor:       r.Vendor,
-				AppId:        r.AppId,
-				Link:         r.Link,
-			})
-		}
-		catalogCache[cacheKey] = catalog
+		payload.Vendor = strings.ToUpper(resolvedVendor)
+		payload.TrustPayloadWhatsappIdentity = true
+		return payload, nil
 	}
 
 	assigned, err := internalredis.ResolveWhatsappTemplateIdentity(
@@ -457,6 +457,72 @@ func buildPayload(
 	payload.AppId = assigned.AppId
 	payload.TrustPayloadWhatsappIdentity = true
 	return payload, nil
+}
+
+func loadWhatsappCatalog(
+	ctx context.Context,
+	client, process string,
+	catalogCache map[string][]internalredis.WhatsappTemplateCatalogEntry,
+) ([]internalredis.WhatsappTemplateCatalogEntry, error) {
+	cacheKey := strings.ToLower(client) + "|" + process
+	if catalog, ok := catalogCache[cacheKey]; ok {
+		return catalog, nil
+	}
+	rows, err := database.FetchActiveWhatsappTemplatesForProcess(ctx, process, client)
+	if err != nil {
+		return nil, err
+	}
+	catalog := make([]internalredis.WhatsappTemplateCatalogEntry, 0, len(rows))
+	for _, r := range rows {
+		catalog = append(catalog, internalredis.WhatsappTemplateCatalogEntry{
+			TemplateName: r.TemplateName,
+			Vendor:       r.Vendor,
+			AppId:        r.AppId,
+			Link:         r.Link,
+		})
+	}
+	catalogCache[cacheKey] = catalog
+	return catalog, nil
+}
+
+func vendorForTemplateApp(
+	catalog []internalredis.WhatsappTemplateCatalogEntry,
+	templateName, appID, link string,
+) (string, error) {
+	link = strings.TrimSpace(link)
+	vendors := make(map[string]struct{})
+	var chosen string
+	for _, row := range catalog {
+		if !strings.EqualFold(strings.TrimSpace(row.TemplateName), templateName) {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(row.AppId), appID) {
+			continue
+		}
+		if link != "" && strings.TrimSpace(row.Link) != link {
+			continue
+		}
+		v := strings.TrimSpace(row.Vendor)
+		if v == "" {
+			continue
+		}
+		key := strings.ToUpper(v)
+		if _, ok := vendors[key]; !ok {
+			vendors[key] = struct{}{}
+			chosen = v
+		}
+	}
+	switch len(vendors) {
+	case 0:
+		if link != "" {
+			return "", fmt.Errorf("no active whatsapp template %s appId %s link %s", templateName, appID, link)
+		}
+		return "", fmt.Errorf("no active whatsapp template %s appId %s", templateName, appID)
+	case 1:
+		return chosen, nil
+	default:
+		return "", fmt.Errorf("ambiguous vendor for template %s appId %s; set Vendor in CSV", templateName, appID)
+	}
 }
 
 func sendSQSBatches(client *sqs.SQS, queueURL string, payloads []sdkModels.CommApiRequestBody, refreshLock func() error) error {

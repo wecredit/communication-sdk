@@ -41,12 +41,18 @@ func UploadDir() string {
 }
 
 // AbsoluteUploadDir returns the cleaned absolute upload directory.
+// When the directory already exists, symlinks are resolved so path checks match
+// EvalSymlinks on CSV files (macOS /var → /private/var).
 func AbsoluteUploadDir() (string, error) {
 	abs, err := filepath.Abs(UploadDir())
 	if err != nil {
 		return "", fmt.Errorf("resolve upload dir: %w", err)
 	}
-	return filepath.Clean(abs), nil
+	abs = filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	return abs, nil
 }
 
 func pathEscapesDir(dir, candidate string) bool {
@@ -82,13 +88,20 @@ func ResolveAllowedCSVPath(csvPath string) (string, error) {
 	if pathEscapesDir(uploadDir, abs) {
 		return "", fmt.Errorf("csvPath must be under upload dir %s", uploadDir)
 	}
-	if _, err := os.Stat(abs); err != nil {
+	// Resolve the file symlink so UploadDir/link → /outside/file.csv cannot escape.
+	// uploadDir is already EvalSymlinks'd via AbsoluteUploadDir when the dir exists.
+	realAbs, err := filepath.EvalSymlinks(abs)
+	if err != nil {
 		return "", fmt.Errorf(
 			"csvPath not readable on this SDK task (multipart CSV is task-local under %s; pin to one task, shared UploadDir/EFS, or Monday S3): %w",
 			uploadDir, err,
 		)
 	}
-	return abs, nil
+	realAbs = filepath.Clean(realAbs)
+	if pathEscapesDir(uploadDir, realAbs) {
+		return "", fmt.Errorf("csvPath must be under upload dir %s", uploadDir)
+	}
+	return realAbs, nil
 }
 
 // StoreableCSVPath returns a Redis-friendly path relative to UploadDir when possible
@@ -107,6 +120,9 @@ func StoreableCSVPath(absPath string) string {
 		return absPath
 	}
 	abs = filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
+	}
 	if pathEscapesDir(uploadDir, abs) {
 		return abs
 	}

@@ -28,6 +28,24 @@ func TestResolveAllowedCSVPathRejectsOutsideUploadDir(t *testing.T) {
 	}
 }
 
+func TestResolveAllowedCSVPathRejectsSymlinkOutsideUploadDir(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "secrets.csv")
+	if err := os.WriteFile(outside, []byte("Process,Phone\ndemo,9876543210\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "escape.csv")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	config.Configs = models.Config{CsvWhatsappFallbackUploadDir: dir}
+
+	_, err := csvfallback.ResolveAllowedCSVPath(link)
+	if err == nil || !strings.Contains(err.Error(), "must be under upload dir") {
+		t.Fatalf("expected symlink escape rejection, got %v", err)
+	}
+}
+
 func TestResolveAllowedCSVPathAcceptsRelativeUnderUploadDir(t *testing.T) {
 	dir := t.TempDir()
 	config.Configs = models.Config{CsvWhatsappFallbackUploadDir: dir}

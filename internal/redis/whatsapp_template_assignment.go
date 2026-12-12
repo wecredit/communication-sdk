@@ -154,6 +154,44 @@ func whatsappAssignmentVendorMatches(assignedVendor, inputVendor string) bool {
 	return strings.EqualFold(strings.TrimSpace(assignedVendor), inputVendor)
 }
 
+// whatsappStickyMatchesInputs rejects a sticky hit when non-blank inputs no longer match
+// the cached tuple (reused sticky id after template/AppId/link change).
+func whatsappStickyMatchesInputs(
+	existing *WhatsappTemplateAssignment,
+	inputTemplateName, inputAppId, inputLink string,
+	catalog []WhatsappTemplateCatalogEntry,
+) bool {
+	if existing == nil {
+		return false
+	}
+	if inputTemplateName != "" &&
+		!strings.EqualFold(strings.TrimSpace(existing.TemplateName), inputTemplateName) {
+		return false
+	}
+	if inputAppId != "" &&
+		!strings.EqualFold(strings.TrimSpace(existing.AppId), inputAppId) {
+		return false
+	}
+	if inputLink == "" {
+		return true
+	}
+	for _, row := range catalog {
+		if !strings.EqualFold(strings.TrimSpace(row.TemplateName), strings.TrimSpace(existing.TemplateName)) {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(row.AppId), strings.TrimSpace(existing.AppId)) {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(row.Vendor), strings.TrimSpace(existing.Vendor)) {
+			continue
+		}
+		if strings.TrimSpace(row.Link) == inputLink {
+			return true
+		}
+	}
+	return false
+}
+
 // WhatsappTemplateRoundRobinIndex maps a 1-based INCR counter onto [0, activeCount).
 func WhatsappTemplateRoundRobinIndex(counterValue int64, activeCount int) (int, error) {
 	if activeCount < 1 {
@@ -294,7 +332,9 @@ func distinctCatalogAppIds(catalog []WhatsappTemplateCatalogEntry) []string {
 // match (after trim) and scopes Redis counters under :link:{fingerprint}.
 //
 // Sticky correctness: one assignment key stores the final {TemplateName,Vendor,AppId}
-// tuple. On a vendor-matching GET hit, return immediately — never re-INCR either rotation step.
+// tuple. On a vendor-matching GET hit that still matches non-blank inputs (and link when
+// set), return immediately — never re-INCR either rotation step. Input changes on the
+// same sticky id ignore the stale cache and re-resolve.
 //
 // Fairness (neither blank): equal across AppIds, then equal within AppId — not flat
 // across every template. Nested TemplateName pick reuses counter family
@@ -314,9 +354,13 @@ func ResolveWhatsappTemplateIdentity(
 
 	inputVendor = strings.TrimSpace(inputVendor)
 	inputLink = strings.TrimSpace(inputLink)
+	inputTemplateName = strings.TrimSpace(inputTemplateName)
+	inputAppId = strings.TrimSpace(inputAppId)
 	if existing, err := GetWhatsappTemplateAssignment(ctx, client, process, source, stickyID); err != nil {
 		return nil, err
-	} else if existing != nil && whatsappAssignmentVendorMatches(existing.Vendor, inputVendor) {
+	} else if existing != nil &&
+		whatsappAssignmentVendorMatches(existing.Vendor, inputVendor) &&
+		whatsappStickyMatchesInputs(existing, inputTemplateName, inputAppId, inputLink, catalog) {
 		return existing, nil
 	}
 

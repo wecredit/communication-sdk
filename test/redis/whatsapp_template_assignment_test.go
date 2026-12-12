@@ -93,3 +93,30 @@ func TestCsvFallbackStickyNamespaceDoesNotCollide(t *testing.T) {
 		t.Fatalf("sticky miss: got %s want %s", stickyAgain.TemplateName, a1.TemplateName)
 	}
 }
+
+func TestResolveWhatsappTemplateIdentityIgnoresStaleStickyOnInputChange(t *testing.T) {
+	store := newMemoryWhatsappTemplateKV()
+	restore := redis.SetWhatsappTemplateKVForTest(store)
+	defer restore()
+
+	catalog := []redis.WhatsappTemplateCatalogEntry{
+		{TemplateName: "t1", Vendor: "SINCH", AppId: "a1"},
+		{TemplateName: "t2", Vendor: "SINCH", AppId: "a2"},
+	}
+	ctx := context.Background()
+	first, err := redis.ResolveWhatsappTemplateIdentity(ctx, "wecredit", "demo", "csvfallback", "row-1", "", "a1", "SINCH", "", catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.AppId != "a1" {
+		t.Fatalf("first=%+v", first)
+	}
+	// Same sticky id, but AppId input changed — must not return the cached a1 tuple.
+	second, err := redis.ResolveWhatsappTemplateIdentity(ctx, "wecredit", "demo", "csvfallback", "row-1", "", "a2", "SINCH", "", catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.AppId != "a2" || second.TemplateName != "t2" {
+		t.Fatalf("stale sticky reused: got %+v", second)
+	}
+}

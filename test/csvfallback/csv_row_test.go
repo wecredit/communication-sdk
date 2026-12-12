@@ -64,6 +64,43 @@ func TestNormalizePhoneRejectsOverlong91Prefix(t *testing.T) {
 	}
 }
 
+func TestStreamRowsAcceptsUTF8BOMHeader(t *testing.T) {
+	raw := "\ufeffProcess,Phone\n" +
+		"demo,9876543210\n"
+	var rows []csvfallback.Row
+	err := csvfallback.StreamRows(strings.NewReader(raw), 0, func(row csvfallback.Row) error {
+		rows = append(rows, row)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].SkipReason != "" || rows[0].Phone != "9876543210" {
+		t.Fatalf("rows=%+v", rows)
+	}
+}
+
+func TestNormalizePhoneRejectsUnicodeDigit(t *testing.T) {
+	// Nine ASCII digits + one Unicode digit (U+FF11 FULLWIDTH DIGIT ONE) must not
+	// become a corrupted 10-byte "phone" that passes length checks.
+	raw := "Process,Phone\n" +
+		"demo,987654321\uFF11\n"
+	var rows []csvfallback.Row
+	err := csvfallback.StreamRows(strings.NewReader(raw), 0, func(row csvfallback.Row) error {
+		rows = append(rows, row)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].SkipReason == "" {
+		t.Fatalf("expected unicode digit phone skip, got %+v", rows)
+	}
+	if len(rows[0].Phone) == 10 {
+		t.Fatalf("unicode digit must not yield a 10-char phone: %q", rows[0].Phone)
+	}
+}
+
 func TestStreamRowsResumeAfterLine(t *testing.T) {
 	raw := "Process,Phone\n" +
 		"demo,9876543210\n" +
