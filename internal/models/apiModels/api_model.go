@@ -10,15 +10,17 @@ type WpApiResponseData struct {
 }
 
 type Vendor struct {
-	Id        int        `json:"id"`
-	Name      string     `gorm:"column:Name" json:"name" binding:"required"`
-	Channel   string     `gorm:"column:Channel" json:"channel" binding:"required"`
-	Client    string     `gorm:"column:Client" json:"client" binding:"required"`
-	Status    int        `gorm:"column:Status" json:"status"` // 1 = active, 0 = inactive
-	IsHealthy int        `gorm:"column:IsHealthy" json:"isHealthy" binding:"required"`
-	Weight    int        `gorm:"column:Weight" json:"weight" binding:"required"`
-	CreatedOn time.Time  `gorm:"column:CreatedOn" json:"createdOn"`
-	UpdatedOn *time.Time `gorm:"column:UpdatedOn" json:"updatedOn,omitempty"`
+	Id         int        `json:"id"`
+	Name       string     `gorm:"column:Name" json:"name" binding:"required"`
+	Channel    string     `gorm:"column:Channel" json:"channel" binding:"required"`
+	Client     string     `gorm:"column:Client" json:"client" binding:"required"`
+	Status     int        `gorm:"column:Status" json:"status"` // 1 = active, 0 = inactive
+	PauseHit   int        `gorm:"column:PauseHit" json:"pauseHit"`     // WEC-132
+	PauseDrain int        `gorm:"column:PauseDrain" json:"pauseDrain"` // with PauseHit: hold SQS
+	IsHealthy  int        `gorm:"column:IsHealthy" json:"isHealthy" binding:"required"`
+	Weight     int        `gorm:"column:Weight" json:"weight" binding:"required"`
+	CreatedOn  time.Time  `gorm:"column:CreatedOn" json:"createdOn"`
+	UpdatedOn  *time.Time `gorm:"column:UpdatedOn" json:"updatedOn,omitempty"`
 }
 
 type Client struct {
@@ -27,6 +29,10 @@ type Client struct {
 	Channel            string     `gorm:"column:Channel" json:"channel"`
 	Status             int        `gorm:"column:Status" json:"status"` // 1 = active, 0 = inactive
 	RateLimitPerMinute int        `gorm:"column:RateLimitPerMinute" json:"rateLimitPerMinute"`
+	ShouldHitVendor    int        `gorm:"column:ShouldHitVendor" json:"shouldHitVendor"`
+	PausePoll          int        `gorm:"column:PausePoll" json:"pausePoll"`   // stop ReceiveMessage (WEC-132)
+	PauseHit           int        `gorm:"column:PauseHit" json:"pauseHit"`     // skip vendor API
+	PauseDrain         int        `gorm:"column:PauseDrain" json:"pauseDrain"` // with PauseHit: hold SQS (no ACK)
 	CreatedOn          time.Time  `gorm:"column:CreatedOn" json:"createdOn"`
 	UpdatedOn          *time.Time `gorm:"column:UpdatedOn" json:"updatedOn,omitempty"`
 }

@@ -204,13 +204,15 @@ func (s *VendorService) DeleteVendor(id int) error {
 // Helper function to convert map to Vendor struct
 func mapToVendor(data map[string]interface{}) (*apiModels.Vendor, error) {
 	vendor := &apiModels.Vendor{
-		Id:        int(data["Id"].(int64)),
-		Name:      extractString(data["Name"]),
-		Channel:   extractString(data["Channel"]),
-		Client:    strings.ToLower(extractString(data["Client"])),
-		Status:    int(data["Status"].(int64)),
-		IsHealthy: int(data["IsHealthy"].(int64)),
-		Weight:    int(data["Weight"].(int64)),
+		Id:         int(data["Id"].(int64)),
+		Name:       extractString(data["Name"]),
+		Channel:    extractString(data["Channel"]),
+		Client:     strings.ToLower(extractString(data["Client"])),
+		Status:     int(data["Status"].(int64)),
+		PauseHit:   mapOptionalInt(data, "PauseHit"),
+		PauseDrain: mapOptionalInt(data, "PauseDrain"),
+		IsHealthy:  int(data["IsHealthy"].(int64)),
+		Weight:     int(data["Weight"].(int64)),
 	}
 
 	// Parse CreatedOn
@@ -239,6 +241,25 @@ func mapToVendor(data map[string]interface{}) (*apiModels.Vendor, error) {
 	}
 
 	return vendor, nil
+}
+
+func mapOptionalInt(data map[string]interface{}, key string) int {
+	v, ok := data[key]
+	if !ok || v == nil {
+		return 0
+	}
+	switch x := v.(type) {
+	case int64:
+		return int(x)
+	case int:
+		return x
+	case int32:
+		return int(x)
+	case float64:
+		return int(x)
+	default:
+		return 0
+	}
 }
 
 func extractString(val interface{}) string {

@@ -209,6 +209,10 @@ func mapToClient(data map[string]interface{}) (*apiModels.Client, error) {
 		Channel:            data["Channel"].(string),
 		Status:             int(data["Status"].(int64)),
 		RateLimitPerMinute: int(data["RateLimitPerMinute"].(int64)),
+		ShouldHitVendor:    mapOptionalInt(data, "ShouldHitVendor"),
+		PausePoll:          mapOptionalInt(data, "PausePoll"),
+		PauseHit:           mapOptionalInt(data, "PauseHit"),
+		PauseDrain:         mapOptionalInt(data, "PauseDrain"),
 	}
 
 	if createdOn, ok := data["CreatedOn"].(time.Time); ok {

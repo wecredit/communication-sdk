@@ -271,8 +271,14 @@ type Config struct {
 	// CommWriteWorkerOverrides controls internal SQL writers started by the one
 	// globally leased lane owner. Entries use client:channel:workers.
 	CommWriteWorkerOverrides string `envconfig:"COMM_WRITE_WORKER_OVERRIDES"`
-	SMSWorkers               string `envconfig:"SMS_WORKERS"`
-	WhatsAppWorkers          string `envconfig:"WHATSAPP_WORKERS"`
+	// CommSendPause pauses receive and/or vendor hits without always draining SQS.
+	// Format: client:channel:poll|hold|skip or client:channel:VENDOR:poll|hold|skip
+	// (comma-separated). AppConfig COMM_SEND_PAUSE overlays ENV at boot; change
+	// requires redeploy/restart (no periodic reload). Prefer hold/poll over
+	// ShouldHitVendor=0 when Meta/vendor is down and the backlog must be preserved.
+	CommSendPause   string `envconfig:"COMM_SEND_PAUSE"`
+	SMSWorkers      string `envconfig:"SMS_WORKERS"`
+	WhatsAppWorkers string `envconfig:"WHATSAPP_WORKERS"`
 
 	// Per-provider SMS, WhatsApp, and IVR outbound rate limits. Numbers are
 	// client TOTALS shared across ECS tasks via Redis (see PROVIDER_RPS_TASK_SLOTS).
