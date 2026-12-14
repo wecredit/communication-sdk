@@ -227,13 +227,15 @@ func connectTrustfinMarketingDB(config models.Config) error {
 	return nil
 }
 
-// MarketingDBForClient returns the Marketing SQL Server pool for marketing dispatches.
+// MarketingDBForClient returns the Marketing SQL Server pool for marketing /
+// api-engine dispatches. Trustfin family (wire + inventory) uses TrustFin_Marketing.
 func MarketingDBForClient(client string) *gorm.DB {
-	if strings.EqualFold(strings.TrimSpace(client), "trustfin") {
+	switch strings.ToLower(strings.TrimSpace(client)) {
+	case "trustfin", "api-engine-trustfin":
 		return DBTrustfinMarketing
+	default:
+		return DBMarketing
 	}
-
-	return DBMarketing
 }
 
 // ConnectDB initializes the database connection pool for the given database type

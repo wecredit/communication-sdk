@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wecredit/communication-sdk/config"
 	"github.com/wecredit/communication-sdk/internal/channels/channelHelper"
 	"github.com/wecredit/communication-sdk/internal/channels/sms/outcome"
 	pinnacleSms "github.com/wecredit/communication-sdk/internal/channels/sms/pinnacle"
@@ -34,6 +35,8 @@ type SendSmsResult struct {
 	ResolvedTemplate  string
 	TemplateVariables string
 	TransactionID     string
+	AccountName       string
+	SenderId          string
 	DBData            map[string]interface{}
 }
 
@@ -88,6 +91,10 @@ func SendSmsByProcessWithContext(ctx context.Context, msg sdkModels.CommApiReque
 		Base:                   msg.Base,
 	}
 	channelHelper.PopulateSmsFields(&req, templateData)
+	if acct, ok := channelHelper.ResolveSmsVendorAccount(msg.Client, msg.Source, msg.Channel, msg.Vendor, &req); ok {
+		utils.Debug(fmt.Sprintf("SMS VendorAccount resolved inventory=%s vendor=%s account=%s commId=%s",
+			channelHelper.InventoryClient(msg.Client, msg.Source), msg.Vendor, acct.AccountName, msg.CommId))
+	}
 
 	format, _, _, formatErr := templatevars.ClassifyTemplateFormat(req.TemplateText)
 	if formatErr != nil {
@@ -98,9 +105,11 @@ func SendSmsByProcessWithContext(ctx context.Context, msg sdkModels.CommApiReque
 
 	var resolvedText string
 	var applyErr error
-	if strings.EqualFold(strings.TrimSpace(req.Client), "wecredit") && format == templatevars.TemplateFormatNamed {
+	switch format {
+	case templatevars.TemplateFormatNamed:
+		// Named placeholders are client-agnostic (api-engine-trustfin / wecredit family).
 		resolvedText, applyErr = templatevars.ApplyNamedTemplateVariables(req)
-	} else if format == templatevars.TemplateFormatLegacy {
+	case templatevars.TemplateFormatLegacy:
 		resolvedText, applyErr = templatevars.ApplyTemplateVariables(req)
 	}
 
@@ -329,6 +338,31 @@ func buildSmsResult(msg sdkModels.CommApiRequestBody, req extapimodels.SmsReques
 		ResolvedTemplate:  strconv.FormatInt(req.DltTemplateId, 10),
 		TemplateVariables: req.TemplateVariables,
 		TransactionID:     response.TransactionId,
-		DBData:            dbMappedData,
+		AccountName:       req.AccountName,
+		// Prefer request senders; fall back to vendor ENV when Hit* uses those (both blank).
+		SenderId: smsAuditSender(req, msg.Vendor, msg.Client),
+		DBData:   dbMappedData,
 	}, nil
+}
+
+// smsAuditSender mirrors Times/Sinch/Pinnacle sender selection for api-engine output rows.
+func smsAuditSender(req extapimodels.SmsRequestBody, vendor, client string) string {
+	if s := channelHelper.FirstNonEmpty(req.TemplateHeader, req.AccountSenderId); s != "" {
+		return s
+	}
+	if req.AccountResolved {
+		return ""
+	}
+	cfg := config.Configs
+	switch strings.ToUpper(strings.TrimSpace(vendor)) {
+	case variables.TIMES, variables.PINNACLE:
+		return strings.TrimSpace(cfg.TimesSmsApiSender)
+	case variables.SINCH:
+		if strings.EqualFold(strings.TrimSpace(client), variables.CreditSea) {
+			return strings.TrimSpace(cfg.CreditSeaSinchSmsApiSender)
+		}
+		return strings.TrimSpace(cfg.SinchSmsApiSender)
+	default:
+		return ""
+	}
 }

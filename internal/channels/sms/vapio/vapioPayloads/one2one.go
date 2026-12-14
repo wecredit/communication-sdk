@@ -13,9 +13,18 @@ import (
 // {#var#} substitution is applied once in sms.SendSmsByProcess via templatevars
 // before any vendor call. Payload builders must not re-apply.
 func GetTemplatePayload(data extapimodels.SmsRequestBody, cfg models.Config) (map[string]string, error) {
-	username := strings.TrimSpace(cfg.WeCreditVapioSmsUsername)
-	apiKey := strings.TrimSpace(cfg.WeCreditVapioSmsApiKey)
+	username := strings.TrimSpace(data.AccountUsername)
+	if username == "" {
+		username = strings.TrimSpace(cfg.WeCreditVapioSmsUsername)
+	}
+	apiKey := strings.TrimSpace(data.AccountApiKey)
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(cfg.WeCreditVapioSmsApiKey)
+	}
 	senderID := strings.TrimSpace(data.TemplateHeader)
+	if senderID == "" {
+		senderID = strings.TrimSpace(data.AccountSenderId)
+	}
 	route := strings.TrimSpace(cfg.WeCreditVapioSmsRoute)
 	if username == "" || apiKey == "" || route == "" {
 		return nil, fmt.Errorf("Vapio SMS credentials are incomplete")

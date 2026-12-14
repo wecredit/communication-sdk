@@ -16,6 +16,19 @@ var namedPlaceholder = regexp.MustCompile(`(?i)#\s*([A-Za-z0-9_]+)\s*#`)
 
 var ErrMixedTemplateFormat = errors.New("template cannot mix legacy and named placeholders")
 
+// SubstituteTemplateLinkMobile replaces the first "<mobile>" in a TemplateDetails.Link
+// pattern (WhatsApp-style) for TemplateVariables=Link. Used only in communication-sdk
+// SMS resolve — publishers send mobile; they do not send the resolved URL when Link
+// is stored on the template.
+func SubstituteTemplateLinkMobile(link, mobile string) string {
+	link = strings.TrimSpace(link)
+	mobile = strings.TrimSpace(mobile)
+	if link == "" || mobile == "" || !strings.Contains(link, "<mobile>") {
+		return link
+	}
+	return strings.Replace(link, "<mobile>", mobile, 1)
+}
+
 type TemplateFormat string
 
 const (
@@ -96,9 +109,19 @@ func ApplyNamedTemplateVariables(data extapimodels.SmsRequestBody) (string, erro
 	}
 	values := splitCSV(data.TemplateVariableValues)
 	if len(values) == 0 {
-		return "", fmt.Errorf("named template requires TemplateVariableValues for %d placeholders", len(placeholders))
-	}
-	if len(values) != len(placeholders) {
+		// CSV optional when payload fields are set (e.g. PopulateSmsFields → PaymentLink for #LINK#).
+		values = make([]string, len(placeholders))
+		for i, placeholder := range placeholders {
+			value, _, err := resolveNamedVariable(placeholder.Name, data)
+			if err != nil {
+				return "", err
+			}
+			if strings.TrimSpace(value) == "" {
+				return "", fmt.Errorf("missing value for named template variable %q", placeholder.Name)
+			}
+			values[i] = value
+		}
+	} else if len(values) != len(placeholders) {
 		return "", fmt.Errorf("named template has %d placeholders but TemplateVariableValues contains %d values", len(placeholders), len(values))
 	}
 
@@ -240,7 +263,9 @@ func ApplyTemplateVariables(data extapimodels.SmsRequestBody) (string, error) {
 			}
 			return value
 
-		case "PaymentLink", "Link":
+		case "Link", "PaymentLink":
+			// Prefer TemplateVariables=Link for template URL slots. PaymentLink remains a
+			// legacy alias (same resolved value from Auth override or TemplateDetails.Link).
 			value := strings.TrimSpace(variableMap["PaymentLink"])
 			if value == "" {
 				replacementErr = fmt.Errorf("missing value for required variable: %s", key)
@@ -250,6 +275,7 @@ func ApplyTemplateVariables(data extapimodels.SmsRequestBody) (string, error) {
 
 		default:
 			// Dynamic DLT slots (urg, args, ...) may be intentionally blank.
+			// Prefer TemplateVariables=Link for Jet Fund–style URL templates.
 			return lookupTemplateVar(variableMap, key)
 		}
 	})

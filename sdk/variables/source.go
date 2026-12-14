@@ -31,6 +31,12 @@ const (
 	TrustfinCommWhatsappMarketingOutputTable string = "dbo.TrustfinCommWhatsappMarketingOutput"
 )
 
+// Api-engine transactional SMS durable send-result tables (Marketing SQL Server pools).
+const (
+	ApiEngineWeCreditSMSOutputTable = "dbo.api_engine_wecredit_sms_output"
+	ApiEngineTrustfinSMSOutputTable = "dbo.api_engine_trustfin_sms_output"
+)
+
 const (
 	TransactionalTemplateCategory string = "1"
 	PromotionalTemplateCategory   string = "2"

@@ -10,6 +10,7 @@ var (
 	TemplateDetailsData string = "templateDetailsData"
 	ActiveVendors       string = "activeVendors"
 	RcsTemplateAppData  string = "rcsTemplateAppData"
+	VendorAccountsData  string = "vendorAccountsData"
 )
 
 func GetRankKey(subLenderId int) string {
