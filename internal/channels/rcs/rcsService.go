@@ -21,6 +21,7 @@ import (
 type SendRcsResult struct {
 	Processed            bool
 	Accepted             bool
+	Held                 bool // COMM_SEND_PAUSE hold: no vendor hit and caller must not ACK SQS
 	ResolvedVendor       string
 	ResolvedTemplate     string
 	TemplateVariables    string
@@ -95,8 +96,21 @@ func SendRcsByProcess(msg sdkModels.CommApiRequestBody) (SendRcsResult, error) {
 	}
 
 	var response extapimodels.RcsResponse
-	// Check if the vendor should be hit
-	shouldHitVendor := channelHelper.ShouldHitVendor(msg.Client, msg.Channel)
+	pause := channelHelper.SendPauseDecision(msg.Client, msg.Channel, msg.Vendor)
+	if pause.HoldQueue() {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold RCS client=%s channel=%s vendor=%s commId=%s reason=%s",
+			msg.Client, msg.Channel, msg.Vendor, msg.CommId, pause.Reason,
+		))
+		return SendRcsResult{
+			Processed:      false,
+			Held:           true,
+			ResolvedVendor: msg.Vendor,
+		}, nil
+	}
+
+	// ShouldHitVendor off drains (ACK). COMM_SEND_PAUSE skip matches that.
+	shouldHitVendor := channelHelper.ShouldHitVendorForSend(msg.Client, msg.Channel, msg.Vendor)
 	cutoff := channelHelper.EvaluateZapCashSendCutoff(msg.Client)
 	if !cutoff.Allowed() {
 		shouldHitVendor = false

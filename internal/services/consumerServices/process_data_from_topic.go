@@ -1562,6 +1562,14 @@ func handleIVR(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
 	}
 
+	if pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor); pause.HoldQueue() || pause.PausePoll {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold IVR after vendor assign client=%s vendor=%s reason=%s",
+			data.Client, data.Vendor, pause.Reason,
+		))
+		return false, false
+	}
+
 	result := ivr.SendAttempt(ctx, &data, dbMappedData)
 	if result.InactiveVendor {
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
@@ -1626,6 +1634,14 @@ func handleIVR(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 func handlePush(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redriveMaxReceiveCount int) (bool, bool) {
 	if !AssignVendor(&data) {
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
+	}
+
+	if pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor); pause.HoldQueue() || pause.PausePoll {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold PUSH after vendor assign client=%s vendor=%s reason=%s",
+			data.Client, data.Vendor, pause.Reason,
+		))
+		return false, false
 	}
 
 	asyncCore := zapCashCoreAsyncActive(data.Client, data.Channel)
@@ -2238,6 +2254,15 @@ func handleRCS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
 	}
 
+	if pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor); pause.HoldQueue() || pause.PausePoll {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold RCS after vendor assign client=%s vendor=%s reason=%s",
+			data.Client, data.Vendor, pause.Reason,
+		))
+		releaseZapCashClaimIfUnsent(data, queueURL, false)
+		return false, false
+	}
+
 	// RCS input audit belongs to the consumer path. RawCommData is unrelated;
 	// disabling that legacy source table must not disable channel-level RCS audit.
 	dbMappedData["CommId"] = data.CommId
@@ -2254,6 +2279,11 @@ func handleRCS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 	}
 
 	rcsResult, err := rcs.SendRcsByProcess(data)
+	if rcsResult.Held {
+		utils.Warn(fmt.Sprintf("COMM_SEND_PAUSE held RCS send client=%s commId=%s vendor=%s", data.Client, data.CommId, data.Vendor))
+		releaseZapCashClaimIfUnsent(data, queueURL, false)
+		return false, false
+	}
 	isMessageProcessed := rcsResult.Processed
 	if err != nil {
 		utils.Error(fmt.Errorf("[Client:%s CommId:%s] error in sending RCS: %v", data.Client, data.CommId, err))
@@ -2465,12 +2495,26 @@ func handleSMS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
 	}
 
+	if pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor); pause.HoldQueue() || pause.PausePoll {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold SMS after vendor assign client=%s vendor=%s reason=%s",
+			data.Client, data.Vendor, pause.Reason,
+		))
+		releaseZapCashClaimIfUnsent(data, queueURL, false)
+		return false, false
+	}
+
 	if marketing {
 		dbMappedData["CommId"] = data.CommId
 		database.InsertRow(data.Client, config.Configs.SdkSmsInputTable, dbMappedData)
 	}
 
 	result, err := sms.SendSmsByProcessWithContext(ctx, data)
+	if result.Held {
+		utils.Warn(fmt.Sprintf("COMM_SEND_PAUSE held SMS send client=%s commId=%s vendor=%s", data.Client, data.CommId, data.Vendor))
+		releaseZapCashClaimIfUnsent(data, queueURL, false)
+		return false, false
+	}
 
 	if err != nil {
 		utils.Error(fmt.Errorf("[Client:%s CommId:%s] error in sending SMS: %v", data.Client, data.CommId, err))
@@ -2690,6 +2734,14 @@ func handleEmail(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappe
 	var delErr error
 	if !AssignVendor(&data) {
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
+	}
+	if pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor); pause.HoldQueue() || pause.PausePoll {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold Email after vendor assign client=%s vendor=%s reason=%s",
+			data.Client, data.Vendor, pause.Reason,
+		))
+		releaseZapCashClaimIfUnsent(data, queueURL, false)
+		return false, false
 	}
 	isMessageProcessed, dbMappedData, err := email.SendEmailByProcess(data)
 	if err != nil {

@@ -31,6 +31,7 @@ type SendSmsResult struct {
 	Processed         bool
 	AckSQS            bool
 	Accepted          bool
+	Held              bool // COMM_SEND_PAUSE hold: no vendor hit and caller must not ACK SQS
 	ResolvedVendor    string
 	ResolvedTemplate  string
 	TemplateVariables string
@@ -128,7 +129,23 @@ func SendSmsByProcessWithContext(ctx context.Context, msg sdkModels.CommApiReque
 	}
 
 	var response extapimodels.SmsResponse
-	shouldHitVendor := channelHelper.ShouldHitVendor(msg.Client, msg.Channel)
+	pause := channelHelper.SendPauseDecision(msg.Client, msg.Channel, msg.Vendor)
+	if pause.HoldQueue() {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold SMS client=%s channel=%s vendor=%s commId=%s reason=%s",
+			msg.Client, msg.Channel, msg.Vendor, msg.CommId, pause.Reason,
+		))
+		return SendSmsResult{
+			Processed:      false,
+			AckSQS:         false,
+			Held:           true,
+			ResolvedVendor: msg.Vendor,
+			DBData:         map[string]interface{}{},
+		}, nil
+	}
+
+	// ShouldHitVendor off drains (ACK). COMM_SEND_PAUSE skip matches that.
+	shouldHitVendor := channelHelper.ShouldHitVendorForSend(msg.Client, msg.Channel, msg.Vendor)
 	utils.Debug(fmt.Sprintf("Channel: %s CommId: %s, Should hit vendor: %v", msg.Channel, msg.CommId, shouldHitVendor))
 
 	if !shouldHitVendor {

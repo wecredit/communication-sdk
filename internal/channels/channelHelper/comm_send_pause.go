@@ -241,7 +241,7 @@ func applyCommSendPauseVendorFlags(d *CommSendPauseDecision, client, channel, ve
 			d.PauseDrain = true
 			appendCommSendPauseReason(d, "vendors:PauseDrain")
 		}
-		return
+		// OR-merge client-specific and generic Client:"" rows (do not return early).
 	}
 }
 

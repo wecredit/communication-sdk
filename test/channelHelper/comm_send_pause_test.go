@@ -86,3 +86,50 @@ func TestCommSendPauseClientsTableFlags(t *testing.T) {
 		t.Fatalf("clients flags should hold: %+v", d)
 	}
 }
+
+func TestCommSendPauseVendorFlagsORMergeClientAndGeneric(t *testing.T) {
+	cache.InitializeCache()
+	ok := cache.GetCache().Set(cache.VendorsData, map[string]map[string]interface{}{
+		"Name:TIMES|Channel:WHATSAPP|Client:wecredit": {
+			"PauseHit":   int64(variables.Active),
+			"PauseDrain": int64(0),
+		},
+		"Name:TIMES|Channel:WHATSAPP|Client:": {
+			"PauseHit":   int64(0),
+			"PauseDrain": int64(variables.Active),
+		},
+	})
+	if !ok {
+		t.Fatal("failed to seed VendorsData")
+	}
+	cache.GetCache().Wait()
+	channelHelper.SetCommSendPauseOverlay("")
+	t.Cleanup(func() { channelHelper.SetCommSendPauseOverlay("") })
+
+	d := channelHelper.EvaluateCommSendPause("wecredit", "WHATSAPP", "TIMES")
+	if !d.HoldQueue() {
+		t.Fatalf("client PauseHit + generic PauseDrain should OR-merge to hold: %+v", d)
+	}
+}
+
+func TestShouldHitVendorForSendSkip(t *testing.T) {
+	cache.InitializeCache()
+	ok := cache.GetCache().Set(cache.ClientsData, map[string]map[string]interface{}{
+		"Name:wecredit|Channel:SMS": {
+			"ShouldHitVendor": int64(variables.Active),
+		},
+	})
+	if !ok {
+		t.Fatal("failed to seed ClientsData")
+	}
+	cache.GetCache().Wait()
+	channelHelper.SetCommSendPauseOverlay("wecredit:sms:skip")
+	t.Cleanup(func() { channelHelper.SetCommSendPauseOverlay("") })
+
+	if channelHelper.ShouldHitVendorForSend("wecredit", "SMS", "TIMES") {
+		t.Fatal("skip must make ShouldHitVendorForSend false")
+	}
+	if !channelHelper.ShouldHitVendor("wecredit", "SMS") {
+		t.Fatal("ShouldHitVendor itself stays on during skip")
+	}
+}
