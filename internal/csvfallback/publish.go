@@ -254,6 +254,22 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		return RefreshRunLock(ctx, opts.Redis, opts.JobName, opts.RunLockToken)
 	}
 
+	// Heartbeat while building a batch (RR / catalog can take longer than RunLockTTL
+	// before the first SQS flush). Without this, multi-task resume steals the lock
+	// and the job fails with "run lock lost or stolen" at lastLineNo unchanged.
+	const lockHeartbeatEvery = 25 * time.Second
+	lastLockRefresh := opts.Now()
+	maybeRefreshLock := func() error {
+		if opts.Now().Sub(lastLockRefresh) < lockHeartbeatEvery {
+			return nil
+		}
+		if err := refreshLock(); err != nil {
+			return err
+		}
+		lastLockRefresh = opts.Now()
+		return nil
+	}
+
 	flush := func() error {
 		if len(batch) == 0 && skippedInBatch == 0 {
 			return nil
@@ -312,6 +328,9 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 	}
 
 	err = StreamRows(f, afterLine, func(row Row) error {
+		if err := maybeRefreshLock(); err != nil {
+			return err
+		}
 		if row.SkipReason != "" {
 			utils.Warn(fmt.Sprintf("csvfallback skip line=%d reason=%s", row.LineNo, row.SkipReason))
 			skippedInBatch++
@@ -340,6 +359,7 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		if err := flush(); err != nil {
 			return err
 		}
+		lastLockRefresh = opts.Now()
 		if shouldPause() {
 			return errPaused
 		}
