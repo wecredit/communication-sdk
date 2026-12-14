@@ -29,4 +29,10 @@ func TestMarketingDBForClient(t *testing.T) {
 	if got := database.MarketingDBForClient(" TrustFin "); got != trustfin {
 		t.Fatalf("trimmed trustfin pool = %p, want %p", got, trustfin)
 	}
+	if got := database.MarketingDBForClient("api-engine-trustfin"); got != trustfin {
+		t.Fatalf("api-engine-trustfin pool = %p, want %p", got, trustfin)
+	}
+	if got := database.MarketingDBForClient("api-engine-wecredit"); got != marketing {
+		t.Fatalf("api-engine-wecredit pool = %p, want %p", got, marketing)
+	}
 }

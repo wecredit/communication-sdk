@@ -89,6 +89,111 @@ func TestResolvePinnacleJSONURL(t *testing.T) {
 	}
 }
 
+func TestIsPinnacleGenericURL(t *testing.T) {
+	if !pinnacleApi.IsPinnacleGenericURL("https://transapi.pinnacle.in/genericapi/JSONGenericReceiver") {
+		t.Fatal("expected generic")
+	}
+	if pinnacleApi.IsPinnacleGenericURL("https://api.pinnacle.in/index.php/sms/json") {
+		t.Fatal("console must not be generic")
+	}
+}
+
+func TestExtractTransactionIdFromGenericReqID(t *testing.T) {
+	got := pinnacleApi.ExtractTransactionId(map[string]interface{}{
+		"req_id":   "297362533830197722528000",
+		"req_time": "2026-12-11 13:38:30.197",
+		"status": map[string]interface{}{
+			"reason": "Application Accepted",
+			"code":   "200",
+			"info":   "ACCEPTED",
+		},
+	})
+	if got != "297362533830197722528000" {
+		t.Fatalf("transaction id = %q", got)
+	}
+}
+
+func TestClassifyPinnacleGenericAccepted(t *testing.T) {
+	status, msg := pinnacleApi.ClassifyPinnacleResponse(map[string]interface{}{
+		"req_id":        "297362533830197722528000",
+		"ApistatusCode": 200,
+		"status": map[string]interface{}{
+			"reason": "Application Accepted",
+			"code":   "200",
+			"info":   "ACCEPTED",
+		},
+	})
+	if status != outcome.Submitted {
+		t.Fatalf("outcome = %q msg=%s", status, msg)
+	}
+}
+
+func TestClassifyPinnacleGenericInvalidCredential(t *testing.T) {
+	status, _ := pinnacleApi.ClassifyPinnacleResponse(map[string]interface{}{
+		"req_id": "N/A",
+		"status": map[string]interface{}{
+			"reason": "Invalid Credentials ( Account Invalid )",
+			"code":   "306",
+			"info":   "REJECTED",
+		},
+	})
+	if status != outcome.FailedFinal {
+		t.Fatalf("outcome = %q", status)
+	}
+}
+
+func TestBuildPinnacleGenericJSONPayload(t *testing.T) {
+	payload, err := pinnaclepayloads.BuildGenericJSONPayload(extapimodels.SmsRequestBody{
+		Mobile:        "7014850582",
+		CommId:        "WC-API-ENGINE-TRUSTFIN-abc-123",
+		DltTemplateId: 1777179481882928570,
+	}, "test-access-key", "TRUSFN",
+		"Rs 1 lakh tak ka loan paane ka mauka. Jet Fund par apna option abhi explore karein. https://loanapply.jetfund.in/auth?partner_id=Trustfin&utm_medium=SMS&utm_campaign=7014850582_RJ TRUSTFIN",
+		"1701178357752959245")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payload["version"] != "1.0" || payload["accesskey"] != "test-access-key" {
+		t.Fatalf("payload=%#v", payload)
+	}
+	msgs, ok := payload["messages"].([]map[string]interface{})
+	if !ok || len(msgs) != 1 {
+		t.Fatalf("messages=%T %#v", payload["messages"], payload["messages"])
+	}
+	dest, _ := msgs[0]["dest"].([]string)
+	if len(dest) != 1 || dest[0] != "7014850582" {
+		t.Fatalf("dest=%v", msgs[0]["dest"])
+	}
+	if msgs[0]["header"] != "TRUSFN" || msgs[0]["type"] != "PM" {
+		t.Fatalf("header/type=%v/%v", msgs[0]["header"], msgs[0]["type"])
+	}
+	if msgs[0]["dlt_template_id"] != "1777179481882928570" || msgs[0]["dlt_entity_id"] != "1701178357752959245" {
+		t.Fatalf("dlt fields=%v %v", msgs[0]["dlt_template_id"], msgs[0]["dlt_entity_id"])
+	}
+	if msgs[0]["app_country"] != "1" || msgs[0]["country_cd"] != "91" {
+		t.Fatalf("country=%v %v", msgs[0]["app_country"], msgs[0]["country_cd"])
+	}
+	if msgs[0]["url_shortner"] != "1" || msgs[0]["urltrack"] != "1" {
+		t.Fatalf("link flags url_shortner=%v urltrack=%v", msgs[0]["url_shortner"], msgs[0]["urltrack"])
+	}
+}
+
+func TestBuildPinnacleGenericJSONPayloadOmitsLinkFlagsWithoutURL(t *testing.T) {
+	payload, err := pinnaclepayloads.BuildGenericJSONPayload(extapimodels.SmsRequestBody{
+		Mobile: "7014850582",
+	}, "test-access-key", "TRUSFN", "Plain text without a link TRUSTFIN", "1701178357752959245")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := payload["messages"].([]map[string]interface{})
+	if _, ok := msgs[0]["url_shortner"]; ok {
+		t.Fatal("url_shortner should be omitted when msg has no URL")
+	}
+	if _, ok := msgs[0]["urltrack"]; ok {
+		t.Fatal("urltrack should be omitted when msg has no URL")
+	}
+}
+
 func TestNormalizePinnacleMSISDN(t *testing.T) {
 	got, err := pinnaclepayloads.NormalizeMSISDN("7014850582")
 	if err != nil {

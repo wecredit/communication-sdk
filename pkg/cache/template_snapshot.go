@@ -47,7 +47,9 @@ func BuildTemplateSnapshot(rows []apiModels.Templatedetails) (*TemplateSnapshot,
 	sort.Slice(activeRows, func(i, j int) bool { return activeRows[i].Id < activeRows[j].Id })
 	for _, row := range activeRows {
 
-		process := strings.TrimSpace(row.Process)
+		// Process is uppercased to match consume-path ProcessName normalization
+		// (api-engine / wire may send trustfin_jetfund; lookup uses TRUSTFIN_JETFUND).
+		process := strings.ToUpper(strings.TrimSpace(row.Process))
 		client := strings.TrimSpace(row.Client)
 		channel := strings.ToUpper(strings.TrimSpace(row.Channel))
 		vendor := strings.ToUpper(strings.TrimSpace(row.Vendor))
