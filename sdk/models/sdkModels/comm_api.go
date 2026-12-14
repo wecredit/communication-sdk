@@ -56,6 +56,9 @@ type CommApiRequestBody struct {
 	// Base is the CommMarketingInput.Base value for Pinnacle SMS reports (extrares).
 	// ZapCash/legacy leave this empty; empty values omit extrares on the wire.
 	Base string `json:"base,omitempty" gorm:"-"`
+	// BatchId / UploadedBy are optional csvfallback audit metadata (omitempty keeps other producers unchanged).
+	BatchId    string `json:"batchId,omitempty" gorm:"-"`
+	UploadedBy string `json:"uploadedBy,omitempty" gorm:"-"`
 
 	// Hermis-parity marketing WhatsApp fields (optional; empty for lender paths).
 	Tag1          string `json:"tag1,omitempty" gorm:"-"`
