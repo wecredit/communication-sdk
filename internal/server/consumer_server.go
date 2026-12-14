@@ -126,6 +126,7 @@ func StartConsumer(port string) {
 	csvFallbackHandler := handlers.NewCsvWhatsappFallbackHandler()
 	csvFallback := admin.Group("/csv-whatsapp-fallback")
 	{
+		csvFallback.POST("/uploads", csvFallbackHandler.CreateUpload)
 		csvFallback.POST("/jobs", csvFallbackHandler.StartJob)
 		csvFallback.GET("/jobs", csvFallbackHandler.GetJob)
 		csvFallback.POST("/jobs/pause", csvFallbackHandler.PauseJob)

@@ -18,6 +18,8 @@ import (
 type StartRequest struct {
 	JobName string `json:"jobName"`
 	CSVPath string `json:"csvPath"`
+	S3Key   string `json:"s3Key"`
+	Bucket  string `json:"bucket"`
 	DryRun  bool   `json:"dryRun"`
 	// Resume defaults to true when nil (continue from Redis lastLineNo).
 	Resume *bool `json:"resume"`
@@ -26,6 +28,8 @@ type StartRequest struct {
 	// ReplaceUpload is set by multipart when a new CSV was just written for this jobName.
 	// When true and Redis status is DONE, resume defaults to false so the new file is published.
 	ReplaceUpload bool `json:"-"`
+	// ObjectStore optional override (tests); production uses queue.S3Client.
+	ObjectStore ObjectStore `json:"-"`
 }
 
 func (r StartRequest) resumeOrDefault() bool {
@@ -36,7 +40,7 @@ func (r StartRequest) resumeOrDefault() bool {
 }
 
 // StartJob validates inputs, acquires the run lock, and runs RunPublish in a background goroutine.
-// Returns the accepted job state (status RUNNING unless dry-run finishes sync — dry-run still async).
+// Row source priority: s3Key → multipart/local csvPath → Redis s3Key → Redis filePath.
 func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 	var state JobState
 	jobName, err := ValidateJobName(req.JobName)
@@ -44,17 +48,58 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		return state, err
 	}
 	req.JobName = jobName
-	csvPath := strings.TrimSpace(req.CSVPath)
-	if csvPath == "" {
-		existing, loadErr := LoadJobState(ctx, internalredis.RDB, req.JobName)
-		if loadErr != nil {
-			return state, loadErr
-		}
-		csvPath = strings.TrimSpace(existing.FilePath)
+
+	rdb := internalredis.RDB
+	if rdb == nil {
+		return state, fmt.Errorf("redis client not initialized")
 	}
-	resolvedPath, err := ResolveAllowedCSVPath(csvPath)
+
+	existing, err := LoadJobState(ctx, rdb, req.JobName)
 	if err != nil {
 		return state, err
+	}
+
+	s3Key := strings.TrimSpace(req.S3Key)
+	bucket := strings.TrimSpace(req.Bucket)
+	csvPath := strings.TrimSpace(req.CSVPath)
+
+	switch {
+	case s3Key != "":
+		if err := ValidateAllowedS3Key(req.JobName, s3Key); err != nil {
+			return state, err
+		}
+		if bucket == "" {
+			bucket = FallbackS3Bucket()
+		}
+		if bucket == "" {
+			return state, fmt.Errorf("CSV_WHATSAPP_FALLBACK_S3_BUCKET is required for s3Key")
+		}
+	case csvPath != "":
+		resolvedPath, resolveErr := ResolveAllowedCSVPath(csvPath)
+		if resolveErr != nil {
+			return state, resolveErr
+		}
+		csvPath = resolvedPath
+	case strings.TrimSpace(existing.S3Key) != "":
+		s3Key = strings.TrimSpace(existing.S3Key)
+		bucket = strings.TrimSpace(existing.Bucket)
+		if bucket == "" {
+			bucket = FallbackS3Bucket()
+		}
+		if err := ValidateAllowedS3Key(req.JobName, s3Key); err != nil {
+			return state, err
+		}
+		if bucket == "" {
+			return state, fmt.Errorf("CSV_WHATSAPP_FALLBACK_S3_BUCKET is required for s3Key")
+		}
+	case strings.TrimSpace(existing.FilePath) != "":
+		resolvedPath, resolveErr := ResolveAllowedCSVPath(existing.FilePath)
+		if resolveErr != nil {
+			return state, resolveErr
+		}
+		csvPath = resolvedPath
+	default:
+		return state, fmt.Errorf("s3Key or csvPath is required (or resume a job that already has one in Redis)")
 	}
 
 	client := strings.TrimSpace(req.Client)
@@ -65,23 +110,13 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		return state, fmt.Errorf("only client=wecredit is supported for csv whatsapp fallback")
 	}
 
-	rdb := internalredis.RDB
-	if rdb == nil {
-		return state, fmt.Errorf("redis client not initialized")
-	}
-
-	// Load before lock so DONE+resume can fail fast without holding the runlock.
-	existing, err := LoadJobState(ctx, rdb, req.JobName)
-	if err != nil {
-		return state, err
-	}
 	resume := req.resumeOrDefault()
 	if req.ReplaceUpload && req.Resume == nil && strings.EqualFold(existing.Status, JobStatusDone) {
 		resume = false
 	}
 	if RefuseDoneRestart(existing.Status, resume) {
 		return existing, fmt.Errorf(
-			"job %s is DONE; set resume=false to restart from line 0 (or re-upload multipart), or use a new jobName",
+			"job %s is DONE; set resume=false to restart from line 0 (or re-upload), or use a new jobName",
 			req.JobName,
 		)
 	}
@@ -104,8 +139,23 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		return state, fmt.Errorf("SQS client is not initialized")
 	}
 
+	store := req.ObjectStore
+	if store == nil && s3Key != "" {
+		if queue.S3Client == nil {
+			_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
+			return state, fmt.Errorf("s3 client not initialized")
+		}
+		store = S3ObjectStore{Client: queue.S3Client}
+	}
+
 	state = existing
-	state.FilePath = StoreableCSVPath(resolvedPath)
+	if csvPath != "" {
+		state.FilePath = StoreableCSVPath(csvPath)
+	}
+	if s3Key != "" {
+		state.S3Key = s3Key
+		state.Bucket = bucket
+	}
 	state.Status = JobStatusRunning
 	state.UpdatedOn = time.Now().Format(time.RFC3339)
 	if !resume {
@@ -114,10 +164,8 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		state.SkippedCount = 0
 		state.RunID = NewRunID()
 	} else if strings.TrimSpace(state.RunID) == "" {
-		// Upgrade older job hashes that predate runId; keep for this resume only.
 		state.RunID = NewRunID()
 	}
-	// Persist job state for dry-run too so GetJob reflects RUNNING/DONE (no SQS publish).
 	if err := SaveJobState(ctx, rdb, req.JobName, state); err != nil {
 		_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
 		return state, err
@@ -129,7 +177,9 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 	state.PauseRequested = false
 
 	opts := PublishOptions{
-		CSVPath:      resolvedPath,
+		CSVPath:      csvPath,
+		S3Bucket:     bucket,
+		S3Key:        s3Key,
 		JobName:      req.JobName,
 		QueueURL:     queueURL,
 		DryRun:       req.DryRun,
@@ -140,6 +190,7 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		Redis:        rdb,
 		RunLockToken: lockToken,
 		RunID:        state.RunID,
+		ObjectStore:  store,
 	}
 
 	go func() {
@@ -152,8 +203,8 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 			return
 		}
 		utils.Info(fmt.Sprintf(
-			"csvfallback job=%s status=%s published=%d skipped=%d lastLine=%d dryRun=%v",
-			result.JobName, result.Status, result.PublishedCount, result.SkippedCount, result.LastLineNo, req.DryRun,
+			"csvfallback job=%s status=%s published=%d skipped=%d lastLine=%d dryRun=%v s3=%v",
+			result.JobName, result.Status, result.PublishedCount, result.SkippedCount, result.LastLineNo, req.DryRun, s3Key != "",
 		))
 	}()
 

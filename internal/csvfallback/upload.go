@@ -63,6 +63,21 @@ func pathEscapesDir(dir, candidate string) bool {
 	return rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
+// resolvePathPreferEval cleans path and EvalSymlinks when possible. If the leaf
+// does not exist yet, still resolves existing parents so macOS /var → /private/var
+// matches AbsoluteUploadDir before the escape check.
+func resolvePathPreferEval(path string) string {
+	path = filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	dir, base := filepath.Dir(path), filepath.Base(path)
+	if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Join(resolvedDir, base)
+	}
+	return path
+}
+
 // ResolveAllowedCSVPath requires csvPath to resolve under UploadDir (no host-path escape).
 // Relative paths are joined under UploadDir. Absolute paths outside UploadDir are rejected.
 // Missing files return a multi-task / shared-storage hint (ephemeral /tmp is task-local).
@@ -84,7 +99,7 @@ func ResolveAllowedCSVPath(csvPath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve csvPath: %w", err)
 	}
-	abs = filepath.Clean(abs)
+	abs = resolvePathPreferEval(abs)
 	if pathEscapesDir(uploadDir, abs) {
 		return "", fmt.Errorf("csvPath must be under upload dir %s", uploadDir)
 	}

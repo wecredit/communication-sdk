@@ -7,11 +7,13 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/wecredit/communication-sdk/internal/csvfallback"
 	"github.com/wecredit/communication-sdk/internal/middleware"
 	internalredis "github.com/wecredit/communication-sdk/internal/redis"
+	"github.com/wecredit/communication-sdk/sdk/queue"
 	"github.com/wecredit/communication-sdk/sdk/variables"
 )
 
@@ -49,6 +51,8 @@ func jobStateResponse(state csvfallback.JobState, jobName string) gin.H {
 	return gin.H{
 		"jobName":        csvfallback.SanitizeJobName(jobName),
 		"filePath":       state.FilePath,
+		"s3Key":          state.S3Key,
+		"bucket":         state.Bucket,
 		"status":         state.Status,
 		"runId":          state.RunID,
 		"lastLineNo":     state.LastLineNo,
@@ -57,6 +61,46 @@ func jobStateResponse(state csvfallback.JobState, jobName string) gin.H {
 		"updatedOn":      state.UpdatedOn,
 		"pauseRequested": state.PauseRequested,
 	}
+}
+
+// CreateUpload POST /csv-whatsapp-fallback/uploads  body: { jobName }
+func (h *CsvWhatsappFallbackHandler) CreateUpload(c *gin.Context) {
+	if err := middleware.EnforceClientAccess(c, variables.WeCredit); err != nil {
+		writeCsvFallbackError(c, http.StatusForbidden, "FORBIDDEN", "access denied for this client")
+		return
+	}
+	var body struct {
+		JobName string `json:"jobName"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST_BODY", "jobName is required")
+		return
+	}
+	if queue.S3Client == nil {
+		writeCsvFallbackError(c, http.StatusServiceUnavailable, "S3_UNAVAILABLE", "s3 client not initialized")
+		return
+	}
+	result, err := csvfallback.CreatePresignedUpload(csvfallback.S3ObjectStore{Client: queue.S3Client}, body.JobName, time.Now())
+	if err != nil {
+		msg := err.Error()
+		switch {
+		case strings.Contains(msg, "required"),
+			strings.Contains(msg, "job name"),
+			strings.Contains(msg, "must contain only"):
+			writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", msg)
+		default:
+			writeCsvFallbackError(c, http.StatusInternalServerError, "PRESIGN_FAILED", msg)
+		}
+		return
+	}
+	writeCsvFallbackSuccess(c, http.StatusOK, gin.H{
+		"jobName":   result.JobName,
+		"bucket":    result.Bucket,
+		"s3Key":     result.S3Key,
+		"uploadUrl": result.UploadURL,
+		"expiresAt": result.ExpiresAt.Format(time.RFC3339),
+		"maxBytes":  result.MaxBytes,
+	}, "presigned upload url created")
 }
 
 func writeStartJobError(c *gin.Context, err error) {
@@ -71,6 +115,10 @@ func writeStartJobError(c *gin.Context, err error) {
 		strings.Contains(msg, "only client"),
 		strings.Contains(msg, "must contain only"),
 		strings.Contains(msg, "must be under upload dir"),
+		strings.Contains(msg, "must start with"),
+		strings.Contains(msg, "must be under"),
+		strings.Contains(msg, "must end with"),
+		strings.Contains(msg, "s3Key"),
 		strings.Contains(msg, "job name"):
 		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", msg)
 	default:

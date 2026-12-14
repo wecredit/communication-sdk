@@ -24,6 +24,8 @@ const (
 // JobState is the Redis hash for a CSV publish job.
 type JobState struct {
 	FilePath       string
+	S3Key          string
+	Bucket         string
 	Status         string
 	RunID          string
 	LastLineNo     int64
@@ -34,9 +36,10 @@ type JobState struct {
 }
 
 const (
-	// runLockTTL must outlive one SQS SendMessageBatch under load; publishers
+	// RunLockTTL must outlive one SQS SendMessageBatch under load; publishers
 	// refresh inside each SQS chunk as well as after Redis cursor advances.
-	runLockTTL = 2 * time.Minute
+	// Scale-in safety: after this TTL without refresh, another task may resume.
+	RunLockTTL = 2 * time.Minute
 )
 
 // RefuseDoneRestart is true when a DONE job would silently no-op under resume=true.
@@ -84,6 +87,8 @@ func LoadJobState(ctx context.Context, rdb *goredis.Client, jobName string) (Job
 		return state, nil
 	}
 	state.FilePath = vals["filePath"]
+	state.S3Key = vals["s3Key"]
+	state.Bucket = vals["bucket"]
 	state.Status = vals["status"]
 	state.RunID = vals["runId"]
 	state.UpdatedOn = vals["updatedOn"]
@@ -108,6 +113,8 @@ func SaveJobState(ctx context.Context, rdb *goredis.Client, jobName string, stat
 	pipe := rdb.TxPipeline()
 	pipe.HSet(ctx, key, map[string]interface{}{
 		"filePath":       state.FilePath,
+		"s3Key":          state.S3Key,
+		"bucket":         state.Bucket,
 		"status":         state.Status,
 		"runId":          state.RunID,
 		"lastLineNo":     strconv.FormatInt(state.LastLineNo, 10),
@@ -177,7 +184,7 @@ func TryAcquireRunLock(ctx context.Context, rdb *goredis.Client, jobName string)
 		return "", false, fmt.Errorf("redis client not initialized")
 	}
 	token = uuid.NewString()
-	ok, err = rdb.SetNX(ctx, runLockKey(jobName), token, runLockTTL).Result()
+	ok, err = rdb.SetNX(ctx, runLockKey(jobName), token, RunLockTTL).Result()
 	if err != nil {
 		return "", false, fmt.Errorf("redis setnx csvfallback runlock: %w", err)
 	}
@@ -195,7 +202,7 @@ func RefreshRunLock(ctx context.Context, rdb *goredis.Client, jobName, token str
 	if strings.TrimSpace(token) == "" {
 		return fmt.Errorf("csvfallback run lock token is required")
 	}
-	result, err := renewRunLockScript.Run(ctx, rdb, []string{runLockKey(jobName)}, token, runLockTTL.Milliseconds()).Int()
+	result, err := renewRunLockScript.Run(ctx, rdb, []string{runLockKey(jobName)}, token, RunLockTTL.Milliseconds()).Int()
 	if err != nil {
 		return fmt.Errorf("redis refresh csvfallback runlock: %w", err)
 	}

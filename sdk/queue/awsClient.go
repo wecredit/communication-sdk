@@ -6,6 +6,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/session"
+	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/aws/aws-sdk-go/service/sns"
 	"github.com/aws/aws-sdk-go/service/sqs"
 	"github.com/wecredit/communication-sdk/sdk/utils"
@@ -14,15 +15,16 @@ import (
 var (
 	SNSClient *sns.SNS
 	SQSClient *sqs.SQS
+	S3Client  *s3.S3
 	mut       sync.Mutex
 )
 
-// InitSNSClient initializes the global AWS SNS client
+// InitSNSClient initializes the global AWS SNS / SQS / S3 clients
 func InitAWSClients(region string) error {
 	mut.Lock()
 	defer mut.Unlock()
 
-	if SNSClient != nil && SQSClient != nil {
+	if SNSClient != nil && SQSClient != nil && S3Client != nil {
 		return nil // Already initialized
 	}
 
@@ -42,6 +44,10 @@ func InitAWSClients(region string) error {
 	if SQSClient == nil {
 		SQSClient = sqs.New(sess)
 		utils.Info("AWS SQS client initialized successfully")
+	}
+	if S3Client == nil {
+		S3Client = s3.New(sess)
+		utils.Info("AWS S3 client initialized successfully")
 	}
 
 	return nil

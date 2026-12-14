@@ -106,6 +106,8 @@ func TestPastWeCreditWhatsappCutoff(t *testing.T) {
 }
 
 func TestRunPublishPausesFinalPartialBatchAtCutoff(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
 	dir := t.TempDir()
 	config.Configs = models.Config{CsvWhatsappFallbackUploadDir: dir}
 

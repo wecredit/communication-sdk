@@ -146,6 +146,10 @@ type Config struct {
 	CsvWhatsappFallbackUploadDir string `envconfig:"CSV_WHATSAPP_FALLBACK_UPLOAD_DIR" default:"/tmp/csv-whatsapp-fallback"`
 	// CsvWhatsappFallbackMaxUploadBytes caps multipart upload size (default 100 MiB ≈ 4 lakh rows).
 	CsvWhatsappFallbackMaxUploadBytes string `envconfig:"CSV_WHATSAPP_FALLBACK_MAX_UPLOAD_BYTES" default:"104857600"`
+	// CsvWhatsappFallbackS3Bucket is the private bucket for WEC-135 presigned upload + stream publish.
+	CsvWhatsappFallbackS3Bucket string `envconfig:"CSV_WHATSAPP_FALLBACK_S3_BUCKET"`
+	// CsvWhatsappFallbackS3Prefix scopes keys (default csvfallback/).
+	CsvWhatsappFallbackS3Prefix string `envconfig:"CSV_WHATSAPP_FALLBACK_S3_PREFIX" default:"csvfallback/"`
 
 	SdkRcsInputTable string `envconfig:"SDK_RCS_INPUT_TABLE" default:"RcsInputAuditTable"`
 	RcsOutputTable   string `envconfig:"RCS_OUTPUT_TABLE"`

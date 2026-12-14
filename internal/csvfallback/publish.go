@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
+	"io"
 	"strings"
 	"time"
 
@@ -52,6 +52,8 @@ var istLocation = func() *time.Location {
 // PublishOptions configures the CSV → SQS publisher.
 type PublishOptions struct {
 	CSVPath      string
+	S3Bucket     string
+	S3Key        string
 	JobName      string
 	QueueURL     string
 	DryRun       bool
@@ -64,6 +66,10 @@ type PublishOptions struct {
 	Now          func() time.Time
 	RunLockToken string
 	RunID        string
+	// ObjectStore streams S3 when S3Key is set (nil → queue.S3Client wrapper at StartJob).
+	ObjectStore ObjectStore
+	// OpenCSV overrides local/S3 open (tests).
+	OpenCSV func() (io.ReadCloser, error)
 }
 
 // PublishResult summarizes one CLI run.
@@ -83,8 +89,8 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 	}
 	opts.JobName = SanitizeJobName(opts.JobName)
 	out.JobName = opts.JobName
-	if strings.TrimSpace(opts.CSVPath) == "" {
-		return out, fmt.Errorf("csv path is required")
+	if strings.TrimSpace(opts.CSVPath) == "" && strings.TrimSpace(opts.S3Key) == "" {
+		return out, fmt.Errorf("csv path or s3Key is required")
 	}
 	opts.BatchSize = ClampBatchSize(opts.BatchSize)
 	if opts.BatchDelay <= 0 {
@@ -118,7 +124,13 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		out.PublishedCount = state.PublishedCount
 		out.SkippedCount = state.SkippedCount
 		// Replacement CSV must not reuse the previous file's cursor or EventId/sticky namespace.
-		if prev := strings.TrimSpace(state.FilePath); prev != "" && !SameCSVFile(prev, opts.CSVPath) {
+		replacedLocal := strings.TrimSpace(opts.CSVPath) != "" &&
+			strings.TrimSpace(state.FilePath) != "" &&
+			!SameCSVFile(state.FilePath, opts.CSVPath)
+		replacedS3 := strings.TrimSpace(opts.S3Key) != "" &&
+			strings.TrimSpace(state.S3Key) != "" &&
+			strings.TrimSpace(state.S3Key) != strings.TrimSpace(opts.S3Key)
+		if replacedLocal || replacedS3 {
 			afterLine = 0
 			out.PublishedCount = 0
 			out.SkippedCount = 0
@@ -142,7 +154,16 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 	state.RunID = runID
 	// Seed cursor so an already-at-EOF resume cannot overwrite Redis with LastLineNo=0.
 	out.LastLineNo = afterLine
-	state.FilePath = StoreableCSVPath(opts.CSVPath)
+	if strings.TrimSpace(opts.CSVPath) != "" {
+		state.FilePath = StoreableCSVPath(opts.CSVPath)
+	}
+	if strings.TrimSpace(opts.S3Key) != "" {
+		state.S3Key = strings.TrimSpace(opts.S3Key)
+		state.Bucket = strings.TrimSpace(opts.S3Bucket)
+		if state.Bucket == "" {
+			state.Bucket = FallbackS3Bucket()
+		}
+	}
 	state.Status = JobStatusRunning
 	if opts.Redis != nil {
 		if err := SaveJobState(ctx, opts.Redis, opts.JobName, state); err != nil {
@@ -157,7 +178,14 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		return out, fmt.Errorf("SQS client is not initialized")
 	}
 
-	f, err := os.Open(opts.CSVPath)
+	openCSV := opts.OpenCSV
+	if openCSV == nil {
+		store := opts.ObjectStore
+		openCSV = func() (io.ReadCloser, error) {
+			return OpenCSVReader(store, opts.CSVPath, opts.S3Bucket, opts.S3Key)
+		}
+	}
+	f, err := openCSV()
 	if err != nil {
 		state.Status = JobStatusFailed
 		state.LastLineNo = out.LastLineNo
@@ -168,7 +196,7 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 			_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
 		}
 		out.Status = JobStatusFailed
-		return out, fmt.Errorf("open csv: %w", err)
+		return out, err
 	}
 	defer f.Close()
 
