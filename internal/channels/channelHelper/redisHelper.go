@@ -29,6 +29,16 @@ func IsMarketingCampaignRequest(data sdkModels.CommApiRequestBody) bool {
 	return strings.HasPrefix(strings.TrimSpace(data.EventId), "marketing-")
 }
 
+// IsCsvFallbackCampaignRequest is true for CSV Marketing-bypass WA (EventId csvfallback/...).
+func IsCsvFallbackCampaignRequest(data sdkModels.CommApiRequestBody) bool {
+	return strings.HasPrefix(strings.TrimSpace(data.EventId), "csvfallback/")
+}
+
+// IsCampaignDayCapRequest is true when mobile day-cap / follow-up process keys apply.
+func IsCampaignDayCapRequest(data sdkModels.CommApiRequestBody) bool {
+	return IsMarketingCampaignRequest(data) || IsCsvFallbackCampaignRequest(data)
+}
+
 // GenerateMarketingCampaignDedupKey builds the standalone Redis string key for
 // same-day marketing dedup (cleared by daily FlushAll at 1 AM IST).
 //
@@ -238,7 +248,7 @@ func GenerateRedisKey(mobile, channel string, stage float64) string {
 func GenerateRedisKeyForRequest(data sdkModels.CommApiRequestBody) string {
 	if id := strings.TrimSpace(data.EventId); id != "" {
 		channel := strings.ToLower(strings.TrimSpace(data.Channel))
-		if IsMarketingCampaignRequest(data) && channel != "" {
+		if (IsMarketingCampaignRequest(data) || IsCsvFallbackCampaignRequest(data)) && channel != "" {
 			client := strings.ToLower(strings.TrimSpace(data.Client))
 			if client == "" {
 				client = "wecredit"

@@ -74,6 +74,16 @@ func TestConsumerQueueURLs(t *testing.T) {
 	if tfClient != "trustfin" || tfChannel != "whatsapp" {
 		t.Fatalf("TrustFin WA lane = %s:%s", tfClient, tfChannel)
 	}
+
+	config.Configs.AwsWeCreditCsvWhatsappQueueUrl = "https://sqs.example/wecredit-csv-whatsapp"
+	got = services.ConsumerQueueURLs()
+	if len(got) != 10 {
+		t.Fatalf("CSV WhatsApp queue missing: %#v", got)
+	}
+	csvClient, csvChannel := services.QueuePersistenceLaneForTest("https://sqs.example/wecredit-csv-whatsapp")
+	if csvClient != "wecredit" || csvChannel != "whatsapp" {
+		t.Fatalf("CSV WA lane = %s:%s", csvClient, csvChannel)
+	}
 }
 
 func TestValidateConsumerQueueURLsRejectsZapCashLegacyCollision(t *testing.T) {
@@ -151,6 +161,28 @@ func TestQueueLaneRejectsClientTrustfinIsolation(t *testing.T) {
 	}
 	if services.QueueLaneRejectsClient("https://sqs.example/unknown", "wecredit") {
 		t.Fatal("non-lane queue must not reject by client")
+	}
+}
+
+func TestQueueLaneRejectsCsvFallbackSource(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
+
+	csvURL := "https://sqs.example/wecredit-csv-whatsapp"
+	config.Configs.AwsWeCreditCsvWhatsappQueueUrl = csvURL
+	config.Configs.AwsWeCreditWhatsappQueueUrl = "https://sqs.example/wecredit-whatsapp"
+
+	if !services.QueueLaneRejectsCsvFallbackSource(csvURL, "marketing") {
+		t.Fatal("marketing Source on CSV queue must be rejected")
+	}
+	if !services.QueueLaneRejectsCsvFallbackSource(csvURL, "") {
+		t.Fatal("blank Source on CSV queue must be rejected")
+	}
+	if services.QueueLaneRejectsCsvFallbackSource(csvURL, "csvfallback") {
+		t.Fatal("csvfallback Source on CSV queue must be accepted")
+	}
+	if services.QueueLaneRejectsCsvFallbackSource("https://sqs.example/wecredit-whatsapp", "marketing") {
+		t.Fatal("non-CSV queue must not enforce csvfallback Source")
 	}
 }
 

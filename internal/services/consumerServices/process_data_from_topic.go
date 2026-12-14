@@ -279,6 +279,8 @@ func ConsumerQueueURLs() []string {
 	// WeCredit + TrustFin WhatsApp SQS-direct staging target.
 	add(config.Configs.AwsWeCreditWhatsappQueueUrl)
 	add(config.Configs.AwsTrustfinWhatsappQueueUrl)
+	// WeCredit CSV Marketing-bypass WhatsApp lane (WEC-128).
+	add(config.Configs.AwsWeCreditCsvWhatsappQueueUrl)
 	return urls
 }
 
@@ -321,6 +323,7 @@ func ValidateConsumerQueueURLs() error {
 			{"AWS_API_ENGINE_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsApiEngineWeCreditSmsQueueUrl},
 			{"AWS_API_ENGINE_TRUSTFIN_SMS_QUEUE_URL", config.Configs.AwsApiEngineTrustfinSmsQueueUrl},
 			{"AWS_WECREDIT_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditWhatsappQueueUrl},
+			{"AWS_WECREDIT_CSV_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditCsvWhatsappQueueUrl},
 			{"AWS_TRUSTFIN_WHATSAPP_QUEUE_URL", config.Configs.AwsTrustfinWhatsappQueueUrl},
 		} {
 			other := strings.TrimSpace(collision.url)
@@ -341,6 +344,7 @@ func ValidateConsumerQueueURLs() error {
 			{"AWS_API_ENGINE_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsApiEngineWeCreditSmsQueueUrl},
 			{"AWS_API_ENGINE_TRUSTFIN_SMS_QUEUE_URL", config.Configs.AwsApiEngineTrustfinSmsQueueUrl},
 			{"AWS_WECREDIT_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditWhatsappQueueUrl},
+			{"AWS_WECREDIT_CSV_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditCsvWhatsappQueueUrl},
 			{"AWS_ZAPCASH_QUEUE_URL", config.Configs.AwsZapCashQueueUrl},
 			{"AWS_ZAPCASH_WHATSAPP_QUEUE_URL", config.Configs.AwsZapCashWhatsappQueueUrl},
 			{"AWS_ZAPCASH_RCS_QUEUE_URL", config.Configs.AwsZapCashRcsQueueUrl},
@@ -350,6 +354,31 @@ func ValidateConsumerQueueURLs() error {
 			other := strings.TrimSpace(collision.url)
 			if other != "" && other == trustfinWA {
 				return fmt.Errorf("TrustFin WhatsApp queue URL %s must differ from %s", trustfinWA, collision.envName)
+			}
+		}
+	}
+
+	csvWA := strings.TrimSpace(config.Configs.AwsWeCreditCsvWhatsappQueueUrl)
+	if csvWA != "" {
+		for _, collision := range []struct {
+			envName string
+			url     string
+		}{
+			{"AWS_QUEUE_URL", config.Configs.AwsQueueUrl},
+			{"AWS_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsWeCreditSmsQueueUrl},
+			{"AWS_API_ENGINE_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsApiEngineWeCreditSmsQueueUrl},
+			{"AWS_API_ENGINE_TRUSTFIN_SMS_QUEUE_URL", config.Configs.AwsApiEngineTrustfinSmsQueueUrl},
+			{"AWS_WECREDIT_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditWhatsappQueueUrl},
+			{"AWS_TRUSTFIN_WHATSAPP_QUEUE_URL", config.Configs.AwsTrustfinWhatsappQueueUrl},
+			{"AWS_ZAPCASH_QUEUE_URL", config.Configs.AwsZapCashQueueUrl},
+			{"AWS_ZAPCASH_WHATSAPP_QUEUE_URL", config.Configs.AwsZapCashWhatsappQueueUrl},
+			{"AWS_ZAPCASH_RCS_QUEUE_URL", config.Configs.AwsZapCashRcsQueueUrl},
+			{"AWS_ZAPCASH_IVR_QUEUE_URL", config.Configs.AwsZapCashIvrQueueUrl},
+			{"AWS_ZAPCASH_PUSH_QUEUE_URL", config.Configs.AwsZapCashPushQueueUrl},
+		} {
+			other := strings.TrimSpace(collision.url)
+			if other != "" && other == csvWA {
+				return fmt.Errorf("WeCredit CSV WhatsApp queue URL %s must differ from %s", csvWA, collision.envName)
 			}
 		}
 	}
@@ -370,6 +399,7 @@ func ValidateConsumerQueueURLs() error {
 		{"AWS_ZAPCASH_IVR_QUEUE_URL", config.Configs.AwsZapCashIvrQueueUrl},
 		{"AWS_ZAPCASH_PUSH_QUEUE_URL", config.Configs.AwsZapCashPushQueueUrl},
 		{"AWS_TRUSTFIN_WHATSAPP_QUEUE_URL", config.Configs.AwsTrustfinWhatsappQueueUrl},
+		{"AWS_WECREDIT_CSV_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditCsvWhatsappQueueUrl},
 		{"AWS_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsWeCreditSmsQueueUrl},
 		{"AWS_API_ENGINE_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsApiEngineWeCreditSmsQueueUrl},
 		{"AWS_API_ENGINE_TRUSTFIN_SMS_QUEUE_URL", config.Configs.AwsApiEngineTrustfinSmsQueueUrl},
@@ -491,8 +521,12 @@ func isMarketingWhatsappConsumerQueueURL(url, wecreditWhatsappQueueURL string) b
 	}
 
 	trustfin := strings.TrimSpace(config.Configs.AwsTrustfinWhatsappQueueUrl)
+	if trustfin != "" && strings.EqualFold(url, trustfin) {
+		return true
+	}
 
-	return trustfin != "" && strings.EqualFold(url, trustfin)
+	csvWA := strings.TrimSpace(config.Configs.AwsWeCreditCsvWhatsappQueueUrl)
+	return csvWA != "" && strings.EqualFold(url, csvWA)
 }
 
 // PrepareConsumerQueues validates queue URLs and redrive policies for WhatsApp
@@ -596,6 +630,8 @@ func ConsumerService(_ string) {
 		persistence.Wait()
 	}()
 
+	channelHelper.ApplyCommSendPause(config.Configs.CommSendPause)
+
 	queueURLs := ConsumerQueueURLs()
 	if len(queueURLs) == 0 {
 		utils.Error(fmt.Errorf("no SQS queue URLs configured (set AWS_QUEUE_URL and/or AWS_WECREDIT_SMS_QUEUE_URL and/or AWS_ZAPCASH_QUEUE_URL)"))
@@ -632,6 +668,19 @@ func pollCommunicationQueue(ctx context.Context, queueURL string, redriveMaxRece
 		lane = "unclassified"
 	}
 	for {
+		if pause := channelHelper.SendPauseDecision(admissionClient, admissionChannel, ""); pause.PausePoll {
+			utils.Warn(fmt.Sprintf(
+				"COMM_SEND_PAUSE poll stopped lane=%s reason=%s",
+				lane, pause.Reason,
+			))
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+			}
+			continue
+		}
+
 		if admissionClient != "" && marketingAsyncActive(admissionClient, admissionChannel) {
 			if err := persistence.WaitForCapacity(ctx, admissionClient, admissionChannel); err != nil {
 				return
@@ -694,6 +743,9 @@ func queuePersistenceLane(queueURL string) (string, string) {
 		return channelHelper.InventoryAPIEngineTrustfin, "sms"
 	}
 	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsWeCreditWhatsappQueueUrl) {
+		return "wecredit", "whatsapp"
+	}
+	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsWeCreditCsvWhatsappQueueUrl) {
 		return "wecredit", "whatsapp"
 	}
 	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsTrustfinWhatsappQueueUrl) {
@@ -770,6 +822,16 @@ func laneMatchesPayloadClient(laneClient, payloadClient string) bool {
 	}
 }
 
+// QueueLaneRejectsCsvFallbackSource is true when the dedicated CSV WhatsApp queue
+// receives a payload whose Source is not csvfallback (must not take marketing path).
+func QueueLaneRejectsCsvFallbackSource(queueURL, source string) bool {
+	csvURL := strings.TrimSpace(config.Configs.AwsWeCreditCsvWhatsappQueueUrl)
+	if csvURL == "" || strings.TrimSpace(queueURL) != csvURL {
+		return false
+	}
+	return !strings.EqualFold(strings.TrimSpace(source), "csvfallback")
+}
+
 // queueClientMismatchRedisAction reports whether a queue-client mismatch may
 // terminal a Redis claim for the payload client. Always false: GenerateRedisKeyForRequest
 // scopes blank Client to wecredit, so writing "queue client mismatch" would poison
@@ -801,6 +863,20 @@ func refuseQueueClientMismatch(ctx context.Context, sqsClient *sqs.SQS, queueURL
 	deleted, err := deleteMessage(ctx, sqsClient, queueURL, msg, data)
 	if !deleted {
 		utils.Error(fmt.Errorf("failed to delete queue client mismatch message: %v", err))
+	}
+	return true, deleted
+}
+
+// refuseQueueCsvFallbackSourceMismatch deletes a non-csvfallback body on the CSV WA queue
+// without marketing / SdkWhatsapp writes (lane isolation).
+func refuseQueueCsvFallbackSourceMismatch(ctx context.Context, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, data sdkModels.CommApiRequestBody) (bool, bool) {
+	utils.Error(fmt.Errorf(
+		"[Client:%s CommId:%s EventId:%s] csv whatsapp queue requires Source=csvfallback but got %q; refusing send",
+		data.Client, data.CommId, data.EventId, data.Source,
+	))
+	deleted, err := deleteMessage(ctx, sqsClient, queueURL, msg, data)
+	if !deleted {
+		utils.Error(fmt.Errorf("failed to delete csvfallback source mismatch message: %v", err))
 	}
 
 	return true, deleted
@@ -1310,6 +1386,9 @@ func processMessage(ctx context.Context, sqsClient *sqs.SQS, queueURL string, ms
 	if QueueLaneRejectsClient(queueURL, data.Client) {
 		return refuseQueueClientMismatch(ctx, sqsClient, queueURL, msg, data)
 	}
+	if QueueLaneRejectsCsvFallbackSource(queueURL, data.Source) {
+		return refuseQueueCsvFallbackSourceMismatch(ctx, sqsClient, queueURL, msg, data)
+	}
 	if QueueLaneRejectsApiEnginePayload(queueURL, data.Source, data.Channel) {
 		return refuseQueueApiEngineSourceMismatch(ctx, sqsClient, queueURL, msg, data)
 	}
@@ -1390,6 +1469,17 @@ func processMessage(ctx context.Context, sqsClient *sqs.SQS, queueURL string, ms
 	data.Channel = strings.ToUpper(strings.TrimSpace(data.Channel))
 	data.ProcessName = strings.ToUpper(strings.TrimSpace(data.ProcessName))
 	data.AzureIdempotencyKey = fmt.Sprintf("%s_%s", strings.ToLower(data.ProcessName), strings.ToLower(data.Description))
+
+	// Hold before Redis claim / vendor hit so Meta outages do not drain SQS.
+	// Vendor-scoped hold is re-checked after AssignVendor inside channel handlers.
+	if pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor); pause.PausePoll || pause.HoldQueue() {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold message client=%s channel=%s vendor=%s reason=%s",
+			data.Client, data.Channel, data.Vendor, pause.Reason,
+		))
+		msgWrapper.Visibility.Defer(channelHelper.CommSendPauseHoldDeferSeconds)
+		return false, false
+	}
 
 	dbMappedData, err := dbservices.MapIntoDbModel(data)
 	if err != nil {
@@ -1536,6 +1626,14 @@ func handleIVR(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
 	}
 
+	if pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor); pause.HoldQueue() || pause.PausePoll {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold IVR after vendor assign client=%s vendor=%s reason=%s",
+			data.Client, data.Vendor, pause.Reason,
+		))
+		return false, false
+	}
+
 	result := ivr.SendAttempt(ctx, &data, dbMappedData)
 	if result.InactiveVendor {
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
@@ -1600,6 +1698,14 @@ func handleIVR(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 func handlePush(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redriveMaxReceiveCount int) (bool, bool) {
 	if !AssignVendor(&data) {
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
+	}
+
+	if pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor); pause.HoldQueue() || pause.PausePoll {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold PUSH after vendor assign client=%s vendor=%s reason=%s",
+			data.Client, data.Vendor, pause.Reason,
+		))
+		return false, false
 	}
 
 	asyncCore := zapCashCoreAsyncActive(data.Client, data.Channel)
@@ -1762,6 +1868,9 @@ func PushAttemptDeletesSQS(result push.Result) bool {
 }
 
 func handleWhatsapp(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedData map[string]interface{}, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redriveMaxReceiveCount int) (bool, bool) {
+	if isCsvFallbackWPDispatch(data) {
+		return handleCsvFallbackWhatsapp(ctx, data, dbMappedData, sqsClient, queueURL, msg, redriveMaxReceiveCount)
+	}
 	if isMarketingWPDispatch(data) {
 		return handleMarketingWhatsapp(ctx, data, dbMappedData, sqsClient, queueURL, msg, redriveMaxReceiveCount)
 	}
@@ -1801,6 +1910,15 @@ func handleWhatsapp(ctx context.Context, data sdkModels.CommApiRequestBody, dbMa
 		}
 	}
 
+	if pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor); pause.HoldQueue() || pause.PausePoll {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold WhatsApp after vendor assign client=%s vendor=%s reason=%s",
+			data.Client, data.Vendor, pause.Reason,
+		))
+		releaseZapCashClaimIfUnsent(data, queueURL, false)
+		return false, false
+	}
+
 	// Non-marketing WhatsApp also requires the channel input audit. RawCommData
 	// is a separate legacy source table and must not control this audit write.
 	dbMappedData["CommId"] = data.CommId
@@ -1819,6 +1937,11 @@ func handleWhatsapp(ctx context.Context, data sdkModels.CommApiRequestBody, dbMa
 	var delErr error
 
 	wpResult, err := whatsapp.SendWpByProcess(data)
+	if wpResult.Held {
+		utils.Warn(fmt.Sprintf("COMM_SEND_PAUSE held WhatsApp send client=%s commId=%s vendor=%s", data.Client, data.CommId, data.Vendor))
+		releaseZapCashClaimIfUnsent(data, queueURL, false)
+		return false, false
+	}
 	isMessageProcessed := wpResult.Processed
 	dbMappedData = wpResult.DBData
 	if err != nil {
@@ -1943,6 +2066,44 @@ type MarketingWhatsappDependencies struct {
 	Delete         func(sdkModels.CommApiRequestBody) (bool, error)
 	Release        func(sdkModels.CommApiRequestBody)
 	Blank          func(sdkModels.CommApiRequestBody, *sqs.Message, int)
+}
+
+// isCsvFallbackWPDispatch is true for Source=csvfallback with a CSV line SourceRowId.
+func isCsvFallbackWPDispatch(data sdkModels.CommApiRequestBody) bool {
+	return strings.EqualFold(strings.TrimSpace(data.Source), "csvfallback") && data.SourceRowId != 0
+}
+
+// handleCsvFallbackWhatsapp sends WeCredit WA from the CSV Marketing-bypass lane.
+// ACK is gated on CsvWhatsappFallbackAudit only — no Marketing DB, no SdkWhatsappInput / WhatsappOutput.
+func handleCsvFallbackWhatsapp(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedData map[string]interface{}, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redriveMaxReceiveCount int) (bool, bool) {
+	if database.DBtechWrite == nil {
+		utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback refused: communication MySQL unavailable", data.Client, data.EventId))
+		return false, false
+	}
+
+	deps := MarketingWhatsappDependencies{
+		Claim:  claimOrSkipMarketingDispatch,
+		Assign: AssignVendor,
+		Send: func(msg sdkModels.CommApiRequestBody) (bool, map[string]interface{}, error) {
+			result, err := whatsapp.SendWpByProcess(msg)
+			return result.Processed, result.DBData, err
+		},
+		UpdateError:     channelHelper.UpdateRedisErrorMessage,
+		WriteInputAudit: nil, // deliberately skip SdkWhatsappInputTable
+		WriteOutput: func(payload sdkModels.CommApiRequestBody, output map[string]interface{}) error {
+			return database.InsertCsvWhatsappFallbackAudit(database.DBtechWrite, payload, output)
+		},
+		OutputRecorded: func(_ int64) (bool, error) {
+			return database.CsvWhatsappFallbackAuditExists(database.DBtechWrite, data.EventId)
+		},
+		Delete: func(payload sdkModels.CommApiRequestBody) (bool, error) {
+			return deleteMessage(ctx, sqsClient, queueURL, msg, payload)
+		},
+		Release: releaseMarketingDispatchClaims,
+		Blank:   recordBlankMarketingWhatsappClaim,
+	}
+
+	return HandleMarketingWhatsappWithDependencies(data, dbMappedData, msg, redriveMaxReceiveCount, deps)
 }
 
 // handleMarketingWhatsapp handles marketing WhatsApp dispatch.
@@ -2121,6 +2282,15 @@ func HandleMarketingWhatsappWithDependencies(data sdkModels.CommApiRequestBody, 
 		}, "failed to delete WhatsApp rejected for inactive vendor")
 	}
 
+	if pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor); pause.HoldQueue() || pause.PausePoll {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold marketing WhatsApp client=%s vendor=%s reason=%s",
+			data.Client, data.Vendor, pause.Reason,
+		))
+		deps.Release(data)
+		return false, false
+	}
+
 	// SMS marketing inserts SdkSmsInput before send; WA inserts SdkWhatsappInput the same way.
 	if deps.WriteInputAudit != nil {
 		if dbMappedData == nil {
@@ -2189,6 +2359,15 @@ func handleRCS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
 	}
 
+	if pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor); pause.HoldQueue() || pause.PausePoll {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold RCS after vendor assign client=%s vendor=%s reason=%s",
+			data.Client, data.Vendor, pause.Reason,
+		))
+		releaseZapCashClaimIfUnsent(data, queueURL, false)
+		return false, false
+	}
+
 	// RCS input audit belongs to the consumer path. RawCommData is unrelated;
 	// disabling that legacy source table must not disable channel-level RCS audit.
 	dbMappedData["CommId"] = data.CommId
@@ -2205,6 +2384,11 @@ func handleRCS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 	}
 
 	rcsResult, err := rcs.SendRcsByProcess(data)
+	if rcsResult.Held {
+		utils.Warn(fmt.Sprintf("COMM_SEND_PAUSE held RCS send client=%s commId=%s vendor=%s", data.Client, data.CommId, data.Vendor))
+		releaseZapCashClaimIfUnsent(data, queueURL, false)
+		return false, false
+	}
 	isMessageProcessed := rcsResult.Processed
 	if err != nil {
 		utils.Error(fmt.Errorf("[Client:%s CommId:%s] error in sending RCS: %v", data.Client, data.CommId, err))
@@ -2416,12 +2600,26 @@ func handleSMS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
 	}
 
+	if pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor); pause.HoldQueue() || pause.PausePoll {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold SMS after vendor assign client=%s vendor=%s reason=%s",
+			data.Client, data.Vendor, pause.Reason,
+		))
+		releaseZapCashClaimIfUnsent(data, queueURL, false)
+		return false, false
+	}
+
 	if marketing {
 		dbMappedData["CommId"] = data.CommId
 		database.InsertRow(data.Client, config.Configs.SdkSmsInputTable, dbMappedData)
 	}
 
 	result, err := sms.SendSmsByProcessWithContext(ctx, data)
+	if result.Held {
+		utils.Warn(fmt.Sprintf("COMM_SEND_PAUSE held SMS send client=%s commId=%s vendor=%s", data.Client, data.CommId, data.Vendor))
+		releaseZapCashClaimIfUnsent(data, queueURL, false)
+		return false, false
+	}
 
 	if err != nil {
 		utils.Error(fmt.Errorf("[Client:%s CommId:%s] error in sending SMS: %v", data.Client, data.CommId, err))
@@ -2641,6 +2839,14 @@ func handleEmail(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappe
 	var delErr error
 	if !AssignVendor(&data) {
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
+	}
+	if pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor); pause.HoldQueue() || pause.PausePoll {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold Email after vendor assign client=%s vendor=%s reason=%s",
+			data.Client, data.Vendor, pause.Reason,
+		))
+		releaseZapCashClaimIfUnsent(data, queueURL, false)
+		return false, false
 	}
 	isMessageProcessed, dbMappedData, err := email.SendEmailByProcess(data)
 	if err != nil {
@@ -3344,7 +3550,7 @@ func claimOrSkipMarketingDispatch(data sdkModels.CommApiRequestBody) (skipSend, 
 			return false, false, "", "", setErr
 		}
 	}
-	if !channelHelper.IsMarketingCampaignRequest(data) {
+	if !channelHelper.IsCampaignDayCapRequest(data) {
 		return false, false, "", "", nil
 	}
 
@@ -3388,7 +3594,7 @@ func releaseMarketingDispatchClaims(data sdkModels.CommApiRequestBody) {
 		channelHelper.ReleaseFlaggedWeCreditWhatsapp(redis.RDB, data)
 		return
 	}
-	if channelHelper.IsMarketingCampaignRequest(data) {
+	if channelHelper.IsCampaignDayCapRequest(data) {
 		_ = redis.ReleaseMarketingCampaignDedupKey(redis.RDB, channelHelper.GenerateMarketingCampaignDedupKey(data))
 	}
 }

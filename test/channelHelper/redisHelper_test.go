@@ -150,6 +150,25 @@ func TestIsMarketingCampaignRequest(t *testing.T) {
 	}
 }
 
+func TestIsCsvFallbackCampaignRequestAndScopedKey(t *testing.T) {
+	data := sdkModels.CommApiRequestBody{
+		EventId: "csvfallback/job-a/9",
+		Client:  "wecredit",
+		Channel: "WHATSAPP",
+	}
+	if !channelHelper.IsCsvFallbackCampaignRequest(data) {
+		t.Fatal("expected csvfallback/ prefix")
+	}
+	if !channelHelper.IsCampaignDayCapRequest(data) {
+		t.Fatal("csvfallback must participate in day-cap")
+	}
+	got := channelHelper.GenerateRedisKeyForRequest(data)
+	want := "csvfallback/job-a/9_wecredit_whatsapp"
+	if got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
 func TestGenerateMarketingCampaignDedupKey(t *testing.T) {
 	base := sdkModels.CommApiRequestBody{
 		Mobile:      "7014850582",

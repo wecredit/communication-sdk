@@ -95,7 +95,16 @@ func SendAttempt(ctx context.Context, data *sdkModels.CommApiRequestBody, inputA
 		return finishNotSent(*data, inputAudit, templateName, reject)
 	}
 
-	if !channelHelper.ShouldHitVendor(data.Client, data.Channel) {
+	pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor)
+	if pause.HoldQueue() {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold IVR client=%s channel=%s vendor=%s commId=%s reason=%s",
+			data.Client, data.Channel, data.Vendor, data.CommId, pause.Reason,
+		))
+		return AttemptResult{DeleteMessage: false}
+	}
+
+	if !channelHelper.ShouldHitVendorForSend(data.Client, data.Channel, data.Vendor) {
 		return finishNotSent(*data, inputAudit, templateName, "should_hit_vendor_off")
 	}
 

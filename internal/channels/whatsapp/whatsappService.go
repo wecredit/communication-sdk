@@ -36,6 +36,7 @@ var paymentLinkStages = map[int]bool{
 type SendWhatsappResult struct {
 	Processed         bool
 	Accepted          bool
+	Held              bool // COMM_SEND_PAUSE hold: no vendor hit and caller must not ACK SQS
 	ResolvedVendor    string
 	ResolvedTemplate  string
 	TemplateVariables string
@@ -94,8 +95,22 @@ func SendWpByProcess(msg sdkModels.CommApiRequestBody) (SendWhatsappResult, erro
 
 	var response extapimodels.WhatsappResponse
 
-	// Check if the vendor should be hit
-	shouldHitVendor := channelHelper.ShouldHitVendor(msg.Client, msg.Channel)
+	pause := channelHelper.SendPauseDecision(msg.Client, msg.Channel, msg.Vendor)
+	if pause.HoldQueue() {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold WhatsApp client=%s channel=%s vendor=%s commId=%s reason=%s",
+			msg.Client, msg.Channel, msg.Vendor, msg.CommId, pause.Reason,
+		))
+		return SendWhatsappResult{
+			Processed:      false,
+			Held:           true,
+			ResolvedVendor: msg.Vendor,
+			DBData:         map[string]interface{}{},
+		}, nil
+	}
+
+	// ShouldHitVendor off drains (ACK). COMM_SEND_PAUSE skip (PauseHit without PauseDrain) matches that.
+	shouldHitVendor := channelHelper.ShouldHitVendorForSend(msg.Client, msg.Channel, msg.Vendor)
 	utils.Debug(fmt.Sprintf("Channel: %s CommId: %s, Should hit vendor: %v", msg.Channel, msg.CommId, shouldHitVendor))
 
 	cutoff := channelHelper.EvaluateZapCashSendCutoff(msg.Client)
