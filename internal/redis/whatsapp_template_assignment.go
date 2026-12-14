@@ -155,7 +155,8 @@ func whatsappAssignmentVendorMatches(assignedVendor, inputVendor string) bool {
 }
 
 // whatsappStickyMatchesInputs rejects a sticky hit when non-blank inputs no longer match
-// the cached tuple (reused sticky id after template/AppId/link change).
+// the cached tuple, or when that tuple is no longer in the active catalog (deactivated
+// mid-run / reused sticky id after template/AppId/link change).
 func whatsappStickyMatchesInputs(
 	existing *WhatsappTemplateAssignment,
 	inputTemplateName, inputAppId, inputLink string,
@@ -172,9 +173,6 @@ func whatsappStickyMatchesInputs(
 		!strings.EqualFold(strings.TrimSpace(existing.AppId), inputAppId) {
 		return false
 	}
-	if inputLink == "" {
-		return true
-	}
 	for _, row := range catalog {
 		if !strings.EqualFold(strings.TrimSpace(row.TemplateName), strings.TrimSpace(existing.TemplateName)) {
 			continue
@@ -185,7 +183,7 @@ func whatsappStickyMatchesInputs(
 		if !strings.EqualFold(strings.TrimSpace(row.Vendor), strings.TrimSpace(existing.Vendor)) {
 			continue
 		}
-		if strings.TrimSpace(row.Link) == inputLink {
+		if inputLink == "" || strings.TrimSpace(row.Link) == inputLink {
 			return true
 		}
 	}
@@ -332,9 +330,10 @@ func distinctCatalogAppIds(catalog []WhatsappTemplateCatalogEntry) []string {
 // match (after trim) and scopes Redis counters under :link:{fingerprint}.
 //
 // Sticky correctness: one assignment key stores the final {TemplateName,Vendor,AppId}
-// tuple. On a vendor-matching GET hit that still matches non-blank inputs (and link when
-// set), return immediately — never re-INCR either rotation step. Input changes on the
-// same sticky id ignore the stale cache and re-resolve.
+// tuple. On a vendor-matching GET hit that still matches non-blank inputs, the active
+// catalog, and link when set, return immediately — never re-INCR either rotation step.
+// Input changes or catalog deactivation on the same sticky id ignore the stale cache
+// and re-resolve.
 //
 // Fairness (neither blank): equal across AppIds, then equal within AppId — not flat
 // across every template. Nested TemplateName pick reuses counter family

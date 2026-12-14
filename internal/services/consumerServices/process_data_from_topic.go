@@ -366,6 +366,8 @@ func ValidateConsumerQueueURLs() error {
 		}{
 			{"AWS_QUEUE_URL", config.Configs.AwsQueueUrl},
 			{"AWS_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsWeCreditSmsQueueUrl},
+			{"AWS_API_ENGINE_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsApiEngineWeCreditSmsQueueUrl},
+			{"AWS_API_ENGINE_TRUSTFIN_SMS_QUEUE_URL", config.Configs.AwsApiEngineTrustfinSmsQueueUrl},
 			{"AWS_WECREDIT_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditWhatsappQueueUrl},
 			{"AWS_TRUSTFIN_WHATSAPP_QUEUE_URL", config.Configs.AwsTrustfinWhatsappQueueUrl},
 			{"AWS_ZAPCASH_QUEUE_URL", config.Configs.AwsZapCashQueueUrl},
@@ -397,6 +399,7 @@ func ValidateConsumerQueueURLs() error {
 		{"AWS_ZAPCASH_IVR_QUEUE_URL", config.Configs.AwsZapCashIvrQueueUrl},
 		{"AWS_ZAPCASH_PUSH_QUEUE_URL", config.Configs.AwsZapCashPushQueueUrl},
 		{"AWS_TRUSTFIN_WHATSAPP_QUEUE_URL", config.Configs.AwsTrustfinWhatsappQueueUrl},
+		{"AWS_WECREDIT_CSV_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditCsvWhatsappQueueUrl},
 		{"AWS_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsWeCreditSmsQueueUrl},
 		{"AWS_API_ENGINE_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsApiEngineWeCreditSmsQueueUrl},
 		{"AWS_API_ENGINE_TRUSTFIN_SMS_QUEUE_URL", config.Configs.AwsApiEngineTrustfinSmsQueueUrl},

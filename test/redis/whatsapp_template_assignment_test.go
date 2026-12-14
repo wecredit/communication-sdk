@@ -120,3 +120,38 @@ func TestResolveWhatsappTemplateIdentityIgnoresStaleStickyOnInputChange(t *testi
 		t.Fatalf("stale sticky reused: got %+v", second)
 	}
 }
+
+func TestResolveWhatsappTemplateIdentityIgnoresStickyWhenCatalogDropsTemplate(t *testing.T) {
+	store := newMemoryWhatsappTemplateKV()
+	restore := redis.SetWhatsappTemplateKVForTest(store)
+	defer restore()
+
+	catalog := []redis.WhatsappTemplateCatalogEntry{
+		{TemplateName: "t1", Vendor: "SINCH", AppId: "a1"},
+		{TemplateName: "t2", Vendor: "SINCH", AppId: "a1"},
+	}
+	ctx := context.Background()
+	first, err := redis.ResolveWhatsappTemplateIdentity(ctx, "wecredit", "demo", "csvfallback", "row-2", "", "a1", "SINCH", "", catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Deactivate the sticky template; blank link must still reject stale cache.
+	activeOnly := []redis.WhatsappTemplateCatalogEntry{
+		{TemplateName: "t2", Vendor: "SINCH", AppId: "a1"},
+	}
+	if first.TemplateName == "t2" {
+		activeOnly = []redis.WhatsappTemplateCatalogEntry{
+			{TemplateName: "t1", Vendor: "SINCH", AppId: "a1"},
+		}
+	}
+	second, err := redis.ResolveWhatsappTemplateIdentity(ctx, "wecredit", "demo", "csvfallback", "row-2", "", "a1", "SINCH", "", activeOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.TemplateName == first.TemplateName {
+		t.Fatalf("deactivated sticky reused: first=%+v second=%+v", first, second)
+	}
+	if second.TemplateName != activeOnly[0].TemplateName {
+		t.Fatalf("expected re-resolve to remaining template, got %+v", second)
+	}
+}

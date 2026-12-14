@@ -36,6 +36,8 @@ var requiredHeaders = []string{"Process", "Phone"}
 // lineNo is 1-based among data rows (header is not counted).
 func StreamRows(r io.Reader, afterLineNo int64, visit func(Row) error) error {
 	cr := csv.NewReader(r)
+	// Allow missing trailing optional columns; col() already treats absent fields as "".
+	cr.FieldsPerRecord = -1
 	cr.ReuseRecord = true
 	cr.TrimLeadingSpace = true
 

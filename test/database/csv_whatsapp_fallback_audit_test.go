@@ -8,6 +8,9 @@ import (
 )
 
 func TestCsvWhatsappFallbackAuditTableDefault(t *testing.T) {
+	prev := database.CsvWhatsappFallbackAuditTable()
+	defer database.SetCsvWhatsappFallbackAuditTableName(prev)
+
 	database.SetCsvWhatsappFallbackAuditTableName("")
 	if got := database.CsvWhatsappFallbackAuditTable(); got != "CsvWhatsappFallbackAudit" {
 		t.Fatalf("got %q", got)

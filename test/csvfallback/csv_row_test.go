@@ -118,3 +118,23 @@ func TestStreamRowsResumeAfterLine(t *testing.T) {
 		t.Fatalf("seen=%v", seen)
 	}
 }
+
+func TestStreamRowsAcceptsMissingTrailingOptionalFields(t *testing.T) {
+	// Header has optional columns; data row omits trailing fields (Excel/CSV common).
+	raw := "Process,Phone,Vendor,TemplateName,AppId,Link\n" +
+		"demo,9876543210,SINCH\n"
+	var rows []csvfallback.Row
+	err := csvfallback.StreamRows(strings.NewReader(raw), 0, func(row csvfallback.Row) error {
+		rows = append(rows, row)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].SkipReason != "" || rows[0].Phone != "9876543210" {
+		t.Fatalf("rows=%+v", rows)
+	}
+	if rows[0].Vendor != "SINCH" || rows[0].TemplateName != "" || rows[0].AppId != "" || rows[0].Link != "" {
+		t.Fatalf("optional fields should be empty: %+v", rows[0])
+	}
+}
