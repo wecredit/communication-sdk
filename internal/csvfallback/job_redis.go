@@ -37,7 +37,8 @@ type JobState struct {
 
 const (
 	// RunLockTTL must outlive one SQS SendMessageBatch under load; publishers
-	// refresh inside each SQS chunk as well as after Redis cursor advances.
+	// refresh inside each SQS chunk, after Redis cursor advances, and on a
+	// heartbeat while building RR-heavy batches (see publish.go).
 	// Scale-in safety: after this TTL without refresh, another task may resume.
 	RunLockTTL = 2 * time.Minute
 )
