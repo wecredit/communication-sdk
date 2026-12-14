@@ -30,9 +30,10 @@ func TestAppConfigOverlayAppliesOnlyFrequentlyChangedSettings(t *testing.T) {
 		"COMM_ASYNC_WRITE_CHANNELS":          "wecredit:sms",
 		"COMM_WRITE_STREAM_BUDGET_OVERRIDES": "wecredit:sms:100000",
 		"COMM_WRITE_WORKER_OVERRIDES":        "wecredit:sms:2",
+		"COMM_SEND_PAUSE":                    "wecredit:whatsapp:poll",
 	})
 
-	if candidate.ProviderRPSOverrides != "times:wecredit:sms:110" || candidate.ConsumerClientWorkerOverrides != "wecredit:20" || candidate.ConsumerChannelWorkerOverrides != "wecredit:sms:30" || candidate.LogLevel != "debug" || candidate.CommAsyncWriteChannels != "wecredit:sms" || candidate.CommWriteStreamBudgetOverrides != "wecredit:sms:100000" || candidate.CommWriteWorkerOverrides != "wecredit:sms:2" {
+	if candidate.ProviderRPSOverrides != "times:wecredit:sms:110" || candidate.ConsumerClientWorkerOverrides != "wecredit:20" || candidate.ConsumerChannelWorkerOverrides != "wecredit:sms:30" || candidate.LogLevel != "debug" || candidate.CommAsyncWriteChannels != "wecredit:sms" || candidate.CommWriteStreamBudgetOverrides != "wecredit:sms:100000" || candidate.CommWriteWorkerOverrides != "wecredit:sms:2" || candidate.CommSendPause != "wecredit:whatsapp:poll" {
 		t.Fatalf("AppConfig overlay did not apply settings: %+v", candidate)
 	}
 	if candidate.ProviderRPSTaskSlots != "2" || candidate.ConsumerDefaultClientWorkers != "5" || candidate.ConsumerClientBufferSize != "200" || candidate.SMSWorkers != "" || candidate.WhatsAppWorkers != "" || candidate.GoMaxProcs != "1" {

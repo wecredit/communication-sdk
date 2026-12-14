@@ -596,6 +596,8 @@ func ConsumerService(_ string) {
 		persistence.Wait()
 	}()
 
+	channelHelper.ApplyCommSendPause(config.Configs.CommSendPause)
+
 	queueURLs := ConsumerQueueURLs()
 	if len(queueURLs) == 0 {
 		utils.Error(fmt.Errorf("no SQS queue URLs configured (set AWS_QUEUE_URL and/or AWS_WECREDIT_SMS_QUEUE_URL and/or AWS_ZAPCASH_QUEUE_URL)"))
@@ -632,6 +634,19 @@ func pollCommunicationQueue(ctx context.Context, queueURL string, redriveMaxRece
 		lane = "unclassified"
 	}
 	for {
+		if pause := channelHelper.SendPauseDecision(admissionClient, admissionChannel, ""); pause.PausePoll {
+			utils.Warn(fmt.Sprintf(
+				"COMM_SEND_PAUSE poll stopped lane=%s reason=%s",
+				lane, pause.Reason,
+			))
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+			}
+			continue
+		}
+
 		if admissionClient != "" && marketingAsyncActive(admissionClient, admissionChannel) {
 			if err := persistence.WaitForCapacity(ctx, admissionClient, admissionChannel); err != nil {
 				return
@@ -1391,6 +1406,17 @@ func processMessage(ctx context.Context, sqsClient *sqs.SQS, queueURL string, ms
 	data.ProcessName = strings.ToUpper(strings.TrimSpace(data.ProcessName))
 	data.AzureIdempotencyKey = fmt.Sprintf("%s_%s", strings.ToLower(data.ProcessName), strings.ToLower(data.Description))
 
+	// Hold before Redis claim / vendor hit so Meta outages do not drain SQS.
+	// Vendor-scoped hold is re-checked after AssignVendor inside channel handlers.
+	if pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor); pause.PausePoll || pause.HoldQueue() {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold message client=%s channel=%s vendor=%s reason=%s",
+			data.Client, data.Channel, data.Vendor, pause.Reason,
+		))
+		msgWrapper.Visibility.Defer(channelHelper.CommSendPauseHoldDeferSeconds)
+		return false, false
+	}
+
 	dbMappedData, err := dbservices.MapIntoDbModel(data)
 	if err != nil {
 		utils.Error(fmt.Errorf("error in mapping data into dbModel: %v", err))
@@ -1801,6 +1827,15 @@ func handleWhatsapp(ctx context.Context, data sdkModels.CommApiRequestBody, dbMa
 		}
 	}
 
+	if pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor); pause.HoldQueue() || pause.PausePoll {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold WhatsApp after vendor assign client=%s vendor=%s reason=%s",
+			data.Client, data.Vendor, pause.Reason,
+		))
+		releaseZapCashClaimIfUnsent(data, queueURL, false)
+		return false, false
+	}
+
 	// Non-marketing WhatsApp also requires the channel input audit. RawCommData
 	// is a separate legacy source table and must not control this audit write.
 	dbMappedData["CommId"] = data.CommId
@@ -1819,6 +1854,11 @@ func handleWhatsapp(ctx context.Context, data sdkModels.CommApiRequestBody, dbMa
 	var delErr error
 
 	wpResult, err := whatsapp.SendWpByProcess(data)
+	if wpResult.Held {
+		utils.Warn(fmt.Sprintf("COMM_SEND_PAUSE held WhatsApp send client=%s commId=%s vendor=%s", data.Client, data.CommId, data.Vendor))
+		releaseZapCashClaimIfUnsent(data, queueURL, false)
+		return false, false
+	}
 	isMessageProcessed := wpResult.Processed
 	dbMappedData = wpResult.DBData
 	if err != nil {
@@ -2119,6 +2159,15 @@ func HandleMarketingWhatsappWithDependencies(data sdkModels.CommApiRequestBody, 
 			"IsSent":          false,
 			"ResponseMessage": inactiveVendorError,
 		}, "failed to delete WhatsApp rejected for inactive vendor")
+	}
+
+	if pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor); pause.HoldQueue() || pause.PausePoll {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold marketing WhatsApp client=%s vendor=%s reason=%s",
+			data.Client, data.Vendor, pause.Reason,
+		))
+		deps.Release(data)
+		return false, false
 	}
 
 	// SMS marketing inserts SdkSmsInput before send; WA inserts SdkWhatsappInput the same way.
