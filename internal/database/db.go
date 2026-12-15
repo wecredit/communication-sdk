@@ -48,6 +48,10 @@ func GetDSN(user, password, server, port, database string) string {
 	return fmt.Sprintf("sqlserver://%s:%s@%s:%s?database=%s", user, password, server, port, database)
 }
 
+func getAnalyticsDSN(user, password, server, port, database string) string {
+	return fmt.Sprintf("%s&app+name=communication-sdk", GetDSN(user, password, server, port, database))
+}
+
 func GetMySQLDSN(username, password, server, database string) string {
 	return fmt.Sprintf("%s:%s@tcp(%s)/%s?charset=utf8mb4&parseTime=True&loc=Local",
 		username, password, server, database)
@@ -60,7 +64,7 @@ func connectAnalyticsDB(config models.Config) error {
 		return nil
 	}
 
-	dsn := GetDSN(
+	dsn := getAnalyticsDSN(
 		config.DbUserAnalytical,
 		config.DbPasswordAnalytical,
 		config.DbServerAnalytical,
