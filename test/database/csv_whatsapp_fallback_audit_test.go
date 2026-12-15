@@ -1,6 +1,8 @@
 package database_test
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/wecredit/communication-sdk/internal/database"
@@ -27,5 +29,21 @@ func TestInsertCsvWhatsappFallbackAuditRequiresDB(t *testing.T) {
 	}, map[string]interface{}{"IsSent": true})
 	if err == nil {
 		t.Fatal("expected error when db nil")
+	}
+}
+
+func TestIsMySQLTooManyConnections(t *testing.T) {
+	if database.IsMySQLTooManyConnections(nil) {
+		t.Fatal("nil")
+	}
+	if database.IsMySQLTooManyConnections(errors.New("other")) {
+		t.Fatal("other")
+	}
+	if !database.IsMySQLTooManyConnections(errors.New("Error 1040: Too many connections")) {
+		t.Fatal("1040 text")
+	}
+	wrapped := fmt.Errorf("audit insert: %w", errors.New("Error 1040: Too many connections"))
+	if !database.IsMySQLTooManyConnections(wrapped) {
+		t.Fatal("1040 wrapped text")
 	}
 }

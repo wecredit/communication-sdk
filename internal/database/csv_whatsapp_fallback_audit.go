@@ -3,6 +3,7 @@ package database
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
 	"gorm.io/gorm"
@@ -48,8 +49,35 @@ func CsvWhatsappFallbackAuditExists(db *gorm.DB, eventID string) (bool, error) {
 	return count > 0, nil
 }
 
+// IsMySQLTooManyConnections reports MySQL 1040 from driver or wrapped text.
+// Text match only — avoids a direct go-sql-driver/mysql import in this package.
+func IsMySQLTooManyConnections(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "error 1040") || strings.Contains(msg, "too many connections")
+}
+
+func isMySQLTransientConn(err error) bool {
+	if IsMySQLTooManyConnections(err) {
+		return true
+	}
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "error 2006") ||
+		strings.Contains(msg, "error 2013") ||
+		strings.Contains(msg, "invalid connection")
+}
+
+const csvFallbackAuditInsertAttempts = 3
+
 // InsertCsvWhatsappFallbackAudit inserts one terminal audit row (ACK gate for csvfallback).
 // Duplicate EventId is treated as success (idempotent redelivery).
+// MySQL 1040 / transient connection errors retry briefly so a multi-lakh drain
+// does not immediately hold-ACK every message under pool pressure.
 func InsertCsvWhatsappFallbackAudit(db *gorm.DB, data sdkModels.CommApiRequestBody, output map[string]interface{}) error {
 	if db == nil {
 		return fmt.Errorf("communication database unavailable for csvfallback audit")
@@ -104,14 +132,21 @@ func InsertCsvWhatsappFallbackAudit(db *gorm.DB, data sdkModels.CommApiRequestBo
 		}
 	}
 
-	err := InsertData(CsvWhatsappFallbackAuditTable(), db, row)
-	if err == nil {
-		return nil
+	var last error
+	for attempt := 1; attempt <= csvFallbackAuditInsertAttempts; attempt++ {
+		last = InsertData(CsvWhatsappFallbackAuditTable(), db, row)
+		if last == nil {
+			return nil
+		}
+		if strings.Contains(strings.ToLower(last.Error()), "duplicate") {
+			return nil
+		}
+		if !isMySQLTransientConn(last) || attempt == csvFallbackAuditInsertAttempts {
+			return last
+		}
+		time.Sleep(time.Duration(50*attempt) * time.Millisecond)
 	}
-	if strings.Contains(strings.ToLower(err.Error()), "duplicate") {
-		return nil
-	}
-	return err
+	return last
 }
 
 // csvFallbackJobLine prefers SourceRowId for LineNo; JobName comes from EventId when shaped

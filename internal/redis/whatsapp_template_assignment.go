@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -239,12 +240,47 @@ func setWhatsappTemplateAssignment(
 	return nil
 }
 
-func pickCatalogIndex(ctx context.Context, counterKey string, count int) (int, error) {
-	counter, err := whatsappTemplateStore.Incr(ctx, counterKey)
+// whatsappCounterIncr advances a named RR counter (Redis or process-local).
+type whatsappCounterIncr func(ctx context.Context, key string) (int64, error)
+
+func redisWhatsappCounterIncr(ctx context.Context, key string) (int64, error) {
+	counter, err := whatsappTemplateStore.Incr(ctx, key)
 	if err != nil {
 		return 0, fmt.Errorf("redis incr whatsapp template counter: %w", err)
 	}
+	return counter, nil
+}
+
+func pickCatalogIndex(ctx context.Context, incr whatsappCounterIncr, counterKey string, count int) (int, error) {
+	if incr == nil {
+		incr = redisWhatsappCounterIncr
+	}
+	counter, err := incr(ctx, counterKey)
+	if err != nil {
+		return 0, err
+	}
 	return WhatsappTemplateRoundRobinIndex(counter, count)
+}
+
+// LocalWhatsappTemplateCounters is process-local RR state for csvfallback publish.
+// It mirrors Redis counter key families without sticky GET/SET or network RTT.
+type LocalWhatsappTemplateCounters struct {
+	mu       sync.Mutex
+	counters map[string]int64
+}
+
+// Incr advances key by 1 and returns the new 1-based value (same as Redis INCR).
+func (c *LocalWhatsappTemplateCounters) Incr(_ context.Context, key string) (int64, error) {
+	if c == nil {
+		return 0, fmt.Errorf("local whatsapp template counters is nil")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.counters == nil {
+		c.counters = map[string]int64{}
+	}
+	c.counters[key]++
+	return c.counters[key], nil
 }
 
 func filterCatalogByVendor(catalog []WhatsappTemplateCatalogEntry, vendor string) []WhatsappTemplateCatalogEntry {
@@ -344,9 +380,6 @@ func ResolveWhatsappTemplateIdentity(
 	inputTemplateName, inputAppId, inputVendor, inputLink string,
 	catalog []WhatsappTemplateCatalogEntry,
 ) (*WhatsappTemplateAssignment, error) {
-	if len(catalog) == 0 {
-		return nil, fmt.Errorf("no active whatsapp templates for process %s", process)
-	}
 	if strings.TrimSpace(stickyID) == "" {
 		return nil, fmt.Errorf("whatsapp template sticky id is required")
 	}
@@ -363,6 +396,54 @@ func ResolveWhatsappTemplateIdentity(
 		return existing, nil
 	}
 
+	assigned, err := resolveWhatsappTemplateIdentityFresh(
+		ctx, client, process, inputTemplateName, inputAppId, inputVendor, inputLink, catalog, redisWhatsappCounterIncr,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if err := setWhatsappTemplateAssignment(ctx, client, process, source, stickyID, assigned); err != nil {
+		return nil, err
+	}
+	return assigned, nil
+}
+
+// ResolveWhatsappTemplateIdentityLocal resolves blank TemplateName/AppId using the same
+// fairness rules as Redis RR, but with process-local counters and no sticky keys.
+// Used by csvfallback publish: EventId already includes job/runId/line, and the SQS
+// payload trusts the resolved identity (TrustPayloadWhatsappIdentity).
+func ResolveWhatsappTemplateIdentityLocal(
+	ctx context.Context,
+	client, process string,
+	inputTemplateName, inputAppId, inputVendor, inputLink string,
+	catalog []WhatsappTemplateCatalogEntry,
+	counters *LocalWhatsappTemplateCounters,
+) (*WhatsappTemplateAssignment, error) {
+	if counters == nil {
+		return nil, fmt.Errorf("local whatsapp template counters is required")
+	}
+	return resolveWhatsappTemplateIdentityFresh(
+		ctx, client, process,
+		strings.TrimSpace(inputTemplateName),
+		strings.TrimSpace(inputAppId),
+		strings.TrimSpace(inputVendor),
+		strings.TrimSpace(inputLink),
+		catalog,
+		counters.Incr,
+	)
+}
+
+func resolveWhatsappTemplateIdentityFresh(
+	ctx context.Context,
+	client, process string,
+	inputTemplateName, inputAppId, inputVendor, inputLink string,
+	catalog []WhatsappTemplateCatalogEntry,
+	incr whatsappCounterIncr,
+) (*WhatsappTemplateAssignment, error) {
+	if len(catalog) == 0 {
+		return nil, fmt.Errorf("no active whatsapp templates for process %s", process)
+	}
+
 	catalog = filterCatalogByVendor(catalog, inputVendor)
 	if len(catalog) == 0 {
 		return nil, fmt.Errorf("no active whatsapp templates for process %s vendor %s", process, inputVendor)
@@ -373,7 +454,6 @@ func ResolveWhatsappTemplateIdentity(
 		if inputLink == "" {
 			return nil, fmt.Errorf("no active whatsapp templates for process %s vendor %s", process, inputVendor)
 		}
-
 		return nil, fmt.Errorf("no active whatsapp templates for process %s vendor %s link %s", process, inputVendor, inputLink)
 	}
 
@@ -383,14 +463,13 @@ func ResolveWhatsappTemplateIdentity(
 
 	var assigned *WhatsappTemplateAssignment
 	var err error
-
 	switch {
 	case templateName == "" && appID == "":
-		assigned, err = resolveNeitherBlank(ctx, client, process, inputVendor, linkFP, catalog)
+		assigned, err = resolveNeitherBlank(ctx, client, process, inputVendor, linkFP, catalog, incr)
 	case templateName == "" && appID != "":
-		assigned, err = resolveBlankTemplateName(ctx, client, process, inputVendor, linkFP, appID, catalog)
+		assigned, err = resolveBlankTemplateName(ctx, client, process, inputVendor, linkFP, appID, catalog, incr)
 	case templateName != "" && appID == "":
-		assigned, err = resolveBlankAppId(ctx, client, process, inputVendor, linkFP, templateName, catalog)
+		assigned, err = resolveBlankAppId(ctx, client, process, inputVendor, linkFP, templateName, catalog, incr)
 	default:
 		return nil, fmt.Errorf("whatsapp template resolution requires at least one blank of TemplateName or AppId")
 	}
@@ -400,10 +479,6 @@ func ResolveWhatsappTemplateIdentity(
 	if assigned == nil || strings.TrimSpace(assigned.TemplateName) == "" {
 		return nil, fmt.Errorf("whatsapp template resolution produced empty TemplateName")
 	}
-
-	if err := setWhatsappTemplateAssignment(ctx, client, process, source, stickyID, assigned); err != nil {
-		return nil, err
-	}
 	return assigned, nil
 }
 
@@ -411,6 +486,7 @@ func resolveBlankTemplateName(
 	ctx context.Context,
 	client, process, vendor, linkFP, appID string,
 	catalog []WhatsappTemplateCatalogEntry,
+	incr whatsappCounterIncr,
 ) (*WhatsappTemplateAssignment, error) {
 	filtered := filterCatalogByAppId(catalog, appID)
 	if len(filtered) == 0 {
@@ -419,7 +495,7 @@ func resolveBlankTemplateName(
 		}
 		return nil, fmt.Errorf("no active whatsapp templates for process %s vendor %s appId %s", process, vendor, appID)
 	}
-	idx, err := pickCatalogIndex(ctx, whatsappTemplateCounterKeyForVendor(client, process, vendor, linkFP, appID), len(filtered))
+	idx, err := pickCatalogIndex(ctx, incr, whatsappTemplateCounterKeyForVendor(client, process, vendor, linkFP, appID), len(filtered))
 	if err != nil {
 		return nil, err
 	}
@@ -435,6 +511,7 @@ func resolveBlankAppId(
 	ctx context.Context,
 	client, process, vendor, linkFP, templateName string,
 	catalog []WhatsappTemplateCatalogEntry,
+	incr whatsappCounterIncr,
 ) (*WhatsappTemplateAssignment, error) {
 	filtered := filterCatalogByTemplateName(catalog, templateName)
 	if len(filtered) == 0 {
@@ -443,7 +520,7 @@ func resolveBlankAppId(
 		}
 		return nil, fmt.Errorf("no active whatsapp templates for process %s vendor %s template %s", process, vendor, templateName)
 	}
-	idx, err := pickCatalogIndex(ctx, whatsappTemplateCounterKeyForVendor(client, process, vendor, linkFP, templateName), len(filtered))
+	idx, err := pickCatalogIndex(ctx, incr, whatsappTemplateCounterKeyForVendor(client, process, vendor, linkFP, templateName), len(filtered))
 	if err != nil {
 		return nil, err
 	}
@@ -459,12 +536,13 @@ func resolveNeitherBlank(
 	ctx context.Context,
 	client, process, vendor, linkFP string,
 	catalog []WhatsappTemplateCatalogEntry,
+	incr whatsappCounterIncr,
 ) (*WhatsappTemplateAssignment, error) {
 	appIDs := distinctCatalogAppIds(catalog)
 	if len(appIDs) == 0 {
 		// No non-empty AppIds: fall back to flat TemplateName RR on process counter
 		// (legacy blank-TemplateName behavior when catalog AppIds are missing).
-		idx, err := pickCatalogIndex(ctx, whatsappTemplateCounterKeyForVendor(client, process, vendor, linkFP), len(catalog))
+		idx, err := pickCatalogIndex(ctx, incr, whatsappTemplateCounterKeyForVendor(client, process, vendor, linkFP), len(catalog))
 		if err != nil {
 			return nil, err
 		}
@@ -476,10 +554,10 @@ func resolveNeitherBlank(
 		}, nil
 	}
 
-	appIdx, err := pickCatalogIndex(ctx, whatsappTemplateCounterKeyForVendor(client, process, vendor, linkFP), len(appIDs))
+	appIdx, err := pickCatalogIndex(ctx, incr, whatsappTemplateCounterKeyForVendor(client, process, vendor, linkFP), len(appIDs))
 	if err != nil {
 		return nil, err
 	}
 	chosenAppID := appIDs[appIdx]
-	return resolveBlankTemplateName(ctx, client, process, vendor, linkFP, chosenAppID, catalog)
+	return resolveBlankTemplateName(ctx, client, process, vendor, linkFP, chosenAppID, catalog, incr)
 }

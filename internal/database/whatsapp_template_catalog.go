@@ -63,6 +63,9 @@ func normalizeWhatsappCatalogClient(client string) string {
 
 // FetchActiveWhatsappTemplatesForProcess returns active WHATSAPP TemplateDetails rows
 // for Process+Client, ordered by Id ASC. Results are cached briefly in-process.
+//
+// Deprecated for csvfallback publish: use pkg/cache.ListActiveWhatsappTemplates
+// (startup/update TemplateDetails snapshot). Kept for optional SQL-backed callers/tests.
 func FetchActiveWhatsappTemplatesForProcess(ctx context.Context, process, client string) ([]WhatsappTemplateCatalogRow, error) {
 	process = strings.TrimSpace(process)
 	if process == "" {
