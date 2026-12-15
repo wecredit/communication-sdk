@@ -1,12 +1,10 @@
 package database
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"time"
 
-	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
 	"gorm.io/gorm"
 )
@@ -51,14 +49,11 @@ func CsvWhatsappFallbackAuditExists(db *gorm.DB, eventID string) (bool, error) {
 	return count > 0, nil
 }
 
-// IsMySQLTooManyConnections reports MySQL 1040 (and common wrapped text forms).
+// IsMySQLTooManyConnections reports MySQL 1040 from driver or wrapped text.
+// Text match only — avoids a direct go-sql-driver/mysql import in this package.
 func IsMySQLTooManyConnections(err error) bool {
 	if err == nil {
 		return false
-	}
-	var myErr *mysqldriver.MySQLError
-	if errors.As(err, &myErr) && myErr.Number == 1040 {
-		return true
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "error 1040") || strings.Contains(msg, "too many connections")
@@ -70,13 +65,6 @@ func isMySQLTransientConn(err error) bool {
 	}
 	if err == nil {
 		return false
-	}
-	var myErr *mysqldriver.MySQLError
-	if errors.As(err, &myErr) {
-		switch myErr.Number {
-		case 2006, 2013: // server gone / lost connection
-			return true
-		}
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "error 2006") ||

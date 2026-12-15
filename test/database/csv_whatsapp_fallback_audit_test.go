@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"testing"
 
-	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/wecredit/communication-sdk/internal/database"
 	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
 )
@@ -40,15 +39,11 @@ func TestIsMySQLTooManyConnections(t *testing.T) {
 	if database.IsMySQLTooManyConnections(errors.New("other")) {
 		t.Fatal("other")
 	}
-	tooMany := &mysqldriver.MySQLError{Number: 1040, Message: "Too many connections"}
-	if !database.IsMySQLTooManyConnections(tooMany) {
-		t.Fatal("1040 typed")
-	}
-	wrapped := fmt.Errorf("audit: %w", tooMany)
-	if !database.IsMySQLTooManyConnections(wrapped) {
-		t.Fatal("1040 wrapped")
-	}
 	if !database.IsMySQLTooManyConnections(errors.New("Error 1040: Too many connections")) {
 		t.Fatal("1040 text")
+	}
+	wrapped := fmt.Errorf("audit insert: %w", errors.New("Error 1040: Too many connections"))
+	if !database.IsMySQLTooManyConnections(wrapped) {
+		t.Fatal("1040 wrapped text")
 	}
 }
