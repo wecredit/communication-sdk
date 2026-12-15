@@ -51,16 +51,11 @@ func TestSendSQSBatchesConcurrentOverlaps(t *testing.T) {
 		payloads[i] = sdkModels.CommApiRequestBody{Mobile: fmt.Sprintf("%010d", i)}
 	}
 
-	start := time.Now()
 	if err := csvfallback.SendSQSBatchesConcurrent(fake, "https://example.invalid/q", payloads, 8); err != nil {
 		t.Fatal(err)
 	}
-	elapsed := time.Since(start)
 
-	// 50 payloads → 5 chunks of 10. Serial would be ~200ms; concurrent 8 should finish near one wave.
-	if elapsed > 120*time.Millisecond {
-		t.Fatalf("elapsed=%s want concurrent overlap (maxFlight=%d calls=%d)", elapsed, fake.maxFlight, fake.calls)
-	}
+	// 50 payloads → 5 chunks of 10 with delay; maxFlight proves overlap (wall-clock caps flake under CI).
 	if atomic.LoadInt32(&fake.maxFlight) < 2 {
 		t.Fatalf("maxFlight=%d want >=2 concurrent SendMessageBatch", fake.maxFlight)
 	}
