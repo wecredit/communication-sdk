@@ -112,10 +112,11 @@ func TestRunPublishPausesFinalPartialBatchAtCutoff(t *testing.T) {
 	config.Configs = models.Config{CsvWhatsappFallbackUploadDir: dir}
 
 	var body bytes.Buffer
-	body.WriteString("Process,Phone,TemplateName,AppId\n")
+	body.WriteString("Process,Phone,Vendor,TemplateName,AppId\n")
 	// Fewer rows than BatchSize so only the final flush would publish.
+	// Full identity (vendor+template+app) skips catalog — unit tests have no snapshot.
 	for i := 0; i < 3; i++ {
-		body.WriteString("demo,9876543210,tmpl,app\n")
+		body.WriteString("demo,9876543210,SINCH,tmpl,app\n")
 	}
 	path := filepath.Join(dir, "cutoff-job.csv")
 	if err := os.WriteFile(path, body.Bytes(), 0o600); err != nil {
