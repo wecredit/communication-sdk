@@ -11,6 +11,15 @@ import (
 	"github.com/wecredit/communication-sdk/internal/models/apiModels"
 )
 
+// WhatsappCatalogEntry is the RR-facing subset of an active TemplateDetails row.
+type WhatsappCatalogEntry struct {
+	Id           int64
+	TemplateName string
+	Vendor       string
+	AppId        string
+	Link         string
+}
+
 type TemplateFinding struct {
 	TemplateID int
 	Channel    string
@@ -180,6 +189,72 @@ func templateCacheData(row apiModels.Templatedetails) map[string]interface{} {
 		"WabaNumber":               row.WabaNumber,
 		"Error":                    row.Error,
 		"CategoryUpdatedOn":        row.CategoryUpdatedOn,
+	}
+}
+
+// ListActiveWhatsappTemplates returns active WHATSAPP templates for Process+Client
+// from the installed template snapshot (startup + admin/update refresh). Ordered by Id ASC.
+// Does not query SQL — fail closed when the snapshot is not installed.
+func ListActiveWhatsappTemplates(client, process string) ([]WhatsappCatalogEntry, error) {
+	process = strings.TrimSpace(process)
+	if process == "" {
+		return nil, fmt.Errorf("process is required for whatsapp template catalog")
+	}
+	client = strings.TrimSpace(client)
+	if client == "" {
+		client = "wecredit"
+	}
+
+	snapshot, found := CurrentTemplateSnapshot()
+	if !found || snapshot == nil || snapshot.Templates == nil {
+		return nil, fmt.Errorf("template cache not loaded")
+	}
+
+	out := make([]WhatsappCatalogEntry, 0)
+	for _, row := range snapshot.Templates {
+		channel, _ := row["Channel"].(string)
+		if !strings.EqualFold(strings.TrimSpace(channel), "WHATSAPP") {
+			continue
+		}
+		rowClient, _ := row["Client"].(string)
+		if !strings.EqualFold(strings.TrimSpace(rowClient), client) {
+			continue
+		}
+		rowProcess, _ := row["Process"].(string)
+		if !strings.EqualFold(strings.TrimSpace(rowProcess), process) {
+			continue
+		}
+		name, _ := row["TemplateName"].(string)
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		vendor, _ := row["Vendor"].(string)
+		appID, _ := row["AppId"].(string)
+		link, _ := row["Link"].(string)
+		out = append(out, WhatsappCatalogEntry{
+			Id:           whatsappCatalogRowID(row),
+			TemplateName: name,
+			Vendor:       strings.TrimSpace(vendor),
+			AppId:        strings.TrimSpace(appID),
+			Link:         strings.TrimSpace(link),
+		})
+	}
+
+	sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
+	return out, nil
+}
+
+func whatsappCatalogRowID(row map[string]interface{}) int64 {
+	switch id := row["Id"].(type) {
+	case int:
+		return int64(id)
+	case int64:
+		return id
+	case float64:
+		return int64(id)
+	default:
+		return 0
 	}
 }
 

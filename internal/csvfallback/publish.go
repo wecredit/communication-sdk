@@ -6,13 +6,14 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/sqs"
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/wecredit/communication-sdk/internal/database"
 	internalredis "github.com/wecredit/communication-sdk/internal/redis"
+	"github.com/wecredit/communication-sdk/pkg/cache"
 	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
 	sdkServices "github.com/wecredit/communication-sdk/sdk/services"
 	"github.com/wecredit/communication-sdk/sdk/utils"
@@ -21,12 +22,15 @@ import (
 
 const (
 	// MaxBatchSize is the default and upper bound for publish batches so one flush
-	// cannot starve run-lock refresh under SQS latency (lock also refreshes per SQS chunk).
+	// cannot starve run-lock refresh under SQS latency (lock also refreshes around flush).
 	MaxBatchSize      = 2000
 	defaultBatchSize  = MaxBatchSize
 	defaultBatchDelay = 500 * time.Millisecond
 	sqsBatchSize      = 10
-	istSendCutoffHour = 20
+	// sqsSendConcurrency is how many SendMessageBatch calls run in parallel per flush.
+	// One publisher / runlock still owns the job; only SQS RTT is overlapped.
+	sqsSendConcurrency = 16
+	istSendCutoffHour  = 20
 )
 
 // ClampBatchSize applies default / max bounds for publish batches.
@@ -70,6 +74,11 @@ type PublishOptions struct {
 	ObjectStore ObjectStore
 	// OpenCSV overrides local/S3 open (tests).
 	OpenCSV func() (io.ReadCloser, error)
+	// SQSConcurrency overrides parallel SendMessageBatch workers (tests / tuning).
+	SQSConcurrency int
+	// RRCounters holds process-local template RR state for this publish run.
+	// Nil → allocated inside RunPublish (production).
+	RRCounters *internalredis.LocalWhatsappTemplateCounters
 }
 
 // PublishResult summarizes one CLI run.
@@ -214,6 +223,15 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 	}
 
 	catalogCache := map[string][]internalredis.WhatsappTemplateCatalogEntry{}
+	rrCounters := opts.RRCounters
+	if rrCounters == nil {
+		rrCounters = &internalredis.LocalWhatsappTemplateCounters{}
+	}
+	opts.RRCounters = rrCounters
+	sqsConcurrency := opts.SQSConcurrency
+	if sqsConcurrency < 1 {
+		sqsConcurrency = sqsSendConcurrency
+	}
 	batch := make([]sdkModels.CommApiRequestBody, 0, opts.BatchSize)
 	var batchMaxLine int64
 	var skippedInBatch int64
@@ -301,7 +319,10 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 			return nil
 		}
 		if len(batch) > 0 {
-			if err := sendSQSBatches(opts.SQS, opts.QueueURL, batch, refreshLock); err != nil {
+			if err := refreshLock(); err != nil {
+				return err
+			}
+			if err := sendSQSBatches(opts.SQS, opts.QueueURL, batch, sqsConcurrency); err != nil {
 				return err
 			}
 		}
@@ -485,17 +506,23 @@ func buildPayload(
 		return payload, nil
 	}
 
-	assigned, err := internalredis.ResolveWhatsappTemplateIdentity(
+	// In-memory RR over the cached catalog (no per-row Redis sticky). EventId is
+	// already unique per job/runId/line and the payload trusts this identity.
+	rr := opts.RRCounters
+	if rr == nil {
+		rr = &internalredis.LocalWhatsappTemplateCounters{}
+		opts.RRCounters = rr
+	}
+	assigned, err := internalredis.ResolveWhatsappTemplateIdentityLocal(
 		ctx,
 		client,
 		row.Process,
-		StickySource,
-		StickyID(opts.JobName, opts.RunID, row.LineNo),
 		row.TemplateName,
 		row.AppId,
 		row.Vendor,
 		row.Link,
 		catalog,
+		rr,
 	)
 	if err != nil {
 		return payload, err
@@ -508,15 +535,17 @@ func buildPayload(
 }
 
 func loadWhatsappCatalog(
-	ctx context.Context,
+	_ context.Context,
 	client, process string,
 	catalogCache map[string][]internalredis.WhatsappTemplateCatalogEntry,
 ) ([]internalredis.WhatsappTemplateCatalogEntry, error) {
-	cacheKey := strings.ToLower(client) + "|" + process
+	cacheKey := strings.ToLower(strings.TrimSpace(client)) + "|" + strings.ToLower(strings.TrimSpace(process))
 	if catalog, ok := catalogCache[cacheKey]; ok {
 		return catalog, nil
 	}
-	rows, err := database.FetchActiveWhatsappTemplatesForProcess(ctx, process, client)
+	// Use the process-wide TemplateDetails snapshot (boot + admin/update refresh).
+	// Do not re-query SQL — send path already depends on the same cache.
+	rows, err := cache.ListActiveWhatsappTemplates(client, process)
 	if err != nil {
 		return nil, err
 	}
@@ -573,40 +602,104 @@ func vendorForTemplateApp(
 	}
 }
 
-func sendSQSBatches(client *sqs.SQS, queueURL string, payloads []sdkModels.CommApiRequestBody, refreshLock func() error) error {
+// SQSBatchSender is the SendMessageBatch surface used by publish (real *sqs.SQS or tests).
+type SQSBatchSender interface {
+	SendMessageBatch(*sqs.SendMessageBatchInput) (*sqs.SendMessageBatchOutput, error)
+}
+
+// SendSQSBatchesConcurrent publishes payloads in chunks of 10 with bounded parallelism.
+func SendSQSBatchesConcurrent(client SQSBatchSender, queueURL string, payloads []sdkModels.CommApiRequestBody, concurrency int) error {
+	return sendSQSBatches(client, queueURL, payloads, concurrency)
+}
+
+func sendSQSBatches(client SQSBatchSender, queueURL string, payloads []sdkModels.CommApiRequestBody, concurrency int) error {
+	if client == nil {
+		return fmt.Errorf("sqs client is nil")
+	}
+	if concurrency < 1 {
+		concurrency = sqsSendConcurrency
+	}
+	type chunkJob struct {
+		start int
+		end   int
+	}
+	jobs := make([]chunkJob, 0, (len(payloads)+sqsBatchSize-1)/sqsBatchSize)
 	for start := 0; start < len(payloads); start += sqsBatchSize {
-		if refreshLock != nil {
-			if err := refreshLock(); err != nil {
-				return err
-			}
-		}
 		end := start + sqsBatchSize
 		if end > len(payloads) {
 			end = len(payloads)
 		}
-		chunk := payloads[start:end]
-		entries := make([]*sqs.SendMessageBatchRequestEntry, 0, len(chunk))
-		for i, p := range chunk {
-			body, err := json.Marshal(p)
-			if err != nil {
-				return fmt.Errorf("marshal payload: %w", err)
-			}
-			id := fmt.Sprintf("%d", start+i)
-			entries = append(entries, &sqs.SendMessageBatchRequestEntry{
-				Id:          aws.String(id),
-				MessageBody: aws.String(string(body)),
-			})
-		}
-		out, err := client.SendMessageBatch(&sqs.SendMessageBatchInput{
-			QueueUrl: aws.String(queueURL),
-			Entries:  entries,
-		})
-		if err != nil {
-			return fmt.Errorf("sqs SendMessageBatch: %w", err)
-		}
-		if out != nil && len(out.Failed) > 0 {
-			return fmt.Errorf("sqs SendMessageBatch partial failure: %s", aws.StringValue(out.Failed[0].Message))
-		}
+		jobs = append(jobs, chunkJob{start: start, end: end})
 	}
-	return nil
+	if len(jobs) == 0 {
+		return nil
+	}
+	if concurrency > len(jobs) {
+		concurrency = len(jobs)
+	}
+
+	errCh := make(chan error, 1)
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, concurrency)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	for _, job := range jobs {
+		job := job
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case <-ctx.Done():
+				return
+			case sem <- struct{}{}:
+			}
+			defer func() { <-sem }()
+
+			chunk := payloads[job.start:job.end]
+			entries := make([]*sqs.SendMessageBatchRequestEntry, 0, len(chunk))
+			for i, p := range chunk {
+				body, err := json.Marshal(p)
+				if err != nil {
+					select {
+					case errCh <- fmt.Errorf("marshal payload: %w", err):
+						cancel()
+					default:
+					}
+					return
+				}
+				id := fmt.Sprintf("%d", job.start+i)
+				entries = append(entries, &sqs.SendMessageBatchRequestEntry{
+					Id:          aws.String(id),
+					MessageBody: aws.String(string(body)),
+				})
+			}
+			out, err := client.SendMessageBatch(&sqs.SendMessageBatchInput{
+				QueueUrl: aws.String(queueURL),
+				Entries:  entries,
+			})
+			if err != nil {
+				select {
+				case errCh <- fmt.Errorf("sqs SendMessageBatch: %w", err):
+					cancel()
+				default:
+				}
+				return
+			}
+			if out != nil && len(out.Failed) > 0 {
+				select {
+				case errCh <- fmt.Errorf("sqs SendMessageBatch partial failure: %s", aws.StringValue(out.Failed[0].Message)):
+					cancel()
+				default:
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		return err
+	default:
+		return nil
+	}
 }

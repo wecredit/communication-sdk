@@ -11,7 +11,8 @@ import (
 const (
 	// Source is the CommApiRequestBody.Source value for this lane.
 	Source = "csvfallback"
-	// StickySource namespaces wa:tmpl:assigned keys for CSV fallback.
+	// StickySource was the Redis wa:tmpl:assigned namespace for CSV fallback.
+	// Publish now uses in-memory RR (no sticky); kept for EventId/docs compatibility.
 	StickySource = "csvfallback"
 	// EventIdPrefix is the EventId scheme: csvfallback/{jobName}/{runID}/{lineNo}
 	// (legacy without runID: csvfallback/{jobName}/{lineNo}).
