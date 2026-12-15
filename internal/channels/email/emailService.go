@@ -43,8 +43,17 @@ func SendEmailByProcess(msg sdkModels.CommApiRequestBody) (bool, map[string]inte
 	channelHelper.PopulateEmailFields(&requestBody, data)
 
 	var response extapimodels.EmailResponse
-	// Check if the vendor should be hit
-	shouldHitVendor := channelHelper.ShouldHitVendor(msg.Client, msg.Channel)
+	pause := channelHelper.SendPauseDecision(msg.Client, msg.Channel, msg.Vendor)
+	if pause.HoldQueue() {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold Email client=%s channel=%s vendor=%s commId=%s reason=%s",
+			msg.Client, msg.Channel, msg.Vendor, msg.CommId, pause.Reason,
+		))
+		return false, nil, nil
+	}
+
+	// ShouldHitVendor off drains (ACK). COMM_SEND_PAUSE skip matches that.
+	shouldHitVendor := channelHelper.ShouldHitVendorForSend(msg.Client, msg.Channel, msg.Vendor)
 
 	if shouldHitVendor {
 		// Hit Into Email

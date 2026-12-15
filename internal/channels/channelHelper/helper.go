@@ -349,6 +349,26 @@ func ShouldHitVendor(client, channel string) bool {
 	return false
 }
 
+// ShouldHitVendorForSend is ShouldHitVendor gated by COMM_SEND_PAUSE skip-and-drain
+// (PauseHit without PauseDrain). HoldQueue (PauseHit+PauseDrain) must be handled
+// by the caller before Hit* so SQS is not ACKed — this returns true for hold so
+// the shouldHitVendor-off drain path is not taken by mistake.
+func ShouldHitVendorForSend(client, channel, vendor string) bool {
+	if !ShouldHitVendor(client, channel) {
+		return false
+	}
+	d := EvaluateCommSendPause(client, channel, vendor)
+	if d.HoldQueue() {
+		return true
+	}
+	return !d.PauseHit
+}
+
+// SendPauseDecision exposes the merged COMM_SEND_PAUSE flags for poll/hold gates.
+func SendPauseDecision(client, channel, vendor string) CommSendPauseDecision {
+	return EvaluateCommSendPause(client, channel, vendor)
+}
+
 func LogTemplateNotFound(msg sdkModels.CommApiRequestBody, err error) {
 	utils.Error(fmt.Errorf("template missing for CommId %s: %v", msg.CommId, err))
 }

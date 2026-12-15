@@ -14,6 +14,7 @@ import (
 	"github.com/wecredit/communication-sdk/internal/redis"
 	"github.com/wecredit/communication-sdk/pkg/cache"
 	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
+	"github.com/wecredit/communication-sdk/sdk/utils"
 )
 
 const (
@@ -94,7 +95,16 @@ func (s *Service) Send(ctx context.Context, request sdkModels.CommApiRequestBody
 
 	tokens := uniqueTokens(request.DeviceTokens)
 
-	if !channelHelper.ShouldHitVendor(request.Client, request.Channel) {
+	pause := channelHelper.SendPauseDecision(request.Client, request.Channel, request.Vendor)
+	if pause.HoldQueue() {
+		utils.Warn(fmt.Sprintf(
+			"COMM_SEND_PAUSE hold PUSH client=%s channel=%s vendor=%s commId=%s reason=%s",
+			request.Client, request.Channel, request.Vendor, request.CommId, pause.Reason,
+		))
+		return Result{Processed: false, AckSQS: false}, nil
+	}
+
+	if !channelHelper.ShouldHitVendorForSend(request.Client, request.Channel, request.Vendor) {
 		return skippedVendorOff(request, tokens), nil
 	}
 

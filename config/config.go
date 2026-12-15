@@ -300,6 +300,7 @@ func applyRuntimeTuningFromAppConfig() error {
 			"COMM_ASYNC_WRITE_CHANNELS",
 			"COMM_WRITE_STREAM_BUDGET_OVERRIDES",
 			"COMM_WRITE_WORKER_OVERRIDES",
+			"COMM_SEND_PAUSE",
 		}
 
 		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")
@@ -402,6 +403,11 @@ func applyRuntimeTuningFromAppConfig() error {
 		}
 	}
 
+	if err := validateCommSendPause(candidate.CommSendPause); err != nil {
+		utils.Error(fmt.Errorf("AppConfig/ENV COMM_SEND_PAUSE invalid; keeping previous/fallback: %w", err))
+		candidate.CommSendPause = fallback.CommSendPause
+	}
+
 	Configs = candidate
 	logResolvedRuntimeTuning(Configs, appConfigValues)
 	utils.SetLogLevel(Configs.LogLevel)
@@ -419,7 +425,7 @@ func logResolvedRuntimeTuning(resolved models.Config, appValues map[string]strin
 	}
 
 	utils.Info(fmt.Sprintf(
-		"runtime_tuning_resolved provider_overrides=%q[%s] provider_caps=%q[%s] provider_default=%s[%s] task_slots=%s[%s] default_workers=%s[%s] client_workers=%q[%s] channel_workers=%q[%s] buffer=%s[%s] gomaxprocs=%s[%s] log_level=%s[%s] async_writes=%q[%s] stream_budgets=%q[%s] write_workers=%q[%s]",
+		"runtime_tuning_resolved provider_overrides=%q[%s] provider_caps=%q[%s] provider_default=%s[%s] task_slots=%s[%s] default_workers=%s[%s] client_workers=%q[%s] channel_workers=%q[%s] buffer=%s[%s] gomaxprocs=%s[%s] log_level=%s[%s] async_writes=%q[%s] stream_budgets=%q[%s] write_workers=%q[%s] send_pause=%q[%s]",
 		resolved.ProviderRPSOverrides, source("PROVIDER_RPS_OVERRIDES", resolved.ProviderRPSOverrides),
 		resolved.ProviderRPSApprovedCaps, source("PROVIDER_RPS_APPROVED_CAPS", resolved.ProviderRPSApprovedCaps),
 		resolved.ProviderRPSDefault, source("PROVIDER_RPS_DEFAULT", resolved.ProviderRPSDefault),
@@ -433,7 +439,42 @@ func logResolvedRuntimeTuning(resolved models.Config, appValues map[string]strin
 		resolved.CommAsyncWriteChannels, source("COMM_ASYNC_WRITE_CHANNELS", resolved.CommAsyncWriteChannels),
 		resolved.CommWriteStreamBudgetOverrides, source("COMM_WRITE_STREAM_BUDGET_OVERRIDES", resolved.CommWriteStreamBudgetOverrides),
 		resolved.CommWriteWorkerOverrides, source("COMM_WRITE_WORKER_OVERRIDES", resolved.CommWriteWorkerOverrides),
+		resolved.CommSendPause, source("COMM_SEND_PAUSE", resolved.CommSendPause),
 	))
+}
+
+func validateCommSendPause(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+
+		parts := strings.Split(entry, ":")
+		if len(parts) != 3 && len(parts) != 4 {
+			return fmt.Errorf("invalid COMM_SEND_PAUSE entry %q", entry)
+		}
+
+		mode := strings.ToLower(strings.TrimSpace(parts[len(parts)-1]))
+		if mode != "poll" && mode != "hold" && mode != "skip" {
+			return fmt.Errorf("invalid COMM_SEND_PAUSE mode %q in %q", mode, entry)
+		}
+
+		if strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			return fmt.Errorf("invalid COMM_SEND_PAUSE entry %q: blank client/channel", entry)
+		}
+
+		if len(parts) == 4 && strings.TrimSpace(parts[2]) == "" {
+			return fmt.Errorf("invalid COMM_SEND_PAUSE entry %q: blank vendor", entry)
+		}
+	}
+
+	return nil
 }
 
 // ApplyAppConfigValues overlays nonblank central tuning values onto a config.
@@ -453,6 +494,7 @@ func ApplyAppConfigValues(candidate *models.Config, values map[string]string) {
 	apply("COMM_ASYNC_WRITE_CHANNELS", &candidate.CommAsyncWriteChannels)
 	apply("COMM_WRITE_STREAM_BUDGET_OVERRIDES", &candidate.CommWriteStreamBudgetOverrides)
 	apply("COMM_WRITE_WORKER_OVERRIDES", &candidate.CommWriteWorkerOverrides)
+	apply("COMM_SEND_PAUSE", &candidate.CommSendPause)
 }
 
 // supportedCommWriteWorkerLanes matches persistence.supportedChannels.
