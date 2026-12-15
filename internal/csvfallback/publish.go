@@ -3,6 +3,7 @@ package csvfallback
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -20,6 +21,29 @@ import (
 	"github.com/wecredit/communication-sdk/sdk/variables"
 )
 
+// errFatalCatalog aborts publish instead of skipping every row to DONE.
+var errFatalCatalog = errors.New("csvfallback catalog unavailable")
+
+func wrapFatalCatalog(err error) error {
+	if err == nil {
+		return errFatalCatalog
+	}
+	return fmt.Errorf("%w: %v", errFatalCatalog, err)
+}
+
+// IsFatalCatalogError reports catalog/cache failures that must fail the job.
+func IsFatalCatalogError(err error) bool {
+	return errors.Is(err, errFatalCatalog)
+}
+
+func isRunLockLost(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrRunLockNotOwned) ||
+		strings.Contains(err.Error(), "run lock lost or stolen")
+}
+
 const (
 	// MaxBatchSize is the default and upper bound for publish batches so one flush
 	// cannot starve run-lock refresh under SQS latency (lock also refreshes around flush).
@@ -31,6 +55,8 @@ const (
 	// One publisher / runlock still owns the job; only SQS RTT is overlapped.
 	sqsSendConcurrency = 16
 	istSendCutoffHour  = 20
+	// lockHeartbeatEvery is shared by StreamRows heartbeats and SQS-flush heartbeats.
+	lockHeartbeatEvery = 25 * time.Second
 )
 
 // ClampBatchSize applies default / max bounds for publish batches.
@@ -174,10 +200,23 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		}
 	}
 	state.Status = JobStatusRunning
-	if opts.Redis != nil {
-		if err := SaveJobState(ctx, opts.Redis, opts.JobName, state); err != nil {
-			return out, err
+	saveOwned := func(s JobState) error {
+		if opts.Redis == nil {
+			return nil
 		}
+		err := SaveJobStateIfOwner(ctx, opts.Redis, opts.JobName, opts.RunLockToken, s)
+		if errors.Is(err, ErrRunLockNotOwned) {
+			utils.Warn(fmt.Sprintf(
+				"csvfallback skip job state save job=%s status=%s lastLineNo=%d (lock not owned)",
+				opts.JobName, s.Status, s.LastLineNo,
+			))
+			return ErrRunLockNotOwned
+		}
+		return err
+	}
+
+	if err := saveOwned(state); err != nil && !errors.Is(err, ErrRunLockNotOwned) {
+		return out, err
 	}
 
 	if !opts.DryRun && strings.TrimSpace(opts.QueueURL) == "" {
@@ -201,9 +240,7 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		state.PublishedCount = out.PublishedCount
 		state.SkippedCount = out.SkippedCount
 		state.UpdatedOn = opts.Now().Format(time.RFC3339)
-		if opts.Redis != nil {
-			_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
-		}
+		_ = saveOwned(state)
 		out.Status = JobStatusFailed
 		return out, err
 	}
@@ -215,8 +252,10 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		state.PublishedCount = out.PublishedCount
 		state.SkippedCount = out.SkippedCount
 		state.UpdatedOn = opts.Now().Format(time.RFC3339)
-		_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
-		_ = ClearPauseRequested(ctx, opts.Redis, opts.JobName)
+		_ = saveOwned(state)
+		if opts.Redis != nil {
+			_ = ClearPauseRequested(ctx, opts.Redis, opts.JobName)
+		}
 		out.Status = JobStatusPaused
 		out.LastLineNo = afterLine
 		return out, nil
@@ -242,11 +281,25 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		state.PublishedCount = out.PublishedCount
 		state.SkippedCount = out.SkippedCount
 		state.UpdatedOn = opts.Now().Format(time.RFC3339)
+		_ = saveOwned(state)
 		if opts.Redis != nil {
-			_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
 			_ = ClearPauseRequested(ctx, opts.Redis, opts.JobName)
 		}
 		out.Status = JobStatusPaused
+	}
+
+	markFailedLocal := func(cause error) (PublishResult, error) {
+		state.Status = JobStatusFailed
+		state.LastLineNo = out.LastLineNo
+		state.PublishedCount = out.PublishedCount
+		state.SkippedCount = out.SkippedCount
+		state.UpdatedOn = opts.Now().Format(time.RFC3339)
+		out.Status = JobStatusFailed
+		// Never overwrite Redis after lock steal — that rewinds a successor's cursor.
+		if !isRunLockLost(cause) {
+			_ = saveOwned(state)
+		}
+		return out, cause
 	}
 
 	// Pause is cooperative at batch boundaries (20:00 IST or API pauseRequested).
@@ -275,7 +328,6 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 	// Heartbeat while building a batch (RR / catalog can take longer than RunLockTTL
 	// before the first SQS flush). Without this, multi-task resume steals the lock
 	// and the job fails with "run lock lost or stolen" at lastLineNo unchanged.
-	const lockHeartbeatEvery = 25 * time.Second
 	lastLockRefresh := opts.Now()
 	maybeRefreshLock := func() error {
 		if opts.Now().Sub(lastLockRefresh) < lockHeartbeatEvery {
@@ -309,10 +361,8 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 			state.SkippedCount = out.SkippedCount
 			state.Status = JobStatusRunning
 			state.UpdatedOn = opts.Now().Format(time.RFC3339)
-			if opts.Redis != nil {
-				if err := SaveJobState(ctx, opts.Redis, opts.JobName, state); err != nil {
-					return err
-				}
+			if err := saveOwned(state); err != nil && !errors.Is(err, ErrRunLockNotOwned) {
+				return err
 			}
 			batch = batch[:0]
 			skippedInBatch = 0
@@ -322,22 +372,49 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 			if err := refreshLock(); err != nil {
 				return err
 			}
-			if err := sendSQSBatches(opts.SQS, opts.QueueURL, batch, sqsConcurrency); err != nil {
+			sent, sendErr := sendSQSBatches(opts.SQS, opts.QueueURL, batch, sqsConcurrency, refreshLock)
+			if sent > 0 {
+				maxSentLine := int64(0)
+				for i := 0; i < sent; i++ {
+					if batch[i].SourceRowId > maxSentLine {
+						maxSentLine = batch[i].SourceRowId
+					}
+				}
+				out.PublishedCount += int64(sent)
+				if maxSentLine > out.LastLineNo {
+					out.LastLineNo = maxSentLine
+				}
+				if sendErr == nil {
+					out.SkippedCount += skippedInBatch
+					if batchMaxLine > out.LastLineNo {
+						out.LastLineNo = batchMaxLine
+					}
+				}
+				state.LastLineNo = out.LastLineNo
+				state.PublishedCount = out.PublishedCount
+				state.SkippedCount = out.SkippedCount
+				state.Status = JobStatusRunning
+				state.UpdatedOn = opts.Now().Format(time.RFC3339)
+				if saveErr := saveOwned(state); saveErr != nil && !errors.Is(saveErr, ErrRunLockNotOwned) {
+					return saveErr
+				}
+			}
+			if sendErr != nil {
+				return sendErr
+			}
+		} else {
+			out.SkippedCount += skippedInBatch
+			if batchMaxLine > out.LastLineNo {
+				out.LastLineNo = batchMaxLine
+			}
+			state.LastLineNo = out.LastLineNo
+			state.PublishedCount = out.PublishedCount
+			state.SkippedCount = out.SkippedCount
+			state.Status = JobStatusRunning
+			state.UpdatedOn = opts.Now().Format(time.RFC3339)
+			if err := saveOwned(state); err != nil && !errors.Is(err, ErrRunLockNotOwned) {
 				return err
 			}
-		}
-		out.PublishedCount += int64(len(batch))
-		out.SkippedCount += skippedInBatch
-		if batchMaxLine > out.LastLineNo {
-			out.LastLineNo = batchMaxLine
-		}
-		state.LastLineNo = out.LastLineNo
-		state.PublishedCount = out.PublishedCount
-		state.SkippedCount = out.SkippedCount
-		state.Status = JobStatusRunning
-		state.UpdatedOn = opts.Now().Format(time.RFC3339)
-		if err := SaveJobState(ctx, opts.Redis, opts.JobName, state); err != nil {
-			return err
 		}
 		if err := refreshLock(); err != nil {
 			return err
@@ -361,6 +438,9 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		} else {
 			payload, buildErr := buildPayload(ctx, opts, row, catalogCache)
 			if buildErr != nil {
+				if IsFatalCatalogError(buildErr) {
+					return buildErr
+				}
 				utils.Warn(fmt.Sprintf("csvfallback skip line=%d reason=%v", row.LineNo, buildErr))
 				skippedInBatch++
 				if row.LineNo > batchMaxLine {
@@ -391,15 +471,7 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		return out, nil
 	}
 	if err != nil {
-		state.Status = JobStatusFailed
-		state.LastLineNo = out.LastLineNo
-		state.PublishedCount = out.PublishedCount
-		state.SkippedCount = out.SkippedCount
-		if opts.Redis != nil {
-			_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
-		}
-		out.Status = JobStatusFailed
-		return out, err
+		return markFailedLocal(err)
 	}
 	if shouldPause() {
 		batch = batch[:0]
@@ -412,15 +484,7 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 			markPaused()
 			return out, nil
 		}
-		state.Status = JobStatusFailed
-		state.LastLineNo = out.LastLineNo
-		state.PublishedCount = out.PublishedCount
-		state.SkippedCount = out.SkippedCount
-		if opts.Redis != nil {
-			_ = SaveJobState(ctx, opts.Redis, opts.JobName, state)
-		}
-		out.Status = JobStatusFailed
-		return out, err
+		return markFailedLocal(err)
 	}
 
 	state.Status = JobStatusDone
@@ -428,10 +492,13 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 	state.PublishedCount = out.PublishedCount
 	state.SkippedCount = out.SkippedCount
 	state.UpdatedOn = opts.Now().Format(time.RFC3339)
-	if opts.Redis != nil {
-		if err := SaveJobState(ctx, opts.Redis, opts.JobName, state); err != nil {
-			return out, err
+	if saveErr := saveOwned(state); saveErr != nil {
+		if errors.Is(saveErr, ErrRunLockNotOwned) {
+			// Successor owns the job; local DONE must not claim Redis.
+			out.Status = JobStatusFailed
+			return out, ErrRunLockNotOwned
 		}
+		return out, saveErr
 	}
 	out.Status = JobStatusDone
 	return out, nil
@@ -547,7 +614,10 @@ func loadWhatsappCatalog(
 	// Do not re-query SQL — send path already depends on the same cache.
 	rows, err := cache.ListActiveWhatsappTemplates(client, process)
 	if err != nil {
-		return nil, err
+		return nil, wrapFatalCatalog(err)
+	}
+	if len(rows) == 0 {
+		return nil, wrapFatalCatalog(fmt.Errorf("no active whatsapp templates for process %s", process))
 	}
 	catalog := make([]internalredis.WhatsappTemplateCatalogEntry, 0, len(rows))
 	for _, r := range rows {
@@ -607,14 +677,45 @@ type SQSBatchSender interface {
 	SendMessageBatch(*sqs.SendMessageBatchInput) (*sqs.SendMessageBatchOutput, error)
 }
 
-// SendSQSBatchesConcurrent publishes payloads in chunks of 10 with bounded parallelism.
-func SendSQSBatchesConcurrent(client SQSBatchSender, queueURL string, payloads []sdkModels.CommApiRequestBody, concurrency int) error {
-	return sendSQSBatches(client, queueURL, payloads, concurrency)
+// ContiguousSentPrefix returns how many leading payload slots succeeded (index order).
+func ContiguousSentPrefix(ok []bool) int {
+	n := 0
+	for _, v := range ok {
+		if !v {
+			break
+		}
+		n++
+	}
+	return n
 }
 
-func sendSQSBatches(client SQSBatchSender, queueURL string, payloads []sdkModels.CommApiRequestBody, concurrency int) error {
+// SendSQSBatchesConcurrent publishes payloads in chunks of 10 with bounded parallelism.
+func SendSQSBatchesConcurrent(client SQSBatchSender, queueURL string, payloads []sdkModels.CommApiRequestBody, concurrency int) error {
+	_, err := sendSQSBatches(client, queueURL, payloads, concurrency, nil)
+	return err
+}
+
+// SendSQSBatchesConcurrentWithHeartbeat is like SendSQSBatchesConcurrent but refreshes
+// the runlock during a long flush and returns the contiguous successful prefix length.
+func SendSQSBatchesConcurrentWithHeartbeat(
+	client SQSBatchSender,
+	queueURL string,
+	payloads []sdkModels.CommApiRequestBody,
+	concurrency int,
+	heartbeat func() error,
+) (sent int, err error) {
+	return sendSQSBatches(client, queueURL, payloads, concurrency, heartbeat)
+}
+
+func sendSQSBatches(
+	client SQSBatchSender,
+	queueURL string,
+	payloads []sdkModels.CommApiRequestBody,
+	concurrency int,
+	heartbeat func() error,
+) (sent int, err error) {
 	if client == nil {
-		return fmt.Errorf("sqs client is nil")
+		return 0, fmt.Errorf("sqs client is nil")
 	}
 	if concurrency < 1 {
 		concurrency = sqsSendConcurrency
@@ -632,37 +733,68 @@ func sendSQSBatches(client SQSBatchSender, queueURL string, payloads []sdkModels
 		jobs = append(jobs, chunkJob{start: start, end: end})
 	}
 	if len(jobs) == 0 {
-		return nil
+		return 0, nil
 	}
 	if concurrency > len(jobs) {
 		concurrency = len(jobs)
 	}
 
+	ok := make([]bool, len(payloads))
 	errCh := make(chan error, 1)
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, concurrency)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	for _, job := range jobs {
-		job := job
-		wg.Add(1)
+	heartbeatDone := make(chan struct{})
+	if heartbeat != nil {
 		go func() {
-			defer wg.Done()
+			ticker := time.NewTicker(lockHeartbeatEvery)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-heartbeatDone:
+					return
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if hbErr := heartbeat(); hbErr != nil {
+						select {
+						case errCh <- hbErr:
+							cancel()
+						default:
+						}
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	// Ordered job queue so concurrency=1 processes chunks in index order (stable
+	// contiguous prefix on partial failure). Higher concurrency may finish out of
+	// order; ContiguousSentPrefix stays conservative.
+	jobCh := make(chan chunkJob, len(jobs))
+	for _, job := range jobs {
+		jobCh <- job
+	}
+	close(jobCh)
+
+	worker := func() {
+		defer wg.Done()
+		for job := range jobCh {
 			select {
 			case <-ctx.Done():
 				return
-			case sem <- struct{}{}:
+			default:
 			}
-			defer func() { <-sem }()
 
 			chunk := payloads[job.start:job.end]
 			entries := make([]*sqs.SendMessageBatchRequestEntry, 0, len(chunk))
 			for i, p := range chunk {
-				body, err := json.Marshal(p)
-				if err != nil {
+				body, marshalErr := json.Marshal(p)
+				if marshalErr != nil {
 					select {
-					case errCh <- fmt.Errorf("marshal payload: %w", err):
+					case errCh <- fmt.Errorf("marshal payload: %w", marshalErr):
 						cancel()
 					default:
 					}
@@ -674,13 +806,13 @@ func sendSQSBatches(client SQSBatchSender, queueURL string, payloads []sdkModels
 					MessageBody: aws.String(string(body)),
 				})
 			}
-			out, err := client.SendMessageBatch(&sqs.SendMessageBatchInput{
+			out, sendErr := client.SendMessageBatch(&sqs.SendMessageBatchInput{
 				QueueUrl: aws.String(queueURL),
 				Entries:  entries,
 			})
-			if err != nil {
+			if sendErr != nil {
 				select {
-				case errCh <- fmt.Errorf("sqs SendMessageBatch: %w", err):
+				case errCh <- fmt.Errorf("sqs SendMessageBatch: %w", sendErr):
 					cancel()
 				default:
 				}
@@ -692,14 +824,25 @@ func sendSQSBatches(client SQSBatchSender, queueURL string, payloads []sdkModels
 					cancel()
 				default:
 				}
+				return
 			}
-		}()
+			for i := job.start; i < job.end; i++ {
+				ok[i] = true
+			}
+		}
+	}
+	wg.Add(concurrency)
+	for i := 0; i < concurrency; i++ {
+		go worker()
 	}
 	wg.Wait()
+	close(heartbeatDone)
+
+	sent = ContiguousSentPrefix(ok)
 	select {
 	case err := <-errCh:
-		return err
+		return sent, err
 	default:
-		return nil
+		return sent, nil
 	}
 }

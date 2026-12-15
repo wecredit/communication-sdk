@@ -2,6 +2,7 @@ package csvfallback
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -10,6 +11,11 @@ import (
 	"github.com/google/uuid"
 	goredis "github.com/redis/go-redis/v9"
 )
+
+// ErrRunLockNotOwned means SaveJobStateIfOwner refused to write because this
+// publisher no longer holds csvfallback:runlock:{job}. Callers must not treat
+// this as a reason to force-write FAILED and rewind lastLineNo.
+var ErrRunLockNotOwned = errors.New("csvfallback run lock not owned")
 
 const (
 	JobStatusRunning = "RUNNING"
@@ -100,19 +106,12 @@ func LoadJobState(ctx context.Context, rdb *goredis.Client, jobName string) (Job
 	return state, nil
 }
 
-// SaveJobState writes progress fields and refreshes TTL.
-// It never touches pauseRequested — RequestPause / ClearPauseRequested own that field
-// so a concurrent pause cannot be overwritten by a stale in-memory false.
-func SaveJobState(ctx context.Context, rdb *goredis.Client, jobName string, state JobState) error {
-	if rdb == nil {
-		return fmt.Errorf("redis client not initialized")
-	}
-	key := jobRedisKey(jobName)
+// saveJobFields is the HSET map shared by SaveJobState and SaveJobStateIfOwner.
+func saveJobFields(state JobState) map[string]interface{} {
 	if strings.TrimSpace(state.UpdatedOn) == "" {
 		state.UpdatedOn = time.Now().Format(time.RFC3339)
 	}
-	pipe := rdb.TxPipeline()
-	pipe.HSet(ctx, key, map[string]interface{}{
+	return map[string]interface{}{
 		"filePath":       state.FilePath,
 		"s3Key":          state.S3Key,
 		"bucket":         state.Bucket,
@@ -122,11 +121,76 @@ func SaveJobState(ctx context.Context, rdb *goredis.Client, jobName string, stat
 		"publishedCount": strconv.FormatInt(state.PublishedCount, 10),
 		"skippedCount":   strconv.FormatInt(state.SkippedCount, 10),
 		"updatedOn":      state.UpdatedOn,
-	})
+	}
+}
+
+// SaveJobState writes progress fields and refreshes TTL.
+// It never touches pauseRequested — RequestPause / ClearPauseRequested own that field
+// so a concurrent pause cannot be overwritten by a stale in-memory false.
+// Prefer SaveJobStateIfOwner when a runlock token is held so a stolen lock cannot
+// rewind lastLineNo.
+func SaveJobState(ctx context.Context, rdb *goredis.Client, jobName string, state JobState) error {
+	if rdb == nil {
+		return fmt.Errorf("redis client not initialized")
+	}
+	key := jobRedisKey(jobName)
+	fields := saveJobFields(state)
+	pipe := rdb.TxPipeline()
+	pipe.HSet(ctx, key, fields)
 	pipe.Expire(ctx, key, JobKeyTTL)
 	_, err := pipe.Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("redis save csvfallback job: %w", err)
+	}
+	return nil
+}
+
+// Token-owned job save: only HSET when runlock still equals token.
+// ARGV[1]=token, ARGV[2..n-1]=field/value pairs, ARGV[n]=PEXPIRE ms.
+const saveJobIfOwnerLua = `
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then
+  return 0
+end
+local i = 2
+while i < #ARGV do
+  redis.call("HSET", KEYS[2], ARGV[i], ARGV[i + 1])
+  i = i + 2
+end
+redis.call("PEXPIRE", KEYS[2], ARGV[#ARGV])
+return 1
+`
+
+var saveJobIfOwnerScript = goredis.NewScript(saveJobIfOwnerLua)
+
+// SaveJobStateIfOwner writes job progress only while token still owns the runlock.
+// Returns ErrRunLockNotOwned when the lock was lost/stolen (no write). Blank token
+// falls back to SaveJobState (dry-run / tests without a lock).
+func SaveJobStateIfOwner(ctx context.Context, rdb *goredis.Client, jobName, token string, state JobState) error {
+	if rdb == nil {
+		return fmt.Errorf("redis client not initialized")
+	}
+	if strings.TrimSpace(token) == "" {
+		return SaveJobState(ctx, rdb, jobName, state)
+	}
+	fields := saveJobFields(state)
+	// ARGV: token, field1, val1, field2, val2, ..., pexpire_ms
+	argv := make([]interface{}, 0, 2+len(fields)*2)
+	argv = append(argv, token)
+	for k, v := range fields {
+		argv = append(argv, k, v)
+	}
+	argv = append(argv, JobKeyTTL.Milliseconds())
+	result, err := saveJobIfOwnerScript.Run(
+		ctx,
+		rdb,
+		[]string{runLockKey(jobName), jobRedisKey(jobName)},
+		argv...,
+	).Int()
+	if err != nil {
+		return fmt.Errorf("redis save csvfallback job if owner: %w", err)
+	}
+	if result != 1 {
+		return ErrRunLockNotOwned
 	}
 	return nil
 }
