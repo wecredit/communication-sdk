@@ -13,8 +13,8 @@ import (
 )
 
 // ErrRunLockNotOwned means SaveJobStateIfOwner refused to write because this
-// publisher no longer holds csvfallback:runlock:{job}. Callers must not treat
-// this as a reason to force-write FAILED and rewind lastLineNo.
+// publisher no longer holds the run lock. Callers must not treat this as a
+// reason to force-write FAILED and rewind lastLineNo.
 var ErrRunLockNotOwned = errors.New("csvfallback run lock not owned")
 
 const (
@@ -72,15 +72,27 @@ return 0
 var renewRunLockScript = goredis.NewScript(renewRunLockLua)
 var releaseRunLockScript = goredis.NewScript(releaseRunLockLua)
 
+// redisHashTag is the Redis Cluster slot tag for one job. SanitizeJobName
+// strips braces, so both keys hash on the whole job name.
+func redisHashTag(jobName string) string {
+	return "{" + SanitizeJobName(jobName) + "}"
+}
+
 func jobRedisKey(jobName string) string {
-	return "csvfallback:job:" + SanitizeJobName(jobName)
+	return "csvfallback:" + redisHashTag(jobName) + ":job"
 }
 
 func runLockKey(jobName string) string {
-	return "csvfallback:runlock:" + SanitizeJobName(jobName)
+	return "csvfallback:" + redisHashTag(jobName) + ":runlock"
 }
 
-// LoadJobState reads csvfallback:job:{jobName}. Missing key returns zero state.
+// JobRedisKeys returns the job hash and run lock. SaveJobStateIfOwner EVAL
+// touches both, so they share one hash tag and stay on one cluster slot.
+func JobRedisKeys(jobName string) (jobKey, lockKey string) {
+	return jobRedisKey(jobName), runLockKey(jobName)
+}
+
+// LoadJobState reads the job hash. Missing key returns zero state.
 func LoadJobState(ctx context.Context, rdb *goredis.Client, jobName string) (JobState, error) {
 	var state JobState
 	if rdb == nil {
