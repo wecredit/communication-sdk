@@ -1,0 +1,21 @@
+{
+  "AdjustmentType": "ExactCapacity",
+  "Cooldown": 180,
+  "MetricAggregationType": "Average",
+  "StepAdjustments": [
+    {
+      "MetricIntervalLowerBound": -20000,
+      "MetricIntervalUpperBound": 0,
+      "ScalingAdjustment": 3
+    },
+    {
+      "MetricIntervalLowerBound": -40000,
+      "MetricIntervalUpperBound": -20000,
+      "ScalingAdjustment": 2
+    },
+    {
+      "MetricIntervalUpperBound": -40000,
+      "ScalingAdjustment": 1
+    }
+  ]
+}
