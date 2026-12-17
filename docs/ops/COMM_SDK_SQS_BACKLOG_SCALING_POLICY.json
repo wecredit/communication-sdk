@@ -1,0 +1,180 @@
+{
+  "bands": [
+    { "visibleBelow": 10000, "tasks": 1 },
+    { "visibleFrom": 10000, "visibleBelow": 30000, "tasks": 2 },
+    { "visibleFrom": 30000, "visibleBelow": 50000, "tasks": 3 },
+    { "visibleFrom": 50000, "tasks": 4 }
+  ],
+  "includedQueues": [
+    "comm-wecredit-whatsapp-prod",
+    "comm-wecredit-sms-prod",
+    "comm-wecredit-csv-whatsapp-prod",
+    "comm-trustfin-whatsapp-prod",
+    "comm-zapcash-whatsapp-prod",
+    "comm-zapcash-rcs-prod",
+    "comm-zapcash-ivr-prod",
+    "comm-zapcash-push-prod",
+    "comm-api-engine-wecredit-sms-prod",
+    "comm-api-engine-trustfin-sms-prod"
+  ],
+  "omittedQueues": [
+    "comm-sdk-error-queue",
+    "comm-priority-deadletter-queue",
+    "comm-non-priority-deadletter-queue",
+    "comm-non-priority-queue",
+    "comm-priority-queue",
+    "comm-uat-priority-deadletter-queue",
+    "comm-uat-priority-queue",
+    "comm-zapcash-prod",
+    "*staging*"
+  ],
+  "omitReason": "Error, DLQ, legacy priority/non-priority, UAT, staging, and legacy comm-zapcash-prod are not campaign send backlog. Alarm metric-math allows 10 MetricStat entries; included list uses that cap (api-engine SMS replaces zapcash-prod).",
+  "metrics": [
+    {
+      "Id": "q1",
+      "Label": "comm-wecredit-whatsapp-prod",
+      "ReturnData": false,
+      "MetricStat": {
+        "Period": 60,
+        "Stat": "Average",
+        "Metric": {
+          "Namespace": "AWS/SQS",
+          "MetricName": "ApproximateNumberOfMessagesVisible",
+          "Dimensions": [{ "Name": "QueueName", "Value": "comm-wecredit-whatsapp-prod" }]
+        }
+      }
+    },
+    {
+      "Id": "q2",
+      "Label": "comm-wecredit-sms-prod",
+      "ReturnData": false,
+      "MetricStat": {
+        "Period": 60,
+        "Stat": "Average",
+        "Metric": {
+          "Namespace": "AWS/SQS",
+          "MetricName": "ApproximateNumberOfMessagesVisible",
+          "Dimensions": [{ "Name": "QueueName", "Value": "comm-wecredit-sms-prod" }]
+        }
+      }
+    },
+    {
+      "Id": "q3",
+      "Label": "comm-wecredit-csv-whatsapp-prod",
+      "ReturnData": false,
+      "MetricStat": {
+        "Period": 60,
+        "Stat": "Average",
+        "Metric": {
+          "Namespace": "AWS/SQS",
+          "MetricName": "ApproximateNumberOfMessagesVisible",
+          "Dimensions": [{ "Name": "QueueName", "Value": "comm-wecredit-csv-whatsapp-prod" }]
+        }
+      }
+    },
+    {
+      "Id": "q4",
+      "Label": "comm-trustfin-whatsapp-prod",
+      "ReturnData": false,
+      "MetricStat": {
+        "Period": 60,
+        "Stat": "Average",
+        "Metric": {
+          "Namespace": "AWS/SQS",
+          "MetricName": "ApproximateNumberOfMessagesVisible",
+          "Dimensions": [{ "Name": "QueueName", "Value": "comm-trustfin-whatsapp-prod" }]
+        }
+      }
+    },
+    {
+      "Id": "q5",
+      "Label": "comm-zapcash-whatsapp-prod",
+      "ReturnData": false,
+      "MetricStat": {
+        "Period": 60,
+        "Stat": "Average",
+        "Metric": {
+          "Namespace": "AWS/SQS",
+          "MetricName": "ApproximateNumberOfMessagesVisible",
+          "Dimensions": [{ "Name": "QueueName", "Value": "comm-zapcash-whatsapp-prod" }]
+        }
+      }
+    },
+    {
+      "Id": "q6",
+      "Label": "comm-zapcash-rcs-prod",
+      "ReturnData": false,
+      "MetricStat": {
+        "Period": 60,
+        "Stat": "Average",
+        "Metric": {
+          "Namespace": "AWS/SQS",
+          "MetricName": "ApproximateNumberOfMessagesVisible",
+          "Dimensions": [{ "Name": "QueueName", "Value": "comm-zapcash-rcs-prod" }]
+        }
+      }
+    },
+    {
+      "Id": "q7",
+      "Label": "comm-zapcash-ivr-prod",
+      "ReturnData": false,
+      "MetricStat": {
+        "Period": 60,
+        "Stat": "Average",
+        "Metric": {
+          "Namespace": "AWS/SQS",
+          "MetricName": "ApproximateNumberOfMessagesVisible",
+          "Dimensions": [{ "Name": "QueueName", "Value": "comm-zapcash-ivr-prod" }]
+        }
+      }
+    },
+    {
+      "Id": "q8",
+      "Label": "comm-zapcash-push-prod",
+      "ReturnData": false,
+      "MetricStat": {
+        "Period": 60,
+        "Stat": "Average",
+        "Metric": {
+          "Namespace": "AWS/SQS",
+          "MetricName": "ApproximateNumberOfMessagesVisible",
+          "Dimensions": [{ "Name": "QueueName", "Value": "comm-zapcash-push-prod" }]
+        }
+      }
+    },
+    {
+      "Id": "q9",
+      "Label": "comm-api-engine-wecredit-sms-prod",
+      "ReturnData": false,
+      "MetricStat": {
+        "Period": 60,
+        "Stat": "Average",
+        "Metric": {
+          "Namespace": "AWS/SQS",
+          "MetricName": "ApproximateNumberOfMessagesVisible",
+          "Dimensions": [{ "Name": "QueueName", "Value": "comm-api-engine-wecredit-sms-prod" }]
+        }
+      }
+    },
+    {
+      "Id": "q10",
+      "Label": "comm-api-engine-trustfin-sms-prod",
+      "ReturnData": false,
+      "MetricStat": {
+        "Period": 60,
+        "Stat": "Average",
+        "Metric": {
+          "Namespace": "AWS/SQS",
+          "MetricName": "ApproximateNumberOfMessagesVisible",
+          "Dimensions": [{ "Name": "QueueName", "Value": "comm-api-engine-trustfin-sms-prod" }]
+        }
+      }
+    },
+    {
+      "Id": "e1",
+      "Label": "Sum of visible messages",
+      "ReturnData": true,
+      "Expression": "FILL(q1,0)+FILL(q2,0)+FILL(q3,0)+FILL(q4,0)+FILL(q5,0)+FILL(q6,0)+FILL(q7,0)+FILL(q8,0)+FILL(q9,0)+FILL(q10,0)"
+    }
+  ]
+}
