@@ -240,10 +240,10 @@ func (h *TemplateHandler) BulkImportTemplates(c *gin.Context) {
 		return
 	}
 	status := http.StatusOK
-	if !dryRun && result.FailedRows == 0 && result.InsertedRows == result.TotalRows {
+	if !dryRun && result.FailedRows == 0 && result.InsertedRows+result.ReactivatedRows == result.TotalRows {
 		status = http.StatusCreated
 	}
-	writeTemplateSuccess(c, status, result, fmt.Sprintf("%d of %d rows imported, %d failed", result.InsertedRows, result.TotalRows, result.FailedRows), nil)
+	writeTemplateSuccess(c, status, result, fmt.Sprintf("%d of %d rows imported, %d reactivated, %d failed", result.InsertedRows, result.TotalRows, result.ReactivatedRows, result.FailedRows), nil)
 }
 
 func writeBulkImportParseError(c *gin.Context, err error) {
