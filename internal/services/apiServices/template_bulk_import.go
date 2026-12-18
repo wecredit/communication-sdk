@@ -21,7 +21,7 @@ func (s *TemplateService) BulkImportTemplates(ctx context.Context, r io.Reader, 
 	if err != nil {
 		return nil, err
 	}
-	result := &BulkTemplateImportResult{DryRun: dryRun, TotalRows: len(rows), CreatedTemplateIds: []int{}, Errors: []BulkTemplateError{}}
+	result := &BulkTemplateImportResult{DryRun: dryRun, TotalRows: len(rows), CreatedTemplateIds: []int{}, ReactivatedTemplateIds: []int{}, Errors: []BulkTemplateError{}}
 	valid := make([]BulkTemplateRow, 0, len(rows))
 	identities := map[string]int{}
 	for _, row := range rows {
@@ -48,12 +48,16 @@ func (s *TemplateService) BulkImportTemplates(ctx context.Context, r io.Reader, 
 			return nil, indexErr
 		}
 
-		validated, validationErr := validateBulkRows(validationIndex, valid, result)
+		validated, reactivations, validationErr := validateBulkRows(validationIndex, valid, result)
 		if validationErr != nil {
 			return nil, validationErr
 		}
 
-		result.ValidRows = len(validated)
+		for _, r := range reactivations {
+			result.ReactivatedTemplateIds = append(result.ReactivatedTemplateIds, r.TemplateId)
+		}
+		result.ReactivatedRows = len(reactivations)
+		result.ValidRows = len(validated) + len(reactivations)
 		result.FailedRows = len(result.Errors)
 		return result, nil
 	}
@@ -61,6 +65,7 @@ func (s *TemplateService) BulkImportTemplates(ctx context.Context, r io.Reader, 
 		return result, errors.New("bulk import contains no valid rows")
 	}
 	var inserted int
+	var reactivated []bulkReactivation
 	var activeInserted int
 	var invalidationVersion int64
 	err = s.WriteDB.WithContext(ctx).Connection(func(conn *gorm.DB) error {
@@ -89,9 +94,12 @@ func (s *TemplateService) BulkImportTemplates(ctx context.Context, r io.Reader, 
 				return indexErr
 			}
 
-			validatedRows, validationErr := validateBulkRows(validationIndex, valid, result)
+			validatedRows, reactivations, validationErr := validateBulkRows(validationIndex, valid, result)
 			if validationErr != nil {
 				return validationErr
+			}
+			if len(validatedRows) == 0 && len(reactivations) == 0 {
+				return errors.New("bulk import contains no valid rows")
 			}
 
 			validated := make([]apiModels.Templatedetails, 0, len(validatedRows))
@@ -104,11 +112,10 @@ func (s *TemplateService) BulkImportTemplates(ctx context.Context, r io.Reader, 
 				t.UpdatedBy = actor
 				validated = append(validated, t)
 			}
-			if len(validated) == 0 {
-				return errors.New("bulk import contains no valid rows")
-			}
-			if err := tx.Session(&gorm.Session{NewDB: true}).Table(config.Configs.TemplateDetailsTable).CreateInBatches(&validated, 200).Error; err != nil {
-				return fmt.Errorf("batch create templates: %w", err)
+			if len(validated) > 0 {
+				if err := tx.Session(&gorm.Session{NewDB: true}).Table(config.Configs.TemplateDetailsTable).CreateInBatches(&validated, 200).Error; err != nil {
+					return fmt.Errorf("batch create templates: %w", err)
+				}
 			}
 			inserted = len(validated)
 			for _, t := range validated {
@@ -117,7 +124,13 @@ func (s *TemplateService) BulkImportTemplates(ctx context.Context, r io.Reader, 
 				}
 				result.CreatedTemplateIds = append(result.CreatedTemplateIds, t.Id)
 			}
-			if activeInserted > 0 {
+			if len(reactivations) > 0 {
+				if err := reactivateBulkTemplates(tx, reactivations, actor); err != nil {
+					return err
+				}
+				reactivated = reactivations
+			}
+			if activeInserted > 0 || len(reactivated) > 0 {
 				var versionErr error
 				invalidationVersion, versionErr = configurationcache.IncrementTemplateVersion(tx, config.Configs.ConfigurationVersionTable)
 				if versionErr != nil {
@@ -130,8 +143,12 @@ func (s *TemplateService) BulkImportTemplates(ctx context.Context, r io.Reader, 
 	if err != nil {
 		return nil, err
 	}
+	for _, r := range reactivated {
+		result.ReactivatedTemplateIds = append(result.ReactivatedTemplateIds, r.TemplateId)
+	}
 	result.InsertedRows = inserted
-	result.ValidRows = inserted
+	result.ReactivatedRows = len(reactivated)
+	result.ValidRows = inserted + len(reactivated)
 	result.FailedRows = len(result.Errors)
 	if invalidationVersion > 0 {
 		publishTemplateInvalidation(invalidationVersion)
@@ -160,9 +177,67 @@ func BulkTemplateImportLimits() (int, int64) {
 // to three locking SELECTs per CSV row, which made a 1,400-row import slow
 // enough to hit the Gateway timeout.
 type bulkValidationIndex struct {
-	duplicates map[string]int
+	duplicates *BulkTemplateDuplicateIndex
 	active     map[string]struct{}
 	stages     map[string]struct{}
+}
+
+// BulkTemplateDuplicateIndex maps exact template identities to existing rows.
+// An identical active row is a duplicate. An identical inactive row is
+// reactivated by an active import row instead of inserting a second copy, so a
+// "deactivate all, re-upload all" refresh restores unchanged templates.
+type BulkTemplateDuplicateIndex struct {
+	active   map[string]int
+	inactive map[string]int
+}
+
+func NewBulkTemplateDuplicateIndex() *BulkTemplateDuplicateIndex {
+	return &BulkTemplateDuplicateIndex{active: make(map[string]int), inactive: make(map[string]int)}
+}
+
+// Add records an existing template. Among identical inactive rows the newest
+// Id is the one reactivated.
+func (i *BulkTemplateDuplicateIndex) Add(t apiModels.Templatedetails) {
+	identity := BulkTemplateIdentity(t)
+	if t.IsActive {
+		i.active[identity] = t.Id
+		return
+	}
+	if existing, ok := i.inactive[identity]; !ok || t.Id > existing {
+		i.inactive[identity] = t.Id
+	}
+}
+
+// Match returns the inactive template Id to reactivate for an import row, zero
+// when the row should be inserted, or ErrTemplateDuplicate when the row would
+// change nothing. A "utility"-named WhatsApp template marked with a non-UTILITY
+// Provider Template Category is not reactivated: sends still pick the utility
+// payload by name, and the Times/Pinnacle category sync deactivates the same
+// mismatch.
+func (i *BulkTemplateDuplicateIndex) Match(t apiModels.Templatedetails) (int, error) {
+	identity := BulkTemplateIdentity(t)
+	if id, ok := i.active[identity]; ok {
+		return 0, fmt.Errorf("%w: template id %d", ErrTemplateDuplicate, id)
+	}
+	id, ok := i.inactive[identity]
+	if !ok {
+		return 0, nil
+	}
+	if !t.IsActive {
+		return 0, fmt.Errorf("%w: template id %d", ErrTemplateDuplicate, id)
+	}
+	category := strings.ToUpper(strings.TrimSpace(t.ProviderTemplateCategory))
+	if t.Channel == "WHATSAPP" && strings.Contains(strings.ToLower(t.TemplateName), "utility") &&
+		category != "" && category != "UTILITY" {
+		return 0, fmt.Errorf("%w: template id %d is a utility template but Provider Template Category is %s; it was not reactivated", ErrTemplateValidation, id, category)
+	}
+	return id, nil
+}
+
+type bulkReactivation struct {
+	Row                      int
+	TemplateId               int
+	ProviderTemplateCategory string
 }
 
 type bulkTemplateScope struct {
@@ -180,7 +255,7 @@ type bulkStageMapping struct {
 
 func buildBulkValidationIndex(tx *gorm.DB, rows []BulkTemplateRow) (*bulkValidationIndex, error) {
 	index := &bulkValidationIndex{
-		duplicates: make(map[string]int),
+		duplicates: NewBulkTemplateDuplicateIndex(),
 		active:     make(map[string]struct{}),
 		stages:     make(map[string]struct{}),
 	}
@@ -215,7 +290,7 @@ func buildBulkValidationIndex(tx *gorm.DB, rows []BulkTemplateRow) (*bulkValidat
 		}
 		for _, template := range existing {
 			normalizeTemplate(&template)
-			index.duplicates[BulkTemplateIdentity(template)] = template.Id
+			index.duplicates.Add(template)
 		}
 	}
 
@@ -243,43 +318,72 @@ func buildBulkValidationIndex(tx *gorm.DB, rows []BulkTemplateRow) (*bulkValidat
 	return index, nil
 }
 
-func validateBulkTemplateFromIndex(index *bulkValidationIndex, template apiModels.Templatedetails) error {
+func validateBulkTemplateFromIndex(index *bulkValidationIndex, template apiModels.Templatedetails) (int, error) {
 	if template.Stage != nil {
 		canonical, err := cache.CanonicalTemplateStage(*template.Stage)
 		if err != nil {
-			return fmt.Errorf("derive stage prerequisites: %w", err)
+			return 0, fmt.Errorf("derive stage prerequisites: %w", err)
 		}
 		parts := strings.SplitN(canonical, ".", 2)
 		whole, _ := strconv.Atoi(parts[0])
 		subStage, _ := strconv.Atoi(parts[1])
 		key := stageConfigurationLockIdentity(template.Process, template.Channel, whole) + fmt.Sprintf("|%d", subStage)
 		if _, ok := index.stages[key]; !ok {
-			return fmt.Errorf("%w: stage mapping is missing for client %q, process/lender %q, channel %q, stage %s: create %s entry for Stage %d and SubStage %d before adding or updating this template", ErrTemplateValidation, template.Client, template.Process, template.Channel, canonical, config.Configs.TemplateStageTable, whole, subStage)
+			return 0, fmt.Errorf("%w: stage mapping is missing for client %q, process/lender %q, channel %q, stage %s: create %s entry for Stage %d and SubStage %d before adding or updating this template", ErrTemplateValidation, template.Client, template.Process, template.Channel, canonical, config.Configs.TemplateStageTable, whole, subStage)
 		}
 	}
 
-	if existingID, ok := index.duplicates[BulkTemplateIdentity(template)]; ok {
-		return fmt.Errorf("%w: template id %d", ErrTemplateDuplicate, existingID)
-	}
-	return nil
+	return index.duplicates.Match(template)
 }
 
-func validateBulkRows(index *bulkValidationIndex, rows []BulkTemplateRow, result *BulkTemplateImportResult) ([]BulkTemplateRow, error) {
+func validateBulkRows(index *bulkValidationIndex, rows []BulkTemplateRow, result *BulkTemplateImportResult) ([]BulkTemplateRow, []bulkReactivation, error) {
 	validated := make([]BulkTemplateRow, 0, len(rows))
+	var reactivations []bulkReactivation
 	for _, row := range rows {
-		if err := validateBulkTemplateFromIndex(index, row.Template); err != nil {
+		reactivateID, err := validateBulkTemplateFromIndex(index, row.Template)
+		if err != nil {
 			if isBulkRowError(err) {
 				result.Errors = append(result.Errors, bulkRowError(row.Row, err))
 				continue
 			}
 
-			return nil, err
+			return nil, nil, err
 		}
 
+		if reactivateID > 0 {
+			reactivations = append(reactivations, bulkReactivation{Row: row.Row, TemplateId: reactivateID, ProviderTemplateCategory: strings.ToUpper(strings.TrimSpace(row.Template.ProviderTemplateCategory))})
+			continue
+		}
 		validated = append(validated, row)
 	}
 
-	return validated, nil
+	return validated, reactivations, nil
+}
+
+// reactivateBulkTemplates turns matched inactive rows back on. A non-blank CSV
+// Provider Template Category replaces the stored one; a blank one keeps it.
+func reactivateBulkTemplates(tx *gorm.DB, reactivations []bulkReactivation, actor string) error {
+	idsByCategory := make(map[string][]int)
+	for _, r := range reactivations {
+		idsByCategory[r.ProviderTemplateCategory] = append(idsByCategory[r.ProviderTemplateCategory], r.TemplateId)
+	}
+	now := adminNow()
+	for category, ids := range idsByCategory {
+		updates := map[string]interface{}{"IsActive": true, "UpdatedOn": now, "UpdatedBy": actor}
+		if category != "" {
+			updates["ProviderTemplateCategory"] = category
+		}
+		update := tx.Session(&gorm.Session{NewDB: true}).Table(config.Configs.TemplateDetailsTable).
+			Where("Id IN ? AND IsActive = ?", ids, false).
+			Updates(updates)
+		if update.Error != nil {
+			return fmt.Errorf("reactivate templates: %w", update.Error)
+		}
+		if update.RowsAffected != int64(len(ids)) {
+			return fmt.Errorf("reactivate templates: updated %d of %d inactive rows", update.RowsAffected, len(ids))
+		}
+	}
+	return nil
 }
 
 func validateAndInsertTemplate(tx *gorm.DB, template *apiModels.Templatedetails) error {
