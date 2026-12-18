@@ -35,13 +35,15 @@ type BulkTemplateError struct {
 	Field   string `json:"field,omitempty"`
 }
 type BulkTemplateImportResult struct {
-	DryRun             bool                `json:"dryRun"`
-	TotalRows          int                 `json:"totalRows"`
-	ValidRows          int                 `json:"validRows"`
-	InsertedRows       int                 `json:"insertedRows"`
-	FailedRows         int                 `json:"failedRows"`
-	CreatedTemplateIds []int               `json:"createdTemplateIds"`
-	Errors             []BulkTemplateError `json:"errors"`
+	DryRun                 bool                `json:"dryRun"`
+	TotalRows              int                 `json:"totalRows"`
+	ValidRows              int                 `json:"validRows"`
+	InsertedRows           int                 `json:"insertedRows"`
+	FailedRows             int                 `json:"failedRows"`
+	CreatedTemplateIds     []int               `json:"createdTemplateIds"`
+	ReactivatedRows        int                 `json:"reactivatedRows"`
+	ReactivatedTemplateIds []int               `json:"reactivatedTemplateIds"`
+	Errors                 []BulkTemplateError `json:"errors"`
 }
 
 func ParseBulkTemplateCSV(r io.Reader, maxRows int, maxBytes int64) ([]BulkTemplateRow, error) {
