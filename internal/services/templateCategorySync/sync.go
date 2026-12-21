@@ -22,6 +22,7 @@ const (
 	timesTemplateListPathDefault       = "/wa/v1/templates/get-list"
 	AppConfigKeyWhatsappVendorBaseURLs = "WHATSAPP_VENDOR_BASE_URLS"
 	defaultTimesTemplateListTimeoutSec = 60
+	missingFromListingError            = "Template not returned by provider listing"
 )
 
 // vendorPanel is one Times/Pinnacle entry from AppConfig WHATSAPP_VENDOR_BASE_URLS.
@@ -618,10 +619,12 @@ func applyCategoryUpdate(vendor, templateName, apiCategory, apiStatus string) (i
 		now := time.Now()
 		touchedAt = &now
 	}
-	updates := categoryUpdatesMap(computed, touchedAt)
+	updates := CategoryUpdatesMap(computed, touchedAt)
+	changedSQL, changedArgs := CategoryChangedPredicate(computed)
 
 	res := database.DBtechWrite.Table(config.Configs.TemplateDetailsTable).
 		Where("Client = ? AND Channel = ? AND Vendor = ? AND TemplateName = ?", categorySyncClient, variables.WhatsApp, vendor, templateName).
+		Where(changedSQL, changedArgs...).
 		Updates(updates)
 	if res.Error != nil {
 		return 0, res.Error
@@ -642,9 +645,10 @@ func deactivateMissingTemplates(vendor string, local map[string]struct{}, pendin
 
 	res := database.DBtechWrite.Table(config.Configs.TemplateDetailsTable).
 		Where("Client = ? AND Channel = ? AND Vendor = ? AND TemplateName IN ?", categorySyncClient, variables.WhatsApp, vendor, names).
+		Where("(IsActive <> 0 OR NOT (Error <=> ?))", missingFromListingError).
 		Updates(map[string]interface{}{
 			"IsActive":  false,
-			"Error":     "Template not returned by provider listing",
+			"Error":     missingFromListingError,
 			"UpdatedOn": time.Now(),
 			"UpdatedBy": categorySyncUpdatedBy,
 		})
