@@ -27,6 +27,62 @@ func TestComputeCategoryUpdate(t *testing.T) {
 	}
 }
 
+func TestCategoryUpdatesMapNeverReactivates(t *testing.T) {
+	approved := templateCategorySync.ComputeCategoryUpdate("promo_v1", "MARKETING", "APPROVED")
+	updates := templateCategorySync.CategoryUpdatesMap(approved, nil)
+	if _, ok := updates["IsActive"]; ok {
+		t.Fatalf("APPROVED must not write IsActive: %#v", updates)
+	}
+	if updates["ProviderTemplateCategory"] != "MARKETING" {
+		t.Fatalf("ProviderTemplateCategory = %v, want MARKETING", updates["ProviderTemplateCategory"])
+	}
+
+	for _, computed := range []templateCategorySync.ApplyCategoryUpdateResult{
+		templateCategorySync.ComputeCategoryUpdate("promo_v1", "MARKETING", "PAUSED"),
+		templateCategorySync.ComputeCategoryUpdate("foo_utility_v1", "MARKETING", "APPROVED"),
+	} {
+		updates := templateCategorySync.CategoryUpdatesMap(computed, nil)
+		if got, ok := updates["IsActive"]; !ok || got != false {
+			t.Fatalf("inactive provider result must write IsActive=false: %#v", updates)
+		}
+	}
+}
+
+func TestCategoryChangedPredicate(t *testing.T) {
+	cases := []struct {
+		name     string
+		computed templateCategorySync.ApplyCategoryUpdateResult
+		wantSQL  string
+	}{
+		{
+			name:     "approved",
+			computed: templateCategorySync.ComputeCategoryUpdate("promo_v1", "MARKETING", "APPROVED"),
+			wantSQL:  "(NOT (ProviderTemplateCategory <=> ?) OR NOT (Error <=> ?) OR CategoryUpdatedOn IS NOT NULL)",
+		},
+		{
+			name:     "not approved",
+			computed: templateCategorySync.ComputeCategoryUpdate("promo_v1", "MARKETING", "PAUSED"),
+			wantSQL:  "(NOT (ProviderTemplateCategory <=> ?) OR NOT (Error <=> ?) OR IsActive <> 0 OR CategoryUpdatedOn IS NOT NULL)",
+		},
+		{
+			name:     "utility drift",
+			computed: templateCategorySync.ComputeCategoryUpdate("foo_utility_v1", "MARKETING", "APPROVED"),
+			wantSQL:  "(NOT (ProviderTemplateCategory <=> ?) OR NOT (Error <=> ?) OR IsActive <> 0)",
+		},
+	}
+
+	for _, tc := range cases {
+		gotSQL, gotArgs := templateCategorySync.CategoryChangedPredicate(tc.computed)
+		if gotSQL != tc.wantSQL {
+			t.Fatalf("%s: sql = %q, want %q", tc.name, gotSQL, tc.wantSQL)
+		}
+		wantArgs := []interface{}{tc.computed.ProviderCategory, tc.computed.Error}
+		if !reflect.DeepEqual(gotArgs, wantArgs) {
+			t.Fatalf("%s: args = %#v, want %#v", tc.name, gotArgs, wantArgs)
+		}
+	}
+}
+
 func TestParseVendorPanelsJSON(t *testing.T) {
 	t.Parallel()
 	raw := `[
