@@ -67,7 +67,7 @@ func TestCategoryChangedPredicate(t *testing.T) {
 		{
 			name:     "utility drift",
 			computed: templateCategorySync.ComputeCategoryUpdate("foo_utility_v1", "MARKETING", "APPROVED"),
-			wantSQL:  "(NOT (ProviderTemplateCategory <=> ?) OR NOT (Error <=> ?) OR IsActive <> 0)",
+			wantSQL:  "(NOT (ProviderTemplateCategory <=> ?) OR NOT (Error <=> ?) OR IsActive <> 0 OR CategoryUpdatedOn IS NULL)",
 		},
 	}
 

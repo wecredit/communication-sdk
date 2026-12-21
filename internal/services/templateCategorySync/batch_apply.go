@@ -160,7 +160,9 @@ func CategoryChangedPredicate(computed ApplyCategoryUpdateResult) (string, []int
 	if !computed.IsActive {
 		conds = append(conds, "IsActive <> 0")
 	}
-	if !computed.TouchCategoryOn {
+	if computed.TouchCategoryOn {
+		conds = append(conds, "CategoryUpdatedOn IS NULL")
+	} else {
 		conds = append(conds, "CategoryUpdatedOn IS NOT NULL")
 	}
 
