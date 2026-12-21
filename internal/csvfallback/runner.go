@@ -7,11 +7,9 @@ import (
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/wecredit/communication-sdk/config"
 	internalredis "github.com/wecredit/communication-sdk/internal/redis"
 	"github.com/wecredit/communication-sdk/sdk/queue"
 	"github.com/wecredit/communication-sdk/sdk/utils"
-	"github.com/wecredit/communication-sdk/sdk/variables"
 )
 
 // StartRequest is the admin/API payload to begin or resume a publish job.
@@ -22,9 +20,11 @@ type StartRequest struct {
 	Bucket  string `json:"bucket"`
 	DryRun  bool   `json:"dryRun"`
 	// Resume defaults to true when nil (continue from Redis lastLineNo).
-	Resume *bool `json:"resume"`
-	Batch  int   `json:"batch"`
+	Resume *bool  `json:"resume"`
+	Batch  int    `json:"batch"`
 	Client string `json:"client"`
+	// Lane selects client/channel/schema/queue (default wecredit-whatsapp).
+	Lane string `json:"lane"`
 	// ReplaceUpload is set by multipart when a new CSV was just written for this jobName.
 	// When true and Redis status is DONE, resume defaults to false so the new file is published.
 	ReplaceUpload bool `json:"-"`
@@ -59,20 +59,26 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		return state, err
 	}
 
+	lane, err := ResolveLane(req.Lane)
+	if err != nil {
+		return state, err
+	}
+	req.Lane = lane.ID
+
 	s3Key := strings.TrimSpace(req.S3Key)
 	bucket := strings.TrimSpace(req.Bucket)
 	csvPath := strings.TrimSpace(req.CSVPath)
 
 	switch {
 	case s3Key != "":
-		if err := ValidateAllowedS3Key(req.JobName, s3Key); err != nil {
+		if err := ValidateAllowedS3Key(lane, req.JobName, s3Key); err != nil {
 			return state, err
 		}
 		if bucket == "" {
 			bucket = FallbackS3Bucket()
 		}
 		if bucket == "" {
-			return state, fmt.Errorf("CSV_WHATSAPP_FALLBACK_S3_BUCKET is required for s3Key")
+			return state, fmt.Errorf("%s is required for s3Key", S3BucketEnvName)
 		}
 	case csvPath != "":
 		resolvedPath, resolveErr := ResolveAllowedCSVPath(csvPath)
@@ -86,11 +92,11 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		if bucket == "" {
 			bucket = FallbackS3Bucket()
 		}
-		if err := ValidateAllowedS3Key(req.JobName, s3Key); err != nil {
+		if err := ValidateAllowedS3Key(lane, req.JobName, s3Key); err != nil {
 			return state, err
 		}
 		if bucket == "" {
-			return state, fmt.Errorf("CSV_WHATSAPP_FALLBACK_S3_BUCKET is required for s3Key")
+			return state, fmt.Errorf("%s is required for s3Key", S3BucketEnvName)
 		}
 	case strings.TrimSpace(existing.FilePath) != "":
 		resolvedPath, resolveErr := ResolveAllowedCSVPath(existing.FilePath)
@@ -104,10 +110,10 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 
 	client := strings.TrimSpace(req.Client)
 	if client == "" {
-		client = variables.WeCredit
+		client = lane.Client
 	}
-	if !strings.EqualFold(client, variables.WeCredit) {
-		return state, fmt.Errorf("only client=wecredit is supported for csv whatsapp fallback")
+	if !strings.EqualFold(client, lane.Client) {
+		return state, fmt.Errorf("lane %s requires client=%s", lane.ID, lane.Client)
 	}
 
 	resume := req.resumeOrDefault()
@@ -129,10 +135,10 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		return state, fmt.Errorf("job %s is already running", req.JobName)
 	}
 
-	queueURL := config.Configs.AwsWeCreditCsvWhatsappQueueUrl
+	queueURL := lane.QueueURL()
 	if !req.DryRun && strings.TrimSpace(queueURL) == "" {
 		_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
-		return state, fmt.Errorf("AWS_WECREDIT_CSV_WHATSAPP_QUEUE_URL is required")
+		return state, fmt.Errorf("%s is required", lane.QueueURLEnvName())
 	}
 	if !req.DryRun && queue.SQSClient == nil {
 		_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
@@ -186,6 +192,7 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		Resume:       resume,
 		BatchSize:    ClampBatchSize(req.Batch),
 		Client:       client,
+		Lane:         lane,
 		SQS:          queue.SQSClient,
 		Redis:        rdb,
 		RunLockToken: lockToken,

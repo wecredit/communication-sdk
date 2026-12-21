@@ -207,3 +207,28 @@ func TestGenerateMarketingCampaignDedupKey(t *testing.T) {
 		t.Fatal("WeCredit WA must share one key across processes until FlushAll")
 	}
 }
+
+func TestGenerateMarketingCampaignDedupKeyZapCashPerLoan(t *testing.T) {
+	loan := sdkModels.CommApiRequestBody{
+		Mobile:            "7014850582",
+		Client:            "zapcash",
+		Channel:           "RCS",
+		ApplicationNumber: "APP-1",
+		Stage:             12.3,
+		CampaignDate:      "2026-12-18",
+		CollectionSlot:    "Slot-1",
+	}
+	if got := channelHelper.GenerateMarketingCampaignDedupKey(loan); got != "zapcash_rcs_APP-1_12.30_2026-12-18_slot-1" {
+		t.Fatalf("got %q", got)
+	}
+	otherLoan := loan
+	otherLoan.ApplicationNumber = "APP-2"
+	if channelHelper.GenerateMarketingCampaignDedupKey(otherLoan) == channelHelper.GenerateMarketingCampaignDedupKey(loan) {
+		t.Fatal("two loans on one phone must not share a key")
+	}
+	noLoan := loan
+	noLoan.ApplicationNumber = ""
+	if got := channelHelper.GenerateMarketingCampaignDedupKey(noLoan); got != "zapcash_rcs_phone:7014850582_12.30_2026-12-18_slot-1" {
+		t.Fatalf("phone fallback got %q", got)
+	}
+}

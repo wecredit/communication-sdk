@@ -85,8 +85,14 @@ func (s S3ObjectStore) PresignPut(bucket, key, contentType string, ttl time.Dura
 	return url, nil
 }
 
-// FallbackS3Bucket returns CSV_WHATSAPP_FALLBACK_S3_BUCKET.
+// S3BucketEnvName is the ENV operators set for the shared CSV fallback bucket.
+const S3BucketEnvName = "CSV_FALLBACK_S3_BUCKET"
+
+// FallbackS3Bucket returns CSV_FALLBACK_S3_BUCKET, else the legacy CSV_WHATSAPP_FALLBACK_S3_BUCKET.
 func FallbackS3Bucket() string {
+	if b := strings.TrimSpace(config.Configs.CsvFallbackS3Bucket); b != "" {
+		return b
+	}
 	return strings.TrimSpace(config.Configs.CsvWhatsappFallbackS3Bucket)
 }
 
@@ -102,8 +108,13 @@ func FallbackS3Prefix() string {
 	return prefix
 }
 
-// BuildUploadS3Key builds csvfallback/{job}/{YYYY-MM-DD}/{uuid}.csv under the configured prefix.
-func BuildUploadS3Key(jobName string, now time.Time) (string, error) {
+// LaneS3Prefix returns {prefix}{lane}/, the lane's folder in the shared bucket.
+func LaneS3Prefix(lane Lane) string {
+	return FallbackS3Prefix() + lane.ID + "/"
+}
+
+// BuildUploadS3Key builds csvfallback/{lane}/{job}/{YYYY-MM-DD}/{uuid}.csv under the configured prefix.
+func BuildUploadS3Key(lane Lane, jobName string, now time.Time) (string, error) {
 	jobName, err := ValidateJobName(jobName)
 	if err != nil {
 		return "", err
@@ -116,11 +127,12 @@ func BuildUploadS3Key(jobName string, now time.Time) (string, error) {
 		loc = time.FixedZone("IST", 5*3600+30*60)
 	}
 	day := now.In(loc).Format("2006-01-02")
-	return FallbackS3Prefix() + jobName + "/" + day + "/" + uuid.NewString() + ".csv", nil
+	return LaneS3Prefix(lane) + jobName + "/" + day + "/" + uuid.NewString() + ".csv", nil
 }
 
-// ValidateAllowedS3Key ensures key is under prefix and includes the jobName path segment.
-func ValidateAllowedS3Key(jobName, key string) error {
+// ValidateAllowedS3Key ensures key is under the lane folder and the jobName path segment.
+// WeCredit WhatsApp also accepts pre-lane {prefix}{job}/ keys still held in Redis job state.
+func ValidateAllowedS3Key(lane Lane, jobName, key string) error {
 	jobName, err := ValidateJobName(jobName)
 	if err != nil {
 		return err
@@ -136,8 +148,10 @@ func ValidateAllowedS3Key(jobName, key string) error {
 	if !strings.HasPrefix(key, prefix) {
 		return fmt.Errorf("s3Key must start with %s", prefix)
 	}
-	want := prefix + jobName + "/"
-	if !strings.HasPrefix(key, want) {
+	want := LaneS3Prefix(lane) + jobName + "/"
+	legacy := lane.ID == LaneWeCreditWhatsapp && !isLaneID(jobName) &&
+		strings.HasPrefix(key, prefix+jobName+"/")
+	if !strings.HasPrefix(key, want) && !legacy {
 		return fmt.Errorf("s3Key must be under %s for this job", want)
 	}
 	if !strings.HasSuffix(strings.ToLower(key), ".csv") {
@@ -157,20 +171,30 @@ type CreateUploadResult struct {
 }
 
 // CreatePresignedUpload builds a PUT URL for the browser (15 min TTL, text/csv).
+// laneID defaults to wecredit-whatsapp when blank.
 func CreatePresignedUpload(store ObjectStore, jobName string, now time.Time) (CreateUploadResult, error) {
+	return CreatePresignedUploadForLane(store, LaneWeCreditWhatsapp, jobName, now)
+}
+
+// CreatePresignedUploadForLane builds a PUT URL for a specific CSV lane.
+func CreatePresignedUploadForLane(store ObjectStore, laneID, jobName string, now time.Time) (CreateUploadResult, error) {
 	var out CreateUploadResult
+	lane, err := ResolveLane(laneID)
+	if err != nil {
+		return out, err
+	}
 	bucket := FallbackS3Bucket()
 	if bucket == "" {
-		return out, fmt.Errorf("CSV_WHATSAPP_FALLBACK_S3_BUCKET is required")
+		return out, fmt.Errorf("%s is required", S3BucketEnvName)
 	}
 	if store == nil {
 		return out, fmt.Errorf("s3 client not initialized")
 	}
-	jobName, err := ValidateJobName(jobName)
+	jobName, err = ValidateJobName(jobName)
 	if err != nil {
 		return out, err
 	}
-	key, err := BuildUploadS3Key(jobName, now)
+	key, err := BuildUploadS3Key(lane, jobName, now)
 	if err != nil {
 		return out, err
 	}
@@ -201,7 +225,7 @@ func OpenCSVReader(store ObjectStore, csvPath, bucket, s3Key string) (io.ReadClo
 			bucket = FallbackS3Bucket()
 		}
 		if bucket == "" {
-			return nil, fmt.Errorf("CSV_WHATSAPP_FALLBACK_S3_BUCKET is required for s3Key")
+			return nil, fmt.Errorf("%s is required for s3Key", S3BucketEnvName)
 		}
 		if store == nil {
 			return nil, fmt.Errorf("s3 client not initialized")

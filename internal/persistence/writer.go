@@ -40,6 +40,9 @@ var writeRecordsAttempt = func(ctx context.Context, records []Record) error {
 	if len(records) > 0 && IsZapCashCoreMapper(records[0].Mapper) {
 		return writeRecords(ctx, database.DBZapCashV1, records)
 	}
+	if len(records) > 0 && IsCsvFallbackMapper(records[0].Mapper) {
+		return writeRecords(ctx, database.DBtechWrite, records)
+	}
 
 	if len(records) == 0 {
 		return nil
@@ -187,7 +190,7 @@ func Start(ctx context.Context) error {
 	if runtime.redis == nil {
 		return fmt.Errorf("async persistence configured but Redis is unavailable")
 	}
-	needsMarketing, needsTrustfinMarketing, needsCore := asyncLaneDatabaseNeeds()
+	needsMarketing, needsTrustfinMarketing, needsCore, needsTech := asyncLaneDatabaseNeeds()
 	if needsMarketing && database.DBMarketing == nil {
 		return fmt.Errorf("async persistence configured but Marketing database is unavailable")
 	}
@@ -196,6 +199,9 @@ func Start(ctx context.Context) error {
 	}
 	if needsCore && database.DBZapCashV1 == nil {
 		return fmt.Errorf("async persistence configured but ZapCash Core database is unavailable")
+	}
+	if needsTech && database.DBtechWrite == nil {
+		return fmt.Errorf("async persistence configured but communication Tech database is unavailable")
 	}
 	if err := VerifyRedisSafety(ctx, runtime.redis, config.Configs.RedisAddress); err != nil {
 		return err
@@ -797,7 +803,7 @@ func businessIdentity(record Record) string {
 	if IsZapCashCoreMapper(record.Mapper) {
 		return record.Mapper + "\x00" + strings.TrimSpace(record.CommID)
 	}
-	if IsApiEngineSMSMapper(record.Mapper) {
+	if IsApiEngineSMSMapper(record.Mapper) || IsCsvFallbackMapper(record.Mapper) {
 		return record.Mapper + "\x00" + strings.TrimSpace(record.EventID)
 	}
 	canonical := strings.ToLower(strings.TrimSpace(record.Source)) + "\x00" +
@@ -807,13 +813,17 @@ func businessIdentity(record Record) string {
 }
 
 // asyncLaneDatabaseNeeds reports which SQL pools enabled async lanes require.
-func asyncLaneDatabaseNeeds() (needsMarketing, needsTrustfinMarketing, needsCore bool) {
+func asyncLaneDatabaseNeeds() (needsMarketing, needsTrustfinMarketing, needsCore, needsTech bool) {
 	for key := range supportedChannels {
 		parts := strings.SplitN(key, ":", 2)
 		if len(parts) != 2 || !AsyncEnabled(parts[0], parts[1]) {
 			continue
 		}
 
+		if strings.EqualFold(parts[0], "csvfallback") {
+			needsTech = true
+			continue
+		}
 		if strings.EqualFold(parts[0], "zapcash") {
 			needsCore = true
 			continue
@@ -825,7 +835,7 @@ func asyncLaneDatabaseNeeds() (needsMarketing, needsTrustfinMarketing, needsCore
 		needsMarketing = true
 	}
 
-	return needsMarketing, needsTrustfinMarketing, needsCore
+	return needsMarketing, needsTrustfinMarketing, needsCore, needsTech
 }
 
 func businessLockKey(lane string, record Record) string {

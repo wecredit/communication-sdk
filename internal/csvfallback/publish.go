@@ -91,6 +91,7 @@ type PublishOptions struct {
 	BatchSize    int
 	BatchDelay   time.Duration
 	Client       string
+	Lane         Lane
 	SQS          *sqs.SQS
 	Redis        *goredis.Client
 	Now          func() time.Time
@@ -131,8 +132,11 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 	if opts.BatchDelay <= 0 {
 		opts.BatchDelay = defaultBatchDelay
 	}
+	if opts.Lane.ID == "" {
+		opts.Lane = MustLane(LaneWeCreditWhatsapp)
+	}
 	if opts.Client == "" {
-		opts.Client = variables.WeCredit
+		opts.Client = opts.Lane.Client
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -220,7 +224,7 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 	}
 
 	if !opts.DryRun && strings.TrimSpace(opts.QueueURL) == "" {
-		return out, fmt.Errorf("AWS_WECREDIT_CSV_WHATSAPP_QUEUE_URL is required (refuse publish when blank)")
+		return out, fmt.Errorf("%s is required (refuse publish when blank)", opts.Lane.QueueURLEnvName())
 	}
 	if !opts.DryRun && opts.SQS == nil {
 		return out, fmt.Errorf("SQS client is not initialized")
@@ -246,7 +250,7 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 	}
 	defer f.Close()
 
-	if pastWeCreditWhatsappCutoff(opts.Now()) && !opts.DryRun {
+	if pastLaneCutoff(opts.Lane, opts.Now()) && !opts.DryRun {
 		state.Status = JobStatusPaused
 		state.LastLineNo = afterLine
 		state.PublishedCount = out.PublishedCount
@@ -302,9 +306,9 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		return out, cause
 	}
 
-	// Pause is cooperative at batch boundaries (20:00 IST or API pauseRequested).
+	// Pause is cooperative at batch boundaries (lane IST cutoff or API pauseRequested).
 	shouldPause := func() bool {
-		if pastWeCreditWhatsappCutoff(opts.Now()) {
+		if pastLaneCutoff(opts.Lane, opts.Now()) {
 			return true
 		}
 		if opts.DryRun {
@@ -425,7 +429,7 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		return nil
 	}
 
-	err = StreamRows(f, afterLine, func(row Row) error {
+	err = StreamRowsForSchema(f, afterLine, opts.Lane.Schema, func(row Row) error {
 		if err := maybeRefreshLock(); err != nil {
 			return err
 		}
@@ -504,15 +508,28 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 	return out, nil
 }
 
-var errPaused = fmt.Errorf("csvfallback paused (20:00 IST or API pause)")
+var errPaused = fmt.Errorf("csvfallback paused (lane IST cutoff or API pause)")
+
+func pastLaneCutoff(lane Lane, now time.Time) bool {
+	hour := lane.CutoffHour
+	if hour <= 0 {
+		hour = istSendCutoffHour
+	}
+	return now.In(istLocation).Hour() >= hour
+}
 
 func pastWeCreditWhatsappCutoff(now time.Time) bool {
-	return now.In(istLocation).Hour() >= istSendCutoffHour
+	return pastLaneCutoff(MustLane(LaneWeCreditWhatsapp), now)
 }
 
 // PastWeCreditWhatsappCutoff reports whether now is at/after the 20:00 IST publish stop.
 func PastWeCreditWhatsappCutoff(now time.Time) bool {
 	return pastWeCreditWhatsappCutoff(now)
+}
+
+// PastLaneCutoff reports whether now is at/after the lane publish stop hour IST.
+func PastLaneCutoff(lane Lane, now time.Time) bool {
+	return pastLaneCutoff(lane, now)
 }
 
 func buildPayload(
@@ -521,7 +538,134 @@ func buildPayload(
 	row Row,
 	catalogCache map[string][]internalredis.WhatsappTemplateCatalogEntry,
 ) (sdkModels.CommApiRequestBody, error) {
+	switch opts.Lane.Schema {
+	case SchemaMarketingSMS:
+		return buildMarketingSMSPayload(opts, row)
+	case SchemaZapCash:
+		return buildZapCashPayload(opts, row)
+	default:
+		return buildMarketingWAPayload(ctx, opts, row, catalogCache)
+	}
+}
+
+func buildMarketingSMSPayload(opts PublishOptions, row Row) (sdkModels.CommApiRequestBody, error) {
 	client := opts.Client
+	if client == "" {
+		client = opts.Lane.Client
+	}
+	payload := sdkModels.CommApiRequestBody{
+		Client:                 client,
+		Channel:                variables.SMS,
+		ProcessName:            row.Process,
+		Mobile:                 row.Phone,
+		Source:                 Source,
+		SourceRowId:            row.LineNo,
+		EventId:                EventID(opts.JobName, opts.RunID, row.LineNo),
+		IsPriority:             true,
+		Vendor:                 strings.ToUpper(row.Vendor),
+		TemplateReference:      row.TemplateReference,
+		TemplateVariableValues: row.VariablesValue,
+		PaymentLink:            firstNonEmpty(row.Link, row.PaymentLink),
+		Base:                   row.Base,
+		BatchId:                row.BatchId,
+		UploadedBy:             row.UploadedBy,
+		ScheduledAt:            row.ScheduledAt,
+		CommId:                 sdkServices.GenerateCommID(client),
+	}
+	if !row.ScheduledAt.IsZero() {
+		payload.CampaignDate = row.ScheduledAt.In(istLocation).Format("2006-01-02")
+	} else {
+		payload.CampaignDate = opts.Now().In(istLocation).Format("2006-01-02")
+	}
+	return payload, nil
+}
+
+// buildZapCashPayload maps a collection row onto the lane channel. The consumer
+// resolves the template from Process + Stage, as on the nurture path.
+func buildZapCashPayload(opts PublishOptions, row Row) (sdkModels.CommApiRequestBody, error) {
+	client := opts.Client
+	if client == "" {
+		client = opts.Lane.Client
+	}
+	channel := strings.ToUpper(strings.TrimSpace(opts.Lane.Channel))
+	paymentLink := firstNonEmpty(row.PaymentLink, row.Link)
+	if ZapCashRowNeedsPaymentLink(channel, row.Stage) && paymentLink == "" {
+		return sdkModels.CommApiRequestBody{}, fmt.Errorf("line %d: PaymentLink required for collection %s stage %.2f", row.LineNo, channel, row.Stage)
+	}
+	if channel == variables.PUSH && len(row.DeviceTokens) == 0 {
+		return sdkModels.CommApiRequestBody{}, fmt.Errorf("line %d: DeviceTokens required for PUSH", row.LineNo)
+	}
+	process := strings.TrimSpace(row.ProcessName)
+	if process == "" {
+		process = "zapcash"
+	}
+	campaignDate := strings.TrimSpace(row.CampaignDate)
+	if campaignDate == "" {
+		campaignDate = opts.Now().In(istLocation).Format("2006-01-02")
+	}
+	slot := strings.TrimSpace(row.CollectionSlot)
+	if slot == "" {
+		slot = "slot-1"
+	}
+	payload := sdkModels.CommApiRequestBody{
+		Client:             client,
+		Channel:            channel,
+		ProcessName:        process,
+		Mobile:             row.Phone,
+		Source:             Source,
+		SourceRowId:        row.LineNo,
+		EventId:            EventID(opts.JobName, opts.RunID, row.LineNo),
+		IsPriority:         channel != variables.PUSH,
+		Vendor:             strings.ToUpper(row.Vendor),
+		TemplateReference:  firstNonEmpty(row.TemplateReference, row.TemplateName),
+		Stage:              row.Stage,
+		CustomerName:       row.CustomerName,
+		LoanId:             row.ApplicationNumber,
+		ApplicationNumber:  row.ApplicationNumber,
+		EmiAmount:          row.EmiAmount,
+		DueDate:            row.DueDate,
+		PaymentLink:        paymentLink,
+		TotalPayableAmount: row.TotalPayableAmount,
+		TodayPayableAmount: row.TodayPayableAmount,
+		SavingAmount:       row.SavingAmount,
+		BounceCharge:       row.BounceCharge,
+		CampaignDate:       campaignDate,
+		CollectionSlot:     slot,
+		BatchId:            row.BatchId,
+		UploadedBy:         row.UploadedBy,
+		CommId:             sdkServices.GenerateCommID(client),
+	}
+	if channel == variables.PUSH {
+		payload.DeviceTokens = row.DeviceTokens
+		payload.UserId = row.UserId
+		payload.NotificationEvent = row.NotificationEvent
+		payload.DeepLink = row.DeepLink
+		payload.Description = row.Description
+	}
+	return payload, nil
+}
+
+// ZapCashRowNeedsPaymentLink mirrors the nurture rule: collection stages 11–13
+// on WhatsApp/RCS are not sent without a payment link.
+func ZapCashRowNeedsPaymentLink(channel string, stage float64) bool {
+	channel = strings.ToUpper(strings.TrimSpace(channel))
+	if channel != variables.WhatsApp && channel != variables.RCS {
+		return false
+	}
+	whole := int(stage)
+	return whole >= 11 && whole <= 13
+}
+
+func buildMarketingWAPayload(
+	ctx context.Context,
+	opts PublishOptions,
+	row Row,
+	catalogCache map[string][]internalredis.WhatsappTemplateCatalogEntry,
+) (sdkModels.CommApiRequestBody, error) {
+	client := opts.Client
+	if client == "" {
+		client = opts.Lane.Client
+	}
 	payload := sdkModels.CommApiRequestBody{
 		Client:                 client,
 		Channel:                variables.WhatsApp,

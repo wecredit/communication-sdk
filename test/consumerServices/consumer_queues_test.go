@@ -463,6 +463,25 @@ func TestZapCashPushClaimSealStopsBlankRedelivery(t *testing.T) {
 	}
 }
 
+func TestCsvFallbackPushOutputSummarizesDevices(t *testing.T) {
+	sent := services.CsvFallbackPushOutput(push.Result{AckSQS: true, Submitted: 1, FailedFinal: 1}, "fcm-1", "")
+	if sent["IsSent"] != true || sent["TransactionId"] != "fcm-1" {
+		t.Fatalf("partial send = %+v", sent)
+	}
+	failed := services.CsvFallbackPushOutput(push.Result{
+		AckSQS:       true,
+		FailedFinal:  1,
+		OutputAudits: []map[string]interface{}{{"ErrorCode": " UNREGISTERED "}},
+	}, "", "push failed")
+	if failed["IsSent"] != false || failed["ResponseMessage"] != "UNREGISTERED" {
+		t.Fatalf("failed = %+v", failed)
+	}
+	blank := services.CsvFallbackPushOutput(push.Result{AckSQS: true}, "", "")
+	if blank["ResponseMessage"] == "" {
+		t.Fatalf("a terminal row needs a reason: %+v", blank)
+	}
+}
+
 func TestPushFinishedAttemptDeletesLikeOtherChannels(t *testing.T) {
 	if !services.PushAttemptDeletesSQS(push.Result{AckSQS: true, Submitted: 1}) {
 		t.Fatal("a finished PUSH attempt must delete the SQS message")

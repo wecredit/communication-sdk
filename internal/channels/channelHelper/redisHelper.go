@@ -54,6 +54,18 @@ func GenerateMarketingCampaignDedupKey(data sdkModels.CommApiRequestBody) string
 		return fmt.Sprintf("%s_%s_%s", client, strings.ToLower(channel), mobile)
 	}
 
+	// ZapCash CSV rows are per loan, stage, day and slot (the nurture EventId
+	// identity); a borrower with two loans at one stage gets both.
+	if client == "zapcash" {
+		subject := strings.TrimSpace(data.ApplicationNumber)
+		if subject == "" {
+			subject = "phone:" + mobile
+		}
+		return fmt.Sprintf("zapcash_%s_%s_%.2f_%s_%s",
+			strings.ToLower(channel), subject, data.Stage,
+			strings.TrimSpace(data.CampaignDate), strings.ToLower(strings.TrimSpace(data.CollectionSlot)))
+	}
+
 	campaign := strings.ToLower(strings.TrimSpace(data.ProcessName))
 	key := fmt.Sprintf("%s_%s_%s_%s", mobile, client, campaign, channel)
 

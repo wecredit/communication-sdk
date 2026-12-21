@@ -24,7 +24,13 @@ const (
 	MapperZapCashWhatsappCore = "zapcash_whatsapp_core_v1"
 	MapperZapCashIvrCore      = "zapcash_ivr_core_v1"
 	MapperZapCashPushCore     = "zapcash_push_core_v1"
+	MapperCsvFallback         = "csv_fallback_audit_v1"
 )
+
+// IsCsvFallbackMapper is true for Tech CSV Marketing-bypass audit writers.
+func IsCsvFallbackMapper(mapper string) bool {
+	return strings.TrimSpace(mapper) == MapperCsvFallback
+}
 
 var ErrMissingHitAt = errors.New("terminal result is missing HitAt")
 
@@ -162,6 +168,91 @@ func ApiEngineSMSRecord(data sdkModels.CommApiRequestBody, output map[string]int
 		Tag1:              strings.TrimSpace(accountName),
 		Tag2:              strings.TrimSpace(senderID),
 	}, nil
+}
+
+// CsvFallbackRecord builds a Tech CSV audit stream entry.
+// Client/Channel are the async lane keys (csvfallback / wecredit-whatsapp, …).
+// AuditKey carries the Tech table name so the writer stays table-agnostic.
+func CsvFallbackRecord(
+	asyncClient, asyncChannel, auditTable string,
+	data sdkModels.CommApiRequestBody,
+	output map[string]interface{},
+	terminal redisModels.MobileChannelRedisData,
+) (Record, error) {
+	hitAt, err := terminalHitAt(terminal)
+	if err != nil {
+		return Record{}, err
+	}
+	eventID := strings.TrimSpace(data.EventId)
+	if eventID == "" {
+		return Record{}, fmt.Errorf("csvfallback record requires EventId")
+	}
+	table := strings.TrimSpace(auditTable)
+	if table == "" {
+		return Record{}, fmt.Errorf("csvfallback record requires audit table")
+	}
+	transactionID := firstNonBlank(terminal.ProviderMessageID, terminal.TransactionId, mapString(output, "TransactionId"))
+	isSent := mapBool(output, "IsSent") || strings.EqualFold(terminal.Outcome, "submitted") || strings.EqualFold(terminal.Outcome, "sent")
+	auditJSON, err := json.Marshal(CsvFallbackAuditBody(data))
+	if err != nil {
+		return Record{}, fmt.Errorf("csvfallback audit body: %w", err)
+	}
+	return Record{
+		InputJSON:         string(auditJSON),
+		Mapper:            MapperCsvFallback,
+		EventID:           eventID,
+		AuditKey:          table,
+		Source:            strings.TrimSpace(data.Source),
+		SourceRowID:       data.SourceRowId,
+		Channel:           strings.TrimSpace(asyncChannel),
+		Client:            strings.TrimSpace(asyncClient),
+		Vendor:            strings.TrimSpace(data.Vendor),
+		Process:           strings.TrimSpace(data.ProcessName),
+		CommID:            strings.TrimSpace(data.CommId),
+		TransactionID:     transactionID,
+		ProviderMessageID: firstNonBlank(terminal.ProviderMessageID, transactionID),
+		Outcome:           strings.TrimSpace(terminal.Outcome),
+		ErrorMessage:      firstNonBlank(terminal.ErrorMessage, mapString(output, "ResponseMessage")),
+		TemplateReference: strings.TrimSpace(data.TemplateReference),
+		HitAt:             hitAt,
+		Mobile:            strings.TrimSpace(data.Mobile),
+		AppID:             firstNonBlank(mapString(output, "AppId"), strings.TrimSpace(data.AppId)),
+		IsSent:            isSent,
+		Tag1:              strings.TrimSpace(data.Tag1),
+		Tag2:              strings.TrimSpace(data.Tag2),
+		DynamicMobile:     strings.TrimSpace(data.DynamicMobile),
+		VariablesValue:    strings.TrimSpace(data.TemplateVariableValues),
+	}, nil
+}
+
+// CsvFallbackAuditBody keeps only the request fields the Tech CSV audit row
+// stores; device tokens and template bodies stay out of the stream.
+func CsvFallbackAuditBody(data sdkModels.CommApiRequestBody) sdkModels.CommApiRequestBody {
+	return sdkModels.CommApiRequestBody{
+		EventId:                data.EventId,
+		CommId:                 data.CommId,
+		Client:                 data.Client,
+		Channel:                data.Channel,
+		ProcessName:            data.ProcessName,
+		Mobile:                 data.Mobile,
+		Vendor:                 data.Vendor,
+		TemplateReference:      data.TemplateReference,
+		AppId:                  data.AppId,
+		TemplateVariableValues: data.TemplateVariableValues,
+		PaymentLink:            data.PaymentLink,
+		Tag1:                   data.Tag1,
+		Tag2:                   data.Tag2,
+		DynamicMobile:          data.DynamicMobile,
+		BatchId:                data.BatchId,
+		UploadedBy:             data.UploadedBy,
+		Source:                 data.Source,
+		SourceRowId:            data.SourceRowId,
+		Stage:                  data.Stage,
+		ApplicationNumber:      data.ApplicationNumber,
+		CustomerName:           data.CustomerName,
+		CampaignDate:           data.CampaignDate,
+		CollectionSlot:         data.CollectionSlot,
+	}
 }
 
 func MarketingWhatsappRecord(data sdkModels.CommApiRequestBody, output map[string]interface{}, terminal redisModels.MobileChannelRedisData) (Record, error) {
@@ -560,6 +651,14 @@ func recordFromMessage(message redislib.XMessage) (Record, error) {
 
 		if record.InputJSON == "" && record.OutputJSON == "" {
 			return Record{}, fmt.Errorf("zapcash core record requires input or output audit")
+		}
+
+	case MapperCsvFallback:
+		if record.EventID == "" {
+			return Record{}, fmt.Errorf("csvfallback record requires EventId")
+		}
+		if strings.TrimSpace(record.AuditKey) == "" {
+			return Record{}, fmt.Errorf("csvfallback record requires audit table")
 		}
 
 	default:

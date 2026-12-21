@@ -2,6 +2,7 @@ package persistence
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
@@ -10,7 +11,9 @@ import (
 	"time"
 
 	"github.com/wecredit/communication-sdk/config"
+	"github.com/wecredit/communication-sdk/internal/database"
 	commredis "github.com/wecredit/communication-sdk/internal/redis"
+	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
 	"github.com/wecredit/communication-sdk/sdk/variables"
 	"gorm.io/gorm"
 )
@@ -46,6 +49,9 @@ func writeRecords(ctx context.Context, db *gorm.DB, records []Record) error {
 		if IsZapCashCoreMapper(records[0].Mapper) {
 			return fmt.Errorf("ZapCash Core database is unavailable")
 		}
+		if IsCsvFallbackMapper(records[0].Mapper) {
+			return fmt.Errorf("communication Tech database is unavailable")
+		}
 		return fmt.Errorf("Marketing database is unavailable")
 	}
 	deduped := dedupeRecords(records)
@@ -58,6 +64,8 @@ func writeRecords(ctx context.Context, db *gorm.DB, records []Record) error {
 		return writeApiEngineSMS(ctx, db, deduped)
 	case MapperZapCashRcsCore, MapperZapCashWhatsappCore, MapperZapCashIvrCore, MapperZapCashPushCore:
 		return writeZapCashCore(ctx, db, deduped)
+	case MapperCsvFallback:
+		return writeCsvFallback(ctx, db, deduped)
 	default:
 		return fmt.Errorf("unsupported persistence mapper %q", deduped[0].Mapper)
 	}
@@ -76,6 +84,9 @@ func dedupeRecords(records []Record) []Record {
 		}
 		if IsZapCashCoreMapper(record.Mapper) {
 			key = record.Mapper + "\x00" + record.CommID
+		}
+		if IsCsvFallbackMapper(record.Mapper) {
+			key = record.Mapper + "\x00" + record.EventID
 		}
 		if _, exists := seen[key]; exists {
 			continue
@@ -296,6 +307,49 @@ func nullInt64(value int64) interface{} {
 		return nil
 	}
 	return value
+}
+
+func writeCsvFallback(_ context.Context, db *gorm.DB, records []Record) error {
+	for _, record := range records {
+		if !IsCsvFallbackMapper(record.Mapper) || strings.TrimSpace(record.EventID) == "" {
+			return fmt.Errorf("invalid csvfallback persistence record")
+		}
+		table := strings.TrimSpace(record.AuditKey)
+		if table == "" {
+			return fmt.Errorf("csvfallback persistence record missing audit table")
+		}
+		data := sdkModels.CommApiRequestBody{
+			EventId:                record.EventID,
+			CommId:                 record.CommID,
+			ProcessName:            record.Process,
+			Mobile:                 record.Mobile,
+			Vendor:                 record.Vendor,
+			TemplateReference:      record.TemplateReference,
+			AppId:                  record.AppID,
+			TemplateVariableValues: record.VariablesValue,
+			Tag1:                   record.Tag1,
+			Tag2:                   record.Tag2,
+			DynamicMobile:          record.DynamicMobile,
+			Source:                 record.Source,
+			SourceRowId:            record.SourceRowID,
+		}
+		// Entries enqueued before the audit body existed keep the rebuild above.
+		if strings.TrimSpace(record.InputJSON) != "" {
+			if err := json.Unmarshal([]byte(record.InputJSON), &data); err != nil {
+				return fmt.Errorf("csvfallback audit body: %w", err)
+			}
+		}
+		output := map[string]interface{}{
+			"IsSent":          record.IsSent,
+			"TransactionId":   firstNonBlank(record.ProviderMessageID, record.TransactionID),
+			"ResponseMessage": record.ErrorMessage,
+			"AppId":           record.AppID,
+		}
+		if err := database.InsertCsvFallbackAudit(db, table, data, output); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func writeMarketingSMS(ctx context.Context, db *gorm.DB, records []Record) error {

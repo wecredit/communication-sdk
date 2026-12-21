@@ -146,6 +146,7 @@ func (h *CsvWhatsappFallbackHandler) StartJob(c *gin.Context) {
 		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST_BODY", "request body is invalid")
 		return
 	}
+	req.Lane = csvfallback.LaneWeCreditWhatsapp
 
 	state, err := csvfallback.StartJob(c.Request.Context(), req)
 	if err != nil {
@@ -210,6 +211,7 @@ func (h *CsvWhatsappFallbackHandler) startJobMultipart(c *gin.Context) {
 		DryRun:        dryRun,
 		Resume:        &resume,
 		Batch:         parseFormInt(c.PostForm("batch"), 0),
+		Lane:          csvfallback.LaneWeCreditWhatsapp,
 		ReplaceUpload: true,
 	}
 
@@ -305,6 +307,7 @@ func (h *CsvWhatsappFallbackHandler) ResumeJob(c *gin.Context) {
 	}
 	resume := true
 	req.Resume = &resume
+	req.Lane = csvfallback.LaneWeCreditWhatsapp
 	state, err := csvfallback.StartJob(c.Request.Context(), req)
 	if err != nil {
 		writeStartJobError(c, err)
