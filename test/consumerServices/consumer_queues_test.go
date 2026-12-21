@@ -364,6 +364,28 @@ func TestPrepareConsumerQueuesInvalidWhatsappPolicyIsIsolated(t *testing.T) {
 	}
 }
 
+func TestPrepareConsumerQueuesLoadsCsvLaneRedrive(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
+	config.Configs.AwsZapCashCsvIvrQueueUrl = "https://sqs.example/zapcash-csv-ivr"
+	config.Configs.AwsWeCreditCsvSmsQueueUrl = "https://sqs.example/wecredit-csv-sms"
+	urls := []string{config.Configs.AwsZapCashCsvIvrQueueUrl, config.Configs.AwsWeCreditCsvSmsQueueUrl}
+
+	policy := `{"deadLetterTargetArn":"arn:aws:sqs:ap-south-1:123:csv-dlq","maxReceiveCount":"5"}`
+	stub := queueAttributesStub{output: &sqs.GetQueueAttributesOutput{
+		Attributes: map[string]*string{"RedrivePolicy": aws.String(policy)},
+	}}
+	runtimes := services.PrepareConsumerQueues(stub, urls, "")
+	if len(runtimes) != 2 || runtimes[0].RedriveMaxReceiveCount != 5 || runtimes[1].RedriveMaxReceiveCount != 5 {
+		t.Fatalf("CSV lane runtimes = %#v, want maxReceiveCount 5 from the queue policy", runtimes)
+	}
+
+	runtimes = services.PrepareConsumerQueues(queueAttributesStub{err: errors.New("denied")}, urls, "")
+	if len(runtimes) != 2 || runtimes[0].RedriveMaxReceiveCount != 10 {
+		t.Fatalf("CSV lane runtimes = %#v, want consume kept with default 10", runtimes)
+	}
+}
+
 func TestZapCashDirectInputAuditTableLeavesHandlerChannelsAlone(t *testing.T) {
 	prev := config.Configs
 	t.Cleanup(func() { config.Configs = prev })

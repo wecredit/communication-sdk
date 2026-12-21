@@ -309,14 +309,34 @@ func nullInt64(value int64) interface{} {
 	return value
 }
 
-func writeCsvFallback(_ context.Context, db *gorm.DB, records []Record) error {
+func writeCsvFallback(ctx context.Context, db *gorm.DB, records []Record) error {
+	rows, err := CsvFallbackAuditRows(records)
+	if err != nil {
+		return err
+	}
+	tables := make([]string, 0, len(rows))
+	for table := range rows {
+		tables = append(tables, table)
+	}
+	sort.Strings(tables)
+	for _, table := range tables {
+		if err := insertCsvFallbackAuditBatch(ctx, db, table, rows[table]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CsvFallbackAuditRows groups stream records into audit rows per Tech table.
+func CsvFallbackAuditRows(records []Record) (map[string][]map[string]interface{}, error) {
+	rows := make(map[string][]map[string]interface{})
 	for _, record := range records {
 		if !IsCsvFallbackMapper(record.Mapper) || strings.TrimSpace(record.EventID) == "" {
-			return fmt.Errorf("invalid csvfallback persistence record")
+			return nil, fmt.Errorf("invalid csvfallback persistence record")
 		}
-		table := strings.TrimSpace(record.AuditKey)
-		if table == "" {
-			return fmt.Errorf("csvfallback persistence record missing audit table")
+		table, err := approvedTable(record.AuditKey)
+		if err != nil {
+			return nil, fmt.Errorf("csvfallback persistence record audit table: %w", err)
 		}
 		data := sdkModels.CommApiRequestBody{
 			EventId:                record.EventID,
@@ -336,7 +356,7 @@ func writeCsvFallback(_ context.Context, db *gorm.DB, records []Record) error {
 		// Entries enqueued before the audit body existed keep the rebuild above.
 		if strings.TrimSpace(record.InputJSON) != "" {
 			if err := json.Unmarshal([]byte(record.InputJSON), &data); err != nil {
-				return fmt.Errorf("csvfallback audit body: %w", err)
+				return nil, fmt.Errorf("csvfallback audit body: %w", err)
 			}
 		}
 		output := map[string]interface{}{
@@ -345,11 +365,66 @@ func writeCsvFallback(_ context.Context, db *gorm.DB, records []Record) error {
 			"ResponseMessage": record.ErrorMessage,
 			"AppId":           record.AppID,
 		}
-		if err := database.InsertCsvFallbackAudit(db, table, data, output); err != nil {
-			return err
+		rows[table] = append(rows[table], database.CsvFallbackAuditRow(table, data, output))
+	}
+	return rows, nil
+}
+
+// insertCsvFallbackAuditBatch writes multi-VALUES chunks in one transaction.
+// A duplicate EventId (redelivered stream entry) keeps the existing row.
+func insertCsvFallbackAuditBatch(parent context.Context, db *gorm.DB, table string, rows []map[string]interface{}) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	columns := csvFallbackAuditColumns(rows)
+	chunkSize := coreAuditBatchRowLimit(len(columns))
+	ctx, cancel := context.WithTimeout(parent, sqlStatementTimeout)
+	defer cancel()
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < len(rows); start += chunkSize {
+			end := start + chunkSize
+			if end > len(rows) {
+				end = len(rows)
+			}
+			query, args := CsvFallbackAuditInsert(table, columns, rows[start:end])
+			if err := tx.Exec(query, args...).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func csvFallbackAuditColumns(rows []map[string]interface{}) []string {
+	columnSet := make(map[string]struct{})
+	for _, row := range rows {
+		for column := range row {
+			columnSet[column] = struct{}{}
 		}
 	}
-	return nil
+	columns := make([]string, 0, len(columnSet))
+	for column := range columnSet {
+		columns = append(columns, column)
+	}
+	sort.Strings(columns)
+	return columns
+}
+
+// CsvFallbackAuditInsert builds one multi-row INSERT; a column missing from a
+// row is written as NULL (every optional audit column is nullable).
+func CsvFallbackAuditInsert(table string, columns []string, rows []map[string]interface{}) (string, []interface{}) {
+	values := make([]string, 0, len(rows))
+	args := make([]interface{}, 0, len(rows)*len(columns))
+	placeholders := "(" + strings.TrimSuffix(strings.Repeat("?,", len(columns)), ",") + ")"
+	for _, row := range rows {
+		for _, column := range columns {
+			args = append(args, row[column])
+		}
+		values = append(values, placeholders)
+	}
+	query := fmt.Sprintf("INSERT INTO %s (%s) VALUES %s ON DUPLICATE KEY UPDATE EventId = EventId",
+		table, strings.Join(columns, ","), strings.Join(values, ","))
+	return query, args
 }
 
 func writeMarketingSMS(ctx context.Context, db *gorm.DB, records []Record) error {

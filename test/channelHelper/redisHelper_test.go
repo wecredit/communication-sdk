@@ -232,3 +232,26 @@ func TestGenerateMarketingCampaignDedupKeyZapCashPerLoan(t *testing.T) {
 		t.Fatalf("phone fallback got %q", got)
 	}
 }
+
+// Hashes pin nurture GenerateZapCashEventID("zapcash|customer|stage|CHANNEL|date|slot").
+func TestZapCashNurtureEventIDMatchesNurtureSlotEventID(t *testing.T) {
+	got := channelHelper.ZapCashNurtureEventID(sdkModels.CommApiRequestBody{
+		ApplicationNumber: " APP-1 ",
+		Stage:             12,
+		Channel:           "rcs",
+		CampaignDate:      "2026-12-18",
+		CollectionSlot:    "Slot-1",
+	})
+	if got != "af9a2d05bec5e8424052abfb8200fa65d559cf7051e7106008bc983bc8d61cfa" {
+		t.Fatalf("application EventId = %s", got)
+	}
+	got = channelHelper.ZapCashNurtureEventID(sdkModels.CommApiRequestBody{
+		Mobile:       "9876543210",
+		Stage:        3,
+		Channel:      "WHATSAPP",
+		CampaignDate: "2026-12-18",
+	})
+	if got != "cc470abd0d14535ff9fa3cb30657adae1dbbbb5bff9e712f3b78f65977ff937f" {
+		t.Fatalf("phone EventId = %s", got)
+	}
+}

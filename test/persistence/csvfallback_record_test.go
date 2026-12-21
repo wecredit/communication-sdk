@@ -45,3 +45,58 @@ func TestCsvFallbackRecordCarriesCollectionFieldsWithoutTokens(t *testing.T) {
 		t.Fatalf("audit body = %+v", body)
 	}
 }
+
+func TestCsvFallbackAuditRowsBatchPerTable(t *testing.T) {
+	hitAt := time.Date(2026, 12, 18, 10, 0, 0, 0, time.Local).Format(time.RFC3339Nano)
+	build := func(eventID, channel string, stage float64, sent bool) persistence.Record {
+		t.Helper()
+		data := sdkModels.CommApiRequestBody{
+			EventId:           eventID,
+			Client:            "zapcash",
+			Channel:           channel,
+			Mobile:            "9876543210",
+			ApplicationNumber: "APP-1",
+			Stage:             stage,
+		}
+		terminal := redisModels.MobileChannelRedisData{TransactionId: "txn-" + eventID, Outcome: "submitted", HitAt: hitAt}
+		if !sent {
+			terminal = redisModels.MobileChannelRedisData{ErrorMessage: "provider rejected", Outcome: "failed_final", HitAt: hitAt}
+		}
+		record, err := persistence.CsvFallbackRecord("csvfallback", "zapcash-rcs", "CsvZapcashFallbackAudit", data, map[string]interface{}{"IsSent": sent}, terminal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return record
+	}
+
+	rows, err := persistence.CsvFallbackAuditRows([]persistence.Record{
+		build("csvfallback/zc/run/1", "RCS", 12, true),
+		build("csvfallback/zc/run/2", "RCS", 0, false),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := rows["CsvZapcashFallbackAudit"]
+	if len(rows) != 1 || len(table) != 2 {
+		t.Fatalf("rows = %v, want two rows on CsvZapcashFallbackAudit", rows)
+	}
+	if table[0]["Status"] != "SENT" || table[1]["Status"] != "FAILED" {
+		t.Fatalf("status = %v / %v", table[0]["Status"], table[1]["Status"])
+	}
+
+	columns := []string{"EventId", "Stage", "Status"}
+	query, args := persistence.CsvFallbackAuditInsert("CsvZapcashFallbackAudit", columns, table)
+	if !strings.Contains(query, "VALUES (?,?,?),(?,?,?)") || !strings.HasSuffix(query, "ON DUPLICATE KEY UPDATE EventId = EventId") {
+		t.Fatalf("query = %s", query)
+	}
+	if len(args) != 6 || args[0] != "csvfallback/zc/run/1" || args[4] != nil {
+		t.Fatalf("args = %v, want row-major values with NULL for a missing Stage", args)
+	}
+}
+
+func TestCsvFallbackAuditRowsRejectsUnapprovedTable(t *testing.T) {
+	record := persistence.Record{Mapper: "csvfallback", EventID: "csvfallback/zc/run/1", AuditKey: "Users"}
+	if _, err := persistence.CsvFallbackAuditRows([]persistence.Record{record}); err == nil {
+		t.Fatal("expected unapproved audit table to be rejected")
+	}
+}

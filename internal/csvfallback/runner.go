@@ -59,7 +59,7 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		return state, err
 	}
 
-	lane, err := ResolveStartLane(req.Lane, existing.Lane)
+	lane, err := ResolveStartLane(req.Lane, StoredJobLane(existing))
 	if err != nil {
 		return state, err
 	}
@@ -220,9 +220,17 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 }
 
 // PauseJob requests a cooperative pause; the publisher stops after the current batch.
-func PauseJob(ctx context.Context, rdb *goredis.Client, jobName string) (JobState, error) {
+// A job recorded under another lane is refused before the pause flag is written.
+func PauseJob(ctx context.Context, rdb *goredis.Client, jobName, laneID string) (JobState, error) {
 	jobName, err := ValidateJobName(jobName)
 	if err != nil {
+		return JobState{}, err
+	}
+	existing, err := LoadJobState(ctx, rdb, jobName)
+	if err != nil {
+		return JobState{}, err
+	}
+	if err := EnsureJobLane(existing, laneID); err != nil {
 		return JobState{}, err
 	}
 	if err := RequestPause(ctx, rdb, jobName); err != nil {
@@ -231,11 +239,19 @@ func PauseJob(ctx context.Context, rdb *goredis.Client, jobName string) (JobStat
 	return LoadJobState(ctx, rdb, jobName)
 }
 
-// GetJob returns Redis job state (zero values if never started).
-func GetJob(ctx context.Context, rdb *goredis.Client, jobName string) (JobState, error) {
+// GetJob returns Redis job state (zero values if never started). A job
+// recorded under another lane is refused.
+func GetJob(ctx context.Context, rdb *goredis.Client, jobName, laneID string) (JobState, error) {
 	jobName, err := ValidateJobName(jobName)
 	if err != nil {
 		return JobState{}, err
 	}
-	return LoadJobState(ctx, rdb, jobName)
+	state, err := LoadJobState(ctx, rdb, jobName)
+	if err != nil {
+		return JobState{}, err
+	}
+	if err := EnsureJobLane(state, laneID); err != nil {
+		return JobState{}, err
+	}
+	return state, nil
 }

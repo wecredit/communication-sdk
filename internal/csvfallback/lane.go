@@ -1,6 +1,7 @@
 package csvfallback
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -104,9 +105,35 @@ func ResolveStartLane(requestLane, storedLane string) (Lane, error) {
 		return Lane{}, err
 	}
 	if storedLane != "" && !strings.EqualFold(storedLane, lane.ID) {
-		return Lane{}, fmt.Errorf("job lane is %s, request lane is %s", storedLane, lane.ID)
+		return Lane{}, fmt.Errorf("%w: job lane is %s, request lane is %s", ErrJobLaneMismatch, storedLane, lane.ID)
 	}
 	return lane, nil
+}
+
+// ErrJobLaneMismatch means a job name belongs to a different lane than the request URL.
+var ErrJobLaneMismatch = errors.New("csv fallback job belongs to another lane")
+
+// StoredJobLane is the lane that owns a recorded job. A recorded job without a
+// lane predates lane binding and belongs to wecredit-whatsapp. A job hash that
+// holds only a pause flag is not recorded and returns blank.
+func StoredJobLane(state JobState) string {
+	if lane := strings.ToLower(strings.TrimSpace(state.Lane)); lane != "" {
+		return lane
+	}
+	if strings.TrimSpace(state.Status) == "" && strings.TrimSpace(state.RunID) == "" &&
+		strings.TrimSpace(state.FilePath) == "" && strings.TrimSpace(state.S3Key) == "" {
+		return ""
+	}
+	return LaneWeCreditWhatsapp
+}
+
+// EnsureJobLane rejects reading or pausing a recorded job through another lane.
+func EnsureJobLane(state JobState, laneID string) error {
+	stored := StoredJobLane(state)
+	if stored == "" || strings.EqualFold(stored, strings.TrimSpace(laneID)) {
+		return nil
+	}
+	return fmt.Errorf("%w: job lane is %s, request lane is %s", ErrJobLaneMismatch, stored, strings.TrimSpace(laneID))
 }
 
 // MustLane is ResolveLane that panics (tests / internal defaults only).

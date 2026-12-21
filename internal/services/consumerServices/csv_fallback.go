@@ -14,6 +14,7 @@ import (
 	"github.com/wecredit/communication-sdk/internal/channels/rcs"
 	"github.com/wecredit/communication-sdk/internal/csvfallback"
 	"github.com/wecredit/communication-sdk/internal/database"
+	"github.com/wecredit/communication-sdk/internal/metrics"
 	"github.com/wecredit/communication-sdk/internal/redis"
 	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
 	sdkServices "github.com/wecredit/communication-sdk/sdk/services"
@@ -45,11 +46,80 @@ func resolveCsvFallbackLane(data sdkModels.CommApiRequestBody, queueURL, channel
 // attempt finished or died before sealing; release it and claim again.
 func claimCsvFallbackSend(data sdkModels.CommApiRequestBody, msg *sqs.Message) (skipSend, campaignDuplicate bool, redisTxn, redisErr string, err error) {
 	skipSend, campaignDuplicate, redisTxn, redisErr, err = claimOrSkipMarketingDispatch(data)
-	if err != nil || !skipSend || !marketingRedisClaimBlank(redisTxn, redisErr) || approximateReceiveCount(msg) <= 1 {
+	if err == nil && skipSend && marketingRedisClaimBlank(redisTxn, redisErr) && approximateReceiveCount(msg) > 1 {
+		releaseMarketingDispatchClaims(data)
+		skipSend, campaignDuplicate, redisTxn, redisErr, err = claimOrSkipMarketingDispatch(data)
+	}
+	return gateZapCashCsvOnNurture(data, skipSend, campaignDuplicate, redisTxn, redisErr, err)
+}
+
+// claimCsvFallbackWhatsapp is the WhatsApp claim; the WA handler owns blank-claim reclaim.
+func claimCsvFallbackWhatsapp(data sdkModels.CommApiRequestBody) (skipSend, campaignDuplicate bool, redisTxn, redisErr string, err error) {
+	skipSend, campaignDuplicate, redisTxn, redisErr, err = claimOrSkipMarketingDispatch(data)
+	return gateZapCashCsvOnNurture(data, skipSend, campaignDuplicate, redisTxn, redisErr, err)
+}
+
+// gateZapCashCsvOnNurture seals a fresh ZapCash CSV claim as a duplicate when
+// nurture already claimed the same loan, stage, channel, date and slot. The
+// sealed claim replays as a terminal skip, so no vendor is hit.
+func gateZapCashCsvOnNurture(data sdkModels.CommApiRequestBody, skipSend, campaignDuplicate bool, redisTxn, redisErr string, err error) (bool, bool, string, string, error) {
+	if err != nil || skipSend || campaignDuplicate {
 		return skipSend, campaignDuplicate, redisTxn, redisErr, err
 	}
-	releaseMarketingDispatchClaims(data)
-	return claimOrSkipMarketingDispatch(data)
+	claimed, checkErr := zapCashNurtureClaimed(data)
+	if checkErr != nil {
+		releaseMarketingDispatchClaims(data)
+		return false, false, "", "", fmt.Errorf("zapcash nurture claim check: %w", checkErr)
+	}
+	if !claimed {
+		return false, false, "", "", nil
+	}
+	if sealErr := channelHelper.UpdateRedisErrorMessage(data, channelHelper.ZapCashNurtureDuplicateMessage); sealErr != nil {
+		releaseMarketingDispatchClaims(data)
+		return false, false, "", "", sealErr
+	}
+	return true, false, "", channelHelper.ZapCashNurtureDuplicateMessage, nil
+}
+
+// GateZapCashCsvOnNurtureForTest exposes gateZapCashCsvOnNurture on a fresh claim.
+func GateZapCashCsvOnNurtureForTest(data sdkModels.CommApiRequestBody) (skipSend bool, redisErr string, err error) {
+	skipSend, _, _, redisErr, err = gateZapCashCsvOnNurture(data, false, false, "", "", nil)
+	return skipSend, redisErr, err
+}
+
+// CsvFallbackForceAckForTest exposes csvFallbackForceAck.
+func CsvFallbackForceAckForTest(laneID string, data sdkModels.CommApiRequestBody, msg *sqs.Message, redriveMaxReceiveCount int) bool {
+	return csvFallbackForceAck(csvfallback.MustLane(laneID), data, msg, redriveMaxReceiveCount, "test")
+}
+
+// zapCashNurtureClaimed reports whether nurture's EventId field exists for this
+// ZapCash row. Any value, including a blank in-flight claim, means nurture owns the send.
+func zapCashNurtureClaimed(data sdkModels.CommApiRequestBody) (bool, error) {
+	if !strings.EqualFold(strings.TrimSpace(data.Client), variables.ZapCash) {
+		return false, nil
+	}
+	exists, _, _, err := redis.GetMobileDataFromRedis(config.Configs.CommIdempotentKey, channelHelper.ZapCashNurtureEventID(data), redis.RDB)
+	return exists, err
+}
+
+// csvFallbackClaimSealed is true when the CSV claim holds a terminal result.
+func csvFallbackClaimSealed(data sdkModels.CommApiRequestBody) bool {
+	exists, txn, errMsg, err := redis.GetMobileDataFromRedis(config.Configs.CommIdempotentKey, channelHelper.GenerateRedisKeyForRequest(data), redis.RDB)
+	return err == nil && exists && !marketingRedisClaimBlank(txn, errMsg)
+}
+
+// csvFallbackForceAck allows deleting a sealed CSV message whose Tech audit
+// keeps failing once it reaches maxReceiveCount−1, instead of sending it to the DLQ.
+func csvFallbackForceAck(lane csvfallback.Lane, data sdkModels.CommApiRequestBody, msg *sqs.Message, redriveMaxReceiveCount int, reason string) bool {
+	if !ShouldForceAckSealedZapCash(msg, redriveMaxReceiveCount) || !csvFallbackClaimSealed(data) {
+		return false
+	}
+	utils.Warn(fmt.Sprintf(
+		"[Client:%s EventId:%s Channel:%s] csvfallback %s force-ACK sealed near DLQ reason=%s receiveCount=%d maxReceiveCount=%d (Tech audit row missing)",
+		data.Client, data.EventId, data.Channel, lane.ID, reason, approximateReceiveCount(msg), redriveMaxReceiveCount,
+	))
+	metrics.ValueByChannel("CsvFallbackForceAckNearDLQ", "Count", data.Client, data.Channel, 1)
+	return true
 }
 
 // csvFallbackTerminalOutput rebuilds the audit output from a sealed Redis claim.
@@ -61,11 +131,14 @@ func csvFallbackTerminalOutput(redisTxn, redisErr string) map[string]interface{}
 }
 
 // finishCsvFallback records the Tech audit, then deletes the SQS message.
-// A failed audit write keeps the message; the sealed claim replays it.
-func finishCsvFallback(ctx context.Context, lane csvfallback.Lane, data sdkModels.CommApiRequestBody, output map[string]interface{}, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {
+// A failed audit write keeps the message so the sealed claim replays it, until
+// maxReceiveCount−1, where a sealed send is acknowledged instead of DLQ'd.
+func finishCsvFallback(ctx context.Context, lane csvfallback.Lane, data sdkModels.CommApiRequestBody, output map[string]interface{}, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redriveMaxReceiveCount int) (bool, bool) {
 	if err := writeCsvFallbackOutput(ctx, lane, data, output); err != nil {
 		utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback %s audit failed: %v", data.Client, data.EventId, lane.ID, err))
-		return false, false
+		if !csvFallbackForceAck(lane, data, msg, redriveMaxReceiveCount, "audit_fail") {
+			return false, false
+		}
 	}
 	deleted, delErr := deleteMessage(ctx, sqsClient, queueURL, msg, data)
 	if !deleted {
@@ -75,12 +148,12 @@ func finishCsvFallback(ctx context.Context, lane csvfallback.Lane, data sdkModel
 }
 
 // rejectCsvFallback seals a terminal error so redelivery cannot send, then records it.
-func rejectCsvFallback(ctx context.Context, lane csvfallback.Lane, data sdkModels.CommApiRequestBody, reason string, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {
+func rejectCsvFallback(ctx context.Context, lane csvfallback.Lane, data sdkModels.CommApiRequestBody, reason string, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redriveMaxReceiveCount int) (bool, bool) {
 	if err := channelHelper.UpdateRedisErrorMessage(data, reason); err != nil {
 		utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback failed to seal %q: %v", data.Client, data.EventId, reason, err))
 		return false, false
 	}
-	return finishCsvFallback(ctx, lane, data, map[string]interface{}{"IsSent": false, "ResponseMessage": reason}, sqsClient, queueURL, msg)
+	return finishCsvFallback(ctx, lane, data, map[string]interface{}{"IsSent": false, "ResponseMessage": reason}, sqsClient, queueURL, msg, redriveMaxReceiveCount)
 }
 
 func csvFallbackSendPaused(data sdkModels.CommApiRequestBody) bool {
@@ -93,16 +166,16 @@ func csvFallbackSendPaused(data sdkModels.CommApiRequestBody) bool {
 }
 
 // replayCsvFallbackTerminal handles a redelivery whose claim is already sealed.
-func replayCsvFallbackTerminal(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redisTxn, redisErr string) (bool, bool) {
+func replayCsvFallbackTerminal(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redisTxn, redisErr string, redriveMaxReceiveCount int) (bool, bool) {
 	lane, ok := resolveCsvFallbackLane(data, queueURL, data.Channel)
 	if !ok {
 		return false, false
 	}
-	return finishCsvFallback(ctx, lane, data, csvFallbackTerminalOutput(redisTxn, redisErr), sqsClient, queueURL, msg)
+	return finishCsvFallback(ctx, lane, data, csvFallbackTerminalOutput(redisTxn, redisErr), sqsClient, queueURL, msg, redriveMaxReceiveCount)
 }
 
 // handleCsvFallbackRCS sends ZapCash RCS from a CSV lane. Tech audit only — no Core RCS tables.
-func handleCsvFallbackRCS(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {
+func handleCsvFallbackRCS(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redriveMaxReceiveCount int) (bool, bool) {
 	lane, ok := resolveCsvFallbackLane(data, queueURL, variables.RCS)
 	if !ok {
 		return false, false
@@ -117,15 +190,15 @@ func handleCsvFallbackRCS(ctx context.Context, data sdkModels.CommApiRequestBody
 		if marketingRedisClaimBlank(redisTxn, redisErr) {
 			return false, false
 		}
-		return finishCsvFallback(ctx, lane, data, csvFallbackTerminalOutput(redisTxn, redisErr), sqsClient, queueURL, msg)
+		return finishCsvFallback(ctx, lane, data, csvFallbackTerminalOutput(redisTxn, redisErr), sqsClient, queueURL, msg, redriveMaxReceiveCount)
 	}
 	if campaignDuplicate {
-		return rejectCsvFallback(ctx, lane, data, campaignDuplicateError(data), sqsClient, queueURL, msg)
+		return rejectCsvFallback(ctx, lane, data, campaignDuplicateError(data), sqsClient, queueURL, msg, redriveMaxReceiveCount)
 	}
 
 	data.CommId = sdkServices.ResolveCommID(data.CommId, data.Client)
 	if !AssignVendor(&data) {
-		return rejectCsvFallback(ctx, lane, data, csvFallbackInactiveVendor, sqsClient, queueURL, msg)
+		return rejectCsvFallback(ctx, lane, data, csvFallbackInactiveVendor, sqsClient, queueURL, msg, redriveMaxReceiveCount)
 	}
 	if csvFallbackSendPaused(data) {
 		releaseMarketingDispatchClaims(data)
@@ -157,7 +230,7 @@ func handleCsvFallbackRCS(ctx context.Context, data sdkModels.CommApiRequestBody
 	if err := channelHelper.SealRedisTerminalResult(data, result.TransactionID, result.TransactionID, outcome, responseMessage, time.Now()); err != nil {
 		utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback RCS seal failed: %v", data.Client, data.EventId, err))
 	}
-	return finishCsvFallback(ctx, lane, data, output, sqsClient, queueURL, msg)
+	return finishCsvFallback(ctx, lane, data, output, sqsClient, queueURL, msg, redriveMaxReceiveCount)
 }
 
 // handleCsvFallbackIVR dials ZapCash IVR from a CSV lane. The ivr_attempted stamp
@@ -177,12 +250,12 @@ func handleCsvFallbackIVR(ctx context.Context, data sdkModels.CommApiRequestBody
 		return replayCsvFallbackIVR(ctx, lane, data, sqsClient, queueURL, msg, redisTxn, redisErr, redriveMaxReceiveCount)
 	}
 	if campaignDuplicate {
-		return rejectCsvFallback(ctx, lane, data, campaignDuplicateError(data), sqsClient, queueURL, msg)
+		return rejectCsvFallback(ctx, lane, data, campaignDuplicateError(data), sqsClient, queueURL, msg, redriveMaxReceiveCount)
 	}
 
 	data.CommId = sdkServices.ResolveCommID(data.CommId, data.Client)
 	if !AssignVendor(&data) {
-		return rejectCsvFallback(ctx, lane, data, csvFallbackInactiveVendor, sqsClient, queueURL, msg)
+		return rejectCsvFallback(ctx, lane, data, csvFallbackInactiveVendor, sqsClient, queueURL, msg, redriveMaxReceiveCount)
 	}
 	if csvFallbackSendPaused(data) {
 		releaseMarketingDispatchClaims(data)
@@ -196,7 +269,7 @@ func handleCsvFallbackIVR(ctx context.Context, data sdkModels.CommApiRequestBody
 	result := ivr.SendAttemptWithoutCoreAudits(ctx, &data, dbMappedData)
 	switch {
 	case result.InactiveVendor:
-		return rejectCsvFallback(ctx, lane, data, csvFallbackInactiveVendor, sqsClient, queueURL, msg)
+		return rejectCsvFallback(ctx, lane, data, csvFallbackInactiveVendor, sqsClient, queueURL, msg, redriveMaxReceiveCount)
 	case result.AlreadyMarked:
 		_, txn, errMsg, getErr := redis.GetMobileDataFromRedis(config.Configs.CommIdempotentKey, channelHelper.GenerateRedisKeyForRequest(data), redis.RDB)
 		if getErr != nil {
@@ -208,7 +281,7 @@ func handleCsvFallbackIVR(ctx context.Context, data sdkModels.CommApiRequestBody
 		// Stamp failure, rate-limit cancel, or send pause: nothing was dialed.
 		return false, false
 	}
-	return finishCsvFallback(ctx, lane, data, result.OutputAudit, sqsClient, queueURL, msg)
+	return finishCsvFallback(ctx, lane, data, result.OutputAudit, sqsClient, queueURL, msg, redriveMaxReceiveCount)
 }
 
 func replayCsvFallbackIVR(ctx context.Context, lane csvfallback.Lane, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redisTxn, redisErr string, redriveMaxReceiveCount int) (bool, bool) {
@@ -220,23 +293,37 @@ func replayCsvFallbackIVR(ctx context.Context, lane csvfallback.Lane, data sdkMo
 	if ZapCashIvrClaimInFlight(variables.IVR, redisTxn, redisErr) && !ShouldForceAckSealedZapCash(msg, redriveMaxReceiveCount) {
 		return true, false
 	}
-	return finishCsvFallback(ctx, lane, data, csvFallbackTerminalOutput(redisTxn, redisErr), sqsClient, queueURL, msg)
+	return finishCsvFallback(ctx, lane, data, csvFallbackTerminalOutput(redisTxn, redisErr), sqsClient, queueURL, msg, redriveMaxReceiveCount)
 }
 
 // handleCsvFallbackPush sends ZapCash PUSH from a CSV lane. processMessage has
 // already taken the PUSH EventId claim; this records one Tech audit row per
 // message instead of Core per-token rows.
-func handleCsvFallbackPush(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {
+func handleCsvFallbackPush(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redriveMaxReceiveCount int) (bool, bool) {
 	lane, ok := resolveCsvFallbackLane(data, queueURL, variables.PUSH)
 	if !ok {
 		return false, false
+	}
+	nurtureClaimed, err := zapCashNurtureClaimed(data)
+	if err != nil {
+		utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback PUSH nurture claim check failed: %v", data.Client, data.EventId, err))
+		releaseOwnedEventClaim(ctx, data, queueURL)
+		return false, false
+	}
+	if nurtureClaimed {
+		reason := channelHelper.ZapCashNurtureDuplicateMessage
+		if err := sealZapCashPushClaim(data, queueURL, "", reason); err != nil {
+			utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback PUSH seal failed: %v", data.Client, data.EventId, err))
+			return false, false
+		}
+		return finishCsvFallback(ctx, lane, data, map[string]interface{}{"IsSent": false, "ResponseMessage": reason}, sqsClient, queueURL, msg, redriveMaxReceiveCount)
 	}
 	if !AssignVendor(&data) {
 		if err := sealZapCashPushClaim(data, queueURL, "", csvFallbackInactiveVendor); err != nil {
 			utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback PUSH seal failed: %v", data.Client, data.EventId, err))
 			return false, false
 		}
-		return finishCsvFallback(ctx, lane, data, map[string]interface{}{"IsSent": false, "ResponseMessage": csvFallbackInactiveVendor}, sqsClient, queueURL, msg)
+		return finishCsvFallback(ctx, lane, data, map[string]interface{}{"IsSent": false, "ResponseMessage": csvFallbackInactiveVendor}, sqsClient, queueURL, msg, redriveMaxReceiveCount)
 	}
 	if csvFallbackSendPaused(data) {
 		return false, false
@@ -261,7 +348,7 @@ func handleCsvFallbackPush(ctx context.Context, data sdkModels.CommApiRequestBod
 		utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback PUSH seal failed: %v", data.Client, data.EventId, sealErr))
 	}
 	_ = notePushFreshTerminals(data, result.FreshOutputAudits)
-	return finishCsvFallback(ctx, lane, data, CsvFallbackPushOutput(result, txn, errMsg), sqsClient, queueURL, msg)
+	return finishCsvFallback(ctx, lane, data, CsvFallbackPushOutput(result, txn, errMsg), sqsClient, queueURL, msg, redriveMaxReceiveCount)
 }
 
 // CsvFallbackPushOutput collapses a finished PUSH attempt into one audit row:

@@ -198,9 +198,9 @@ func (h *CsvFallbackHandler) GetJob(c *gin.Context) {
 		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
-	state, err := csvfallback.GetJob(c.Request.Context(), internalredis.RDB, jobName)
+	state, err := csvfallback.GetJob(c.Request.Context(), internalredis.RDB, jobName, lane.ID)
 	if err != nil {
-		writeCsvFallbackError(c, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+		writeJobLookupError(c, err)
 		return
 	}
 	data := jobStateResponse(state, jobName)
@@ -231,9 +231,9 @@ func (h *CsvFallbackHandler) PauseJob(c *gin.Context) {
 		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
-	state, err := csvfallback.PauseJob(c.Request.Context(), internalredis.RDB, jobName)
+	state, err := csvfallback.PauseJob(c.Request.Context(), internalredis.RDB, jobName, lane.ID)
 	if err != nil {
-		writeCsvFallbackError(c, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+		writeJobLookupError(c, err)
 		return
 	}
 	data := jobStateResponse(state, jobName)

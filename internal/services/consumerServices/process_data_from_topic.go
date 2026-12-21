@@ -26,6 +26,7 @@ import (
 	push "github.com/wecredit/communication-sdk/internal/channels/push"
 	rcs "github.com/wecredit/communication-sdk/internal/channels/rcs"
 	sms "github.com/wecredit/communication-sdk/internal/channels/sms"
+	smsoutcome "github.com/wecredit/communication-sdk/internal/channels/sms/outcome"
 	"github.com/wecredit/communication-sdk/internal/channels/whatsapp"
 	"github.com/wecredit/communication-sdk/internal/csvfallback"
 	"github.com/wecredit/communication-sdk/internal/database"
@@ -562,6 +563,13 @@ func PrepareConsumerQueues(client sqsQueueAttributesAPI, queueURLs []string, wha
 	zapCashURLs := make(map[string]struct{})
 	for _, z := range ZapCashDirectQueueURLs() {
 		zapCashURLs[z] = struct{}{}
+	}
+	// Non-WhatsApp CSV lanes need their real maxReceiveCount for the near-DLQ
+	// force-ACK; WhatsApp CSV lanes are validated on the branch above.
+	for _, lane := range csvfallback.AllLanes() {
+		if q := strings.TrimSpace(lane.QueueURL()); q != "" && !lane.IsWhatsApp() {
+			zapCashURLs[q] = struct{}{}
+		}
 	}
 
 	for _, rawURL := range queueURLs {
@@ -1584,7 +1592,7 @@ func processMessage(ctx context.Context, sqsClient *sqs.SQS, queueURL string, ms
 				return false, false
 			}
 			if isCsvFallbackDispatch(data) {
-				return replayCsvFallbackTerminal(ctx, data, sqsClient, queueURL, msg, redisTxn, redisErr)
+				return replayCsvFallbackTerminal(ctx, data, sqsClient, queueURL, msg, redisTxn, redisErr, msgWrapper.RedriveMaxReceiveCount)
 			}
 			// Sealed accept with missing Core audits: durable enqueue or sync repair
 			// before ACK. Blank in-flight duplicates still delete immediately.
@@ -1638,7 +1646,7 @@ func processMessage(ctx context.Context, sqsClient *sqs.SQS, queueURL string, ms
 		isMessageProcessed, deleted := handleRCS(ctx, data, dbMappedData, sqsClient, queueURL, msg, msgWrapper.RedriveMaxReceiveCount)
 		return isMessageProcessed, deleted
 	case variables.SMS:
-		isMessageProcessed, deleted := handleSMS(ctx, data, dbMappedData, sqsClient, queueURL, msg)
+		isMessageProcessed, deleted := handleSMS(ctx, data, dbMappedData, sqsClient, queueURL, msg, msgWrapper.RedriveMaxReceiveCount)
 		return isMessageProcessed, deleted
 	case variables.Email:
 		isMessageProcessed, deleted := handleEmail(ctx, data, dbMappedData, sqsClient, queueURL, msg)
@@ -1739,7 +1747,7 @@ func handleIVR(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 
 func handlePush(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redriveMaxReceiveCount int) (bool, bool) {
 	if isCsvFallbackDispatch(data) {
-		return handleCsvFallbackPush(ctx, data, sqsClient, queueURL, msg)
+		return handleCsvFallbackPush(ctx, data, sqsClient, queueURL, msg, redriveMaxReceiveCount)
 	}
 	if !AssignVendor(&data) {
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
@@ -2194,7 +2202,7 @@ func handleCsvFallbackWhatsapp(ctx context.Context, data sdkModels.CommApiReques
 	}
 
 	deps := MarketingWhatsappDependencies{
-		Claim:  claimOrSkipMarketingDispatch,
+		Claim:  claimCsvFallbackWhatsapp,
 		Assign: AssignVendor,
 		Send: func(msg sdkModels.CommApiRequestBody) (bool, map[string]interface{}, error) {
 			result, err := whatsapp.SendWpByProcess(msg)
@@ -2203,7 +2211,12 @@ func handleCsvFallbackWhatsapp(ctx context.Context, data sdkModels.CommApiReques
 		UpdateError:     channelHelper.UpdateRedisErrorMessage,
 		WriteInputAudit: nil, // deliberately skip SdkWhatsappInputTable
 		WriteOutput: func(payload sdkModels.CommApiRequestBody, output map[string]interface{}) error {
-			return writeCsvFallbackOutput(ctx, lane, payload, output)
+			err := writeCsvFallbackOutput(ctx, lane, payload, output)
+			if err != nil && csvFallbackForceAck(lane, payload, msg, redriveMaxReceiveCount, "audit_fail") {
+				utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback %s audit failed: %v", payload.Client, payload.EventId, lane.ID, err))
+				return nil
+			}
+			return err
 		},
 		OutputRecorded: func(_ int64) (bool, error) {
 			return csvFallbackOutputRecorded(lane, data)
@@ -2219,7 +2232,11 @@ func handleCsvFallbackWhatsapp(ctx context.Context, data sdkModels.CommApiReques
 }
 
 // handleCsvFallbackSMS sends WeCredit SMS from a CSV Marketing-bypass lane.
-func handleCsvFallbackSMS(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {
+// Like marketing and api-engine SMS, ACK follows result.AckSQS: a terminal
+// outcome is recorded and deleted even when send returned an error (for example
+// a failed Redis seal after the provider hit), and a non-terminal outcome or a
+// pre-send error keeps the message for retry without sealing a failure.
+func handleCsvFallbackSMS(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redriveMaxReceiveCount int) (bool, bool) {
 	lane, ok := resolveCsvFallbackLane(data, queueURL, variables.SMS)
 	if !ok {
 		return false, false
@@ -2235,32 +2252,46 @@ func handleCsvFallbackSMS(ctx context.Context, data sdkModels.CommApiRequestBody
 			return false, false
 		}
 		replay := sms.TerminalReplayResult(data, redisTxn, redisErr)
-		return finishCsvFallback(ctx, lane, data, replay.DBData, sqsClient, queueURL, msg)
+		return finishCsvFallback(ctx, lane, data, replay.DBData, sqsClient, queueURL, msg, redriveMaxReceiveCount)
 	}
 	if campaignDuplicate {
-		return rejectCsvFallback(ctx, lane, data, campaignDuplicateError(data), sqsClient, queueURL, msg)
+		return rejectCsvFallback(ctx, lane, data, campaignDuplicateError(data), sqsClient, queueURL, msg, redriveMaxReceiveCount)
 	}
 
-	result, err := sms.SendSmsByProcess(data)
+	result, err := sms.SendSmsByProcessWithContext(ctx, data)
 	if err != nil {
-		_ = channelHelper.UpdateRedisErrorMessage(data, err.Error())
-		utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback SMS send failed: %v", data.Client, data.EventId, err))
+		utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback SMS send error: %v", data.Client, data.EventId, err))
+	}
+	if result.Held || !result.AckSQS {
+		// Held, pre-send failures (template cache not warm) and non-terminal
+		// provider outcomes stay on SQS; nothing terminal was sealed.
+		utils.Info(fmt.Sprintf("[Client:%s EventId:%s] retaining SQS for non-terminal csvfallback SMS", data.Client, data.EventId))
 		releaseMarketingDispatchClaims(data)
 		return false, false
 	}
-	if !result.Processed {
-		releaseMarketingDispatchClaims(data)
-		return false, false
+	switch {
+	case isWeCreditSMSComplianceFailure(result):
+		// The 20:00 / CampaignDate block returns before any provider hit, so
+		// nothing sealed the claim yet.
+		if sealErr := channelHelper.UpdateRedisErrorMessage(data, complianceFailureMessage(result)); sealErr != nil {
+			utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback SMS failed to seal compliance block: %v", data.Client, data.EventId, sealErr))
+			releaseMarketingDispatchClaims(data)
+			return false, false
+		}
+	case err != nil:
+		// The provider was hit but the terminal seal failed. Seal again with the
+		// provider result; never release a claim that may have been sent.
+		sealOutcome, sealMessage := smsoutcome.FailedFinal, complianceFailureMessage(result)
+		if result.Accepted {
+			sealOutcome, sealMessage = smsoutcome.Submitted, ""
+		}
+		if sealErr := channelHelper.SealRedisTerminalResult(data, result.TransactionID, result.TransactionID, sealOutcome, sealMessage, time.Now()); sealErr != nil {
+			// Still record and ACK when the audit write succeeds: retrying with a
+			// blank claim would send the SMS again.
+			utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback SMS terminal re-seal failed: %v", data.Client, data.EventId, sealErr))
+		}
 	}
-	if err := writeCsvFallbackOutput(ctx, lane, data, result.DBData); err != nil {
-		utils.Error(fmt.Errorf("csvfallback SMS audit failed: %v", err))
-		return false, false
-	}
-	deleted, delErr := deleteMessage(ctx, sqsClient, queueURL, msg, data)
-	if !deleted {
-		utils.Error(fmt.Errorf("failed to delete csvfallback SMS: %v", delErr))
-	}
-	return true, deleted
+	return finishCsvFallback(ctx, lane, data, result.DBData, sqsClient, queueURL, msg, redriveMaxReceiveCount)
 }
 
 // handleMarketingWhatsapp handles marketing WhatsApp dispatch.
@@ -2511,7 +2542,7 @@ func HandleMarketingWhatsappWithDependencies(data sdkModels.CommApiRequestBody, 
 
 func handleRCS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedData map[string]interface{}, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redriveMaxReceiveCount int) (bool, bool) {
 	if isCsvFallbackDispatch(data) {
-		return handleCsvFallbackRCS(ctx, data, sqsClient, queueURL, msg)
+		return handleCsvFallbackRCS(ctx, data, sqsClient, queueURL, msg, redriveMaxReceiveCount)
 	}
 	var deleted bool
 	var delErr error
@@ -2655,9 +2686,9 @@ func handleRCS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedD
 	return isMessageProcessed, deleted
 }
 
-func handleSMS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedData map[string]interface{}, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {
+func handleSMS(ctx context.Context, data sdkModels.CommApiRequestBody, dbMappedData map[string]interface{}, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redriveMaxReceiveCount int) (bool, bool) {
 	if isCsvFallbackSMSDispatch(data) {
-		return handleCsvFallbackSMS(ctx, data, sqsClient, queueURL, msg)
+		return handleCsvFallbackSMS(ctx, data, sqsClient, queueURL, msg, redriveMaxReceiveCount)
 	}
 	if isApiEngineSMSDispatch(data) {
 		return handleApiEngineSMS(ctx, data, sqsClient, queueURL, msg)

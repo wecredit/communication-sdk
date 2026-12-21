@@ -133,7 +133,7 @@ func StartConsumer(port string) {
 		csvFallback.POST("/jobs/resume", csvFallbackHandler.ResumeJob)
 	}
 
-	// Lane-aware CSV Marketing-bypass (WeCredit SMS, Trustfin WA, ZapCash SMS + WA alias).
+	// Lane-aware CSV Marketing-bypass (WeCredit WA/SMS, Trustfin WA, ZapCash WA/RCS/PUSH/IVR).
 	multiCsvHandler := handlers.NewCsvFallbackHandler()
 	admin.GET("/csv-fallback/lanes", multiCsvHandler.ListLanes)
 	multiCsv := admin.Group("/csv-fallback/:lane")

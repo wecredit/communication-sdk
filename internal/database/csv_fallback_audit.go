@@ -19,7 +19,27 @@ func InsertCsvFallbackAudit(db *gorm.DB, table string, data sdkModels.CommApiReq
 	if table == "" {
 		return fmt.Errorf("csvfallback audit table is required")
 	}
+	row := CsvFallbackAuditRow(table, data, output)
 
+	var last error
+	for attempt := 1; attempt <= csvFallbackAuditInsertAttempts; attempt++ {
+		last = InsertData(table, db, row)
+		if last == nil {
+			return nil
+		}
+		if strings.Contains(strings.ToLower(last.Error()), "duplicate") {
+			return nil
+		}
+		if !isMySQLTransientConn(last) || attempt == csvFallbackAuditInsertAttempts {
+			return last
+		}
+		time.Sleep(time.Duration(50*attempt) * time.Millisecond)
+	}
+	return last
+}
+
+// CsvFallbackAuditRow maps one terminal CSV send onto the lane audit table columns.
+func CsvFallbackAuditRow(table string, data sdkModels.CommApiRequestBody, output map[string]interface{}) map[string]interface{} {
 	jobName, lineNo := csvFallbackJobLine(data)
 	status := "FAILED"
 	if csvFallbackMapBool(output, "IsSent") {
@@ -83,22 +103,7 @@ func InsertCsvFallbackAudit(db *gorm.DB, table string, data sdkModels.CommApiReq
 			row["AppId"] = v
 		}
 	}
-
-	var last error
-	for attempt := 1; attempt <= csvFallbackAuditInsertAttempts; attempt++ {
-		last = InsertData(table, db, row)
-		if last == nil {
-			return nil
-		}
-		if strings.Contains(strings.ToLower(last.Error()), "duplicate") {
-			return nil
-		}
-		if !isMySQLTransientConn(last) || attempt == csvFallbackAuditInsertAttempts {
-			return last
-		}
-		time.Sleep(time.Duration(50*attempt) * time.Millisecond)
-	}
-	return last
+	return row
 }
 
 func csvFallbackAuditIsLegacyWhatsappTable(table string) bool {
