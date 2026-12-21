@@ -108,9 +108,11 @@ func applyBatchCategoryUpdate(vendor string, names []string, computed ApplyCateg
 		touchedAt = &t
 	}
 
-	updates := categoryUpdatesMap(computed, touchedAt)
+	updates := CategoryUpdatesMap(computed, touchedAt)
+	changedSQL, changedArgs := CategoryChangedPredicate(computed)
 	res := database.DBtechWrite.Table(config.Configs.TemplateDetailsTable).
 		Where("Client = ? AND Channel = ? AND Vendor = ? AND TemplateName IN ?", categorySyncClient, variables.WhatsApp, vendor, names).
+		Where(changedSQL, changedArgs...).
 		Updates(updates)
 	if res.Error != nil {
 		return 0, res.Error
@@ -119,7 +121,10 @@ func applyBatchCategoryUpdate(vendor string, names []string, computed ApplyCateg
 	return int(res.RowsAffected), nil
 }
 
-func categoryUpdatesMap(computed ApplyCategoryUpdateResult, categoryUpdatedOn *time.Time) map[string]interface{} {
+// CategoryUpdatesMap builds the TemplateDetails UPDATE for one sync payload.
+// The sync only deactivates: an APPROVED provider status leaves IsActive alone
+// so templates switched off in admin are never re-enabled by the cron.
+func CategoryUpdatesMap(computed ApplyCategoryUpdateResult, categoryUpdatedOn *time.Time) map[string]interface{} {
 	updatedOn := time.Now()
 	if categoryUpdatedOn != nil {
 		updatedOn = *categoryUpdatedOn
@@ -127,10 +132,13 @@ func categoryUpdatesMap(computed ApplyCategoryUpdateResult, categoryUpdatedOn *t
 
 	updates := map[string]interface{}{
 		"ProviderTemplateCategory": computed.ProviderCategory,
-		"IsActive":                 computed.IsActive,
 		"Error":                    computed.Error,
 		"UpdatedOn":                updatedOn,
 		"UpdatedBy":                categorySyncUpdatedBy,
+	}
+
+	if !computed.IsActive {
+		updates["IsActive"] = false
 	}
 
 	if computed.TouchCategoryOn {
@@ -140,6 +148,25 @@ func categoryUpdatesMap(computed ApplyCategoryUpdateResult, categoryUpdatedOn *t
 	}
 
 	return updates
+}
+
+// CategoryChangedPredicate limits the UPDATE to rows whose synced values differ,
+// so unchanged templates keep their UpdatedOn/UpdatedBy and CategoryUpdatedOn.
+// Uses MySQL null-safe <=> because ProviderTemplateCategory/Error may be NULL.
+func CategoryChangedPredicate(computed ApplyCategoryUpdateResult) (string, []interface{}) {
+	conds := []string{"NOT (ProviderTemplateCategory <=> ?)", "NOT (Error <=> ?)"}
+	args := []interface{}{computed.ProviderCategory, computed.Error}
+
+	if !computed.IsActive {
+		conds = append(conds, "IsActive <> 0")
+	}
+	if computed.TouchCategoryOn {
+		conds = append(conds, "CategoryUpdatedOn IS NULL")
+	} else {
+		conds = append(conds, "CategoryUpdatedOn IS NOT NULL")
+	}
+
+	return "(" + strings.Join(conds, " OR ") + ")", args
 }
 
 func loadLocalTemplateNames(vendor string) (map[string]struct{}, error) {
