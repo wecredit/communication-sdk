@@ -153,6 +153,9 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 		}
 		state = loaded
 	}
+	if strings.TrimSpace(state.Lane) == "" {
+		state.Lane = opts.Lane.ID
+	}
 	afterLine := int64(0)
 	runID := strings.TrimSpace(opts.RunID)
 	if runID == "" {

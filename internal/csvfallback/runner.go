@@ -59,7 +59,7 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		return state, err
 	}
 
-	lane, err := ResolveLane(req.Lane)
+	lane, err := ResolveStartLane(req.Lane, existing.Lane)
 	if err != nil {
 		return state, err
 	}
@@ -162,6 +162,7 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		state.S3Key = s3Key
 		state.Bucket = bucket
 	}
+	state.Lane = lane.ID
 	state.Status = JobStatusRunning
 	state.UpdatedOn = time.Now().Format(time.RFC3339)
 	if !resume {

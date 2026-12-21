@@ -204,7 +204,9 @@ func (h *CsvFallbackHandler) GetJob(c *gin.Context) {
 		return
 	}
 	data := jobStateResponse(state, jobName)
-	data["lane"] = lane.ID
+	if state.Lane == "" {
+		data["lane"] = lane.ID
+	}
 	writeCsvFallbackSuccess(c, http.StatusOK, data, "csv fallback job status")
 }
 

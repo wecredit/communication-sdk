@@ -53,6 +53,7 @@ func jobStateResponse(state csvfallback.JobState, jobName string) gin.H {
 		"filePath":       state.FilePath,
 		"s3Key":          state.S3Key,
 		"bucket":         state.Bucket,
+		"lane":           state.Lane,
 		"status":         state.Status,
 		"runId":          state.RunID,
 		"lastLineNo":     state.LastLineNo,
@@ -119,7 +120,9 @@ func writeStartJobError(c *gin.Context, err error) {
 		strings.Contains(msg, "must be under"),
 		strings.Contains(msg, "must end with"),
 		strings.Contains(msg, "s3Key"),
-		strings.Contains(msg, "job name"):
+		strings.Contains(msg, "job name"),
+		strings.Contains(msg, "job lane is"),
+		strings.Contains(msg, "unsupported csv fallback lane"):
 		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", msg)
 	default:
 		writeCsvFallbackError(c, http.StatusInternalServerError, "INTERNAL_ERROR", msg)

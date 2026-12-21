@@ -26,6 +26,20 @@ func TestResolveLaneDefaultsAndRejects(t *testing.T) {
 	}
 }
 
+func TestResolveStartLaneReusesStoredLane(t *testing.T) {
+	lane, err := csvfallback.ResolveStartLane("", csvfallback.LaneZapCashRCS)
+	if err != nil || lane.ID != csvfallback.LaneZapCashRCS {
+		t.Fatalf("blank resume want stored zapcash-rcs got %+v err=%v", lane, err)
+	}
+	lane, err = csvfallback.ResolveStartLane("", "")
+	if err != nil || lane.ID != csvfallback.LaneWeCreditWhatsapp {
+		t.Fatalf("legacy blank job want wecredit-whatsapp got %+v err=%v", lane, err)
+	}
+	if _, err := csvfallback.ResolveStartLane(csvfallback.LaneWeCreditWhatsapp, csvfallback.LaneZapCashRCS); err == nil {
+		t.Fatal("expected mismatch when request lane differs from stored lane")
+	}
+}
+
 func TestZapCashLanesCoverCollectionChannels(t *testing.T) {
 	want := map[string]string{
 		csvfallback.LaneZapCashWhatsapp: variables.WhatsApp,

@@ -91,6 +91,24 @@ func ResolveLane(id string) (Lane, error) {
 	return lane, nil
 }
 
+// ResolveStartLane picks the lane for start/resume. A blank request lane reuses
+// the stored job lane so a non-WhatsApp resume does not fall back to WeCredit WA.
+func ResolveStartLane(requestLane, storedLane string) (Lane, error) {
+	requestLane = strings.TrimSpace(requestLane)
+	storedLane = strings.TrimSpace(storedLane)
+	if requestLane == "" {
+		requestLane = storedLane
+	}
+	lane, err := ResolveLane(requestLane)
+	if err != nil {
+		return Lane{}, err
+	}
+	if storedLane != "" && !strings.EqualFold(storedLane, lane.ID) {
+		return Lane{}, fmt.Errorf("job lane is %s, request lane is %s", storedLane, lane.ID)
+	}
+	return lane, nil
+}
+
 // MustLane is ResolveLane that panics (tests / internal defaults only).
 func MustLane(id string) Lane {
 	lane, err := ResolveLane(id)
