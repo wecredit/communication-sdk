@@ -95,8 +95,9 @@ func TestCsvFallbackAuditRowsBatchPerTable(t *testing.T) {
 }
 
 func TestCsvFallbackAuditRowsRejectsUnapprovedTable(t *testing.T) {
-	record := persistence.Record{Mapper: "csvfallback", EventID: "csvfallback/zc/run/1", AuditKey: "Users"}
-	if _, err := persistence.CsvFallbackAuditRows([]persistence.Record{record}); err == nil {
-		t.Fatal("expected unapproved audit table to be rejected")
+	record := persistence.Record{Mapper: persistence.MapperCsvFallback, EventID: "csvfallback/zc/run/1", AuditKey: "Users"}
+	_, err := persistence.CsvFallbackAuditRows([]persistence.Record{record})
+	if err == nil || !strings.Contains(err.Error(), "audit table") {
+		t.Fatalf("err = %v, want unapproved audit table rejection", err)
 	}
 }

@@ -273,6 +273,9 @@ func (h *CsvFallbackHandler) ListLanes(c *gin.Context) {
 	lanes := csvfallback.AllLanes()
 	out := make([]gin.H, 0, len(lanes))
 	for _, lane := range lanes {
+		if middleware.EnforceClientAccess(c, lane.Client) != nil {
+			continue
+		}
 		out = append(out, gin.H{
 			"id":           lane.ID,
 			"client":       lane.Client,

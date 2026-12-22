@@ -236,6 +236,17 @@ func (l Lane) AuditTable() string {
 	}
 }
 
+// IsAuditTable is true when name is the configured audit table of some lane.
+func IsAuditTable(name string) bool {
+	name = strings.TrimSpace(name)
+	for _, lane := range AllLanes() {
+		if name != "" && strings.EqualFold(name, lane.AuditTable()) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsWhatsApp is true for WA lanes.
 func (l Lane) IsWhatsApp() bool {
 	return strings.EqualFold(l.Channel, variables.WhatsApp)

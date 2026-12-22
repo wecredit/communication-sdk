@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/wecredit/communication-sdk/config"
+	"github.com/wecredit/communication-sdk/internal/csvfallback"
 	"github.com/wecredit/communication-sdk/internal/database"
 	commredis "github.com/wecredit/communication-sdk/internal/redis"
 	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
@@ -337,6 +338,9 @@ func CsvFallbackAuditRows(records []Record) (map[string][]map[string]interface{}
 		table, err := approvedTable(record.AuditKey)
 		if err != nil {
 			return nil, fmt.Errorf("csvfallback persistence record audit table: %w", err)
+		}
+		if !csvfallback.IsAuditTable(table) {
+			return nil, fmt.Errorf("csvfallback persistence record audit table %q is not a lane audit table", table)
 		}
 		data := sdkModels.CommApiRequestBody{
 			EventId:                record.EventID,
