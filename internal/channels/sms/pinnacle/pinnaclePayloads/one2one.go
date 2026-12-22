@@ -8,6 +8,7 @@ import (
 
 	extapimodels "github.com/wecredit/communication-sdk/internal/models/extApiModels"
 	models "github.com/wecredit/communication-sdk/sdk/models"
+	"github.com/wecredit/communication-sdk/sdk/variables"
 )
 
 const (
@@ -157,6 +158,12 @@ func BuildConsoleJSONPayload(data extapimodels.SmsRequestBody, sender, message, 
 	// extrares is a Pinnacle report tag; omit when Base is empty so ZapCash/legacy stays unchanged.
 	if base := strings.TrimSpace(data.Base); base != "" {
 		msgItem["extrares"] = base
+		// Per-message campaignname drives Pinnacle's CampaignName Wise API DLR report.
+		// Trustfin marketing only, so WeCredit/ZapCash/api-engine Console payloads stay byte-identical.
+		if strings.EqualFold(strings.TrimSpace(data.Client), variables.TrustFin) &&
+			!strings.EqualFold(strings.TrimSpace(data.Source), "apiengine") {
+			msgItem["campaignname"] = base
+		}
 	}
 
 	payload := map[string]interface{}{

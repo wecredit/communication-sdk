@@ -26,6 +26,17 @@ import (
 	"github.com/wecredit/communication-sdk/sdk/variables"
 )
 
+// TrustfinVendorAccountMissingMessage is the terminal error when TrustFin
+// marketing SMS has no active VendorAccountsConfig row.
+const TrustfinVendorAccountMissingMessage = "[VENDOR_ACCOUNT_MISSING] No active VendorAccountsConfig row for trustfin SMS; send refused without ENV credential fallback."
+
+// TrustfinMarketingSMSRequiresVendorAccount is true for TrustFin marketing SMS,
+// which must never fall back to WeCredit ENV credentials or sender.
+func TrustfinMarketingSMSRequiresVendorAccount(client, source string) bool {
+	return strings.EqualFold(strings.TrimSpace(client), variables.TrustFin) &&
+		!channelHelper.IsApiEngineSource(source)
+}
+
 // SendSmsResult is the consumer-facing result of an SMS provider attempt.
 type SendSmsResult struct {
 	Processed         bool
@@ -95,6 +106,14 @@ func SendSmsByProcessWithContext(ctx context.Context, msg sdkModels.CommApiReque
 	if acct, ok := channelHelper.ResolveSmsVendorAccount(msg.Client, msg.Source, msg.Channel, msg.Vendor, &req); ok {
 		utils.Debug(fmt.Sprintf("SMS VendorAccount resolved inventory=%s vendor=%s account=%s commId=%s",
 			channelHelper.InventoryClient(msg.Client, msg.Source), msg.Vendor, acct.AccountName, msg.CommId))
+	} else if TrustfinMarketingSMSRequiresVendorAccount(msg.Client, msg.Source) {
+		utils.Error(fmt.Errorf("TrustFin SMS VendorAccount missing vendor=%s commId=%s; refusing ENV credential fallback", msg.Vendor, msg.CommId))
+		if err := channelHelper.SealRedisTerminalResult(msg, "", "", outcome.FailedFinal, TrustfinVendorAccountMissingMessage, time.Now()); err != nil {
+			utils.Error(fmt.Errorf("failed to seal Redis TrustFin SMS vendor-account-missing result: %v", err))
+		}
+
+		response := extapimodels.SmsResponse{Outcome: outcome.FailedFinal, ResponseMessage: TrustfinVendorAccountMissingMessage}
+		return buildSmsResult(msg, req, response)
 	}
 
 	format, _, _, formatErr := templatevars.ClassifyTemplateFormat(req.TemplateText)
@@ -367,7 +386,7 @@ func smsAuditSender(req extapimodels.SmsRequestBody, vendor, client string) stri
 	if s := channelHelper.FirstNonEmpty(req.TemplateHeader, req.AccountSenderId); s != "" {
 		return s
 	}
-	if req.AccountResolved {
+	if req.AccountResolved || TrustfinMarketingSMSRequiresVendorAccount(client, req.Source) {
 		return ""
 	}
 	cfg := config.Configs

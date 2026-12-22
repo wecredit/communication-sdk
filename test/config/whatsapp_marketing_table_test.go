@@ -23,3 +23,20 @@ func TestWhatsappMarketingOutputTableForClient(t *testing.T) {
 		t.Fatalf("trimmed trustfin table = %q", got)
 	}
 }
+
+func TestMarketingSMSTablesForClient(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
+
+	config.Configs.CommMarketingInputTable = "dbo.CommMarketingInput"
+	config.Configs.CommDispatchTrackingTable = "dbo.CommDispatchTracking"
+
+	input, tracking := config.MarketingSMSTablesForClient("wecredit")
+	if input != "dbo.CommMarketingInput" || tracking != "dbo.CommDispatchTracking" {
+		t.Fatalf("wecredit tables = %q, %q", input, tracking)
+	}
+	input, tracking = config.MarketingSMSTablesForClient(" TrustFin ")
+	if input != variables.TrustfinCommMarketingInputTable || tracking != variables.TrustfinCommDispatchTrackingTable {
+		t.Fatalf("trustfin tables = %q, %q", input, tracking)
+	}
+}

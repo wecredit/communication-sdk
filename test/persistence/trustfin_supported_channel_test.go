@@ -16,8 +16,15 @@ func TestSupportedChannelIncludesTrustfinWhatsapp(t *testing.T) {
 		t.Fatalf("mapper = %q, want %q", mapper, persistence.MapperMarketingWhatsapp)
 	}
 
-	if _, ok := persistence.SupportedChannelMapperForTest("trustfin:sms"); ok {
-		t.Fatal("trustfin:sms must stay unsupported in v1")
+}
+
+func TestSupportedChannelIncludesTrustfinSMS(t *testing.T) {
+	mapper, ok := persistence.SupportedChannelMapperForTest("trustfin:sms")
+	if !ok {
+		t.Fatal("trustfin:sms must be a supported async lane")
+	}
+	if mapper != persistence.MapperMarketingSMS {
+		t.Fatalf("mapper = %q, want %q", mapper, persistence.MapperMarketingSMS)
 	}
 }
 
@@ -59,5 +66,30 @@ func TestTrustfinWriteAffinityIsMarketingFamily(t *testing.T) {
 	}
 	if got := persistence.WriteAffinityFamilyForTest("zapcash"); got != "zapcash" {
 		t.Fatalf("zapcash family = %q, want zapcash", got)
+	}
+}
+
+func TestTrustfinSMSAsyncEnabledWithAppConfigOverrides(t *testing.T) {
+	old := config.Configs
+	t.Cleanup(func() { config.Configs = old })
+
+	config.Configs.CommAsyncWriteChannels = "wecredit:sms,trustfin:sms"
+	config.Configs.CommWriteStreamBudgetOverrides = "wecredit:sms:10000,trustfin:sms:10000"
+	config.Configs.CommWriteWorkerOverrides = "wecredit:sms:1,trustfin:sms:1"
+
+	if !persistence.AsyncEnabled("trustfin", "SMS") {
+		t.Fatal("trustfin:sms must enable when channel + budget overrides are set")
+	}
+	if err := config.ValidateCommWriteWorkerOverrides(config.Configs.CommWriteWorkerOverrides); err != nil {
+		t.Fatalf("trustfin:sms worker override rejected: %v", err)
+	}
+	workers, err := config.CommWriteWorkerCount(config.Configs.CommWriteWorkerOverrides, "trustfin", "sms")
+	if err != nil || workers != 1 {
+		t.Fatalf("trustfin:sms workers = %d, err = %v", workers, err)
+	}
+
+	config.Configs.CommWriteStreamBudgetOverrides = "wecredit:sms:10000"
+	if persistence.AsyncEnabled("trustfin", "sms") {
+		t.Fatal("trustfin:sms must stay off without its own stream budget")
 	}
 }

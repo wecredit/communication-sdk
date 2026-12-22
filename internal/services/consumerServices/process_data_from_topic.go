@@ -279,6 +279,8 @@ func ConsumerQueueURLs() []string {
 	// WeCredit + TrustFin WhatsApp SQS-direct staging target.
 	add(config.Configs.AwsWeCreditWhatsappQueueUrl)
 	add(config.Configs.AwsTrustfinWhatsappQueueUrl)
+	// TrustFin marketing SMS (Pinnacle; TrustFin_Marketing tracking).
+	add(config.Configs.AwsTrustfinSmsQueueUrl)
 	// WeCredit CSV Marketing-bypass WhatsApp lane (WEC-128).
 	add(config.Configs.AwsWeCreditCsvWhatsappQueueUrl)
 	return urls
@@ -325,6 +327,7 @@ func ValidateConsumerQueueURLs() error {
 			{"AWS_WECREDIT_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditWhatsappQueueUrl},
 			{"AWS_WECREDIT_CSV_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditCsvWhatsappQueueUrl},
 			{"AWS_TRUSTFIN_WHATSAPP_QUEUE_URL", config.Configs.AwsTrustfinWhatsappQueueUrl},
+			{"AWS_TRUSTFIN_SMS_QUEUE_URL", config.Configs.AwsTrustfinSmsQueueUrl},
 		} {
 			other := strings.TrimSpace(collision.url)
 			if other != "" && other == zapURL {
@@ -350,10 +353,37 @@ func ValidateConsumerQueueURLs() error {
 			{"AWS_ZAPCASH_RCS_QUEUE_URL", config.Configs.AwsZapCashRcsQueueUrl},
 			{"AWS_ZAPCASH_IVR_QUEUE_URL", config.Configs.AwsZapCashIvrQueueUrl},
 			{"AWS_ZAPCASH_PUSH_QUEUE_URL", config.Configs.AwsZapCashPushQueueUrl},
+			{"AWS_TRUSTFIN_SMS_QUEUE_URL", config.Configs.AwsTrustfinSmsQueueUrl},
 		} {
 			other := strings.TrimSpace(collision.url)
 			if other != "" && other == trustfinWA {
 				return fmt.Errorf("TrustFin WhatsApp queue URL %s must differ from %s", trustfinWA, collision.envName)
+			}
+		}
+	}
+
+	trustfinSMS := strings.TrimSpace(config.Configs.AwsTrustfinSmsQueueUrl)
+	if trustfinSMS != "" {
+		for _, collision := range []struct {
+			envName string
+			url     string
+		}{
+			{"AWS_QUEUE_URL", config.Configs.AwsQueueUrl},
+			{"AWS_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsWeCreditSmsQueueUrl},
+			{"AWS_API_ENGINE_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsApiEngineWeCreditSmsQueueUrl},
+			{"AWS_API_ENGINE_TRUSTFIN_SMS_QUEUE_URL", config.Configs.AwsApiEngineTrustfinSmsQueueUrl},
+			{"AWS_WECREDIT_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditWhatsappQueueUrl},
+			{"AWS_WECREDIT_CSV_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditCsvWhatsappQueueUrl},
+			{"AWS_TRUSTFIN_WHATSAPP_QUEUE_URL", config.Configs.AwsTrustfinWhatsappQueueUrl},
+			{"AWS_ZAPCASH_QUEUE_URL", config.Configs.AwsZapCashQueueUrl},
+			{"AWS_ZAPCASH_WHATSAPP_QUEUE_URL", config.Configs.AwsZapCashWhatsappQueueUrl},
+			{"AWS_ZAPCASH_RCS_QUEUE_URL", config.Configs.AwsZapCashRcsQueueUrl},
+			{"AWS_ZAPCASH_IVR_QUEUE_URL", config.Configs.AwsZapCashIvrQueueUrl},
+			{"AWS_ZAPCASH_PUSH_QUEUE_URL", config.Configs.AwsZapCashPushQueueUrl},
+		} {
+			other := strings.TrimSpace(collision.url)
+			if other != "" && other == trustfinSMS {
+				return fmt.Errorf("TrustFin SMS queue URL %s must differ from %s", trustfinSMS, collision.envName)
 			}
 		}
 	}
@@ -370,6 +400,7 @@ func ValidateConsumerQueueURLs() error {
 			{"AWS_API_ENGINE_TRUSTFIN_SMS_QUEUE_URL", config.Configs.AwsApiEngineTrustfinSmsQueueUrl},
 			{"AWS_WECREDIT_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditWhatsappQueueUrl},
 			{"AWS_TRUSTFIN_WHATSAPP_QUEUE_URL", config.Configs.AwsTrustfinWhatsappQueueUrl},
+			{"AWS_TRUSTFIN_SMS_QUEUE_URL", config.Configs.AwsTrustfinSmsQueueUrl},
 			{"AWS_ZAPCASH_QUEUE_URL", config.Configs.AwsZapCashQueueUrl},
 			{"AWS_ZAPCASH_WHATSAPP_QUEUE_URL", config.Configs.AwsZapCashWhatsappQueueUrl},
 			{"AWS_ZAPCASH_RCS_QUEUE_URL", config.Configs.AwsZapCashRcsQueueUrl},
@@ -399,6 +430,7 @@ func ValidateConsumerQueueURLs() error {
 		{"AWS_ZAPCASH_IVR_QUEUE_URL", config.Configs.AwsZapCashIvrQueueUrl},
 		{"AWS_ZAPCASH_PUSH_QUEUE_URL", config.Configs.AwsZapCashPushQueueUrl},
 		{"AWS_TRUSTFIN_WHATSAPP_QUEUE_URL", config.Configs.AwsTrustfinWhatsappQueueUrl},
+		{"AWS_TRUSTFIN_SMS_QUEUE_URL", config.Configs.AwsTrustfinSmsQueueUrl},
 		{"AWS_WECREDIT_CSV_WHATSAPP_QUEUE_URL", config.Configs.AwsWeCreditCsvWhatsappQueueUrl},
 		{"AWS_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsWeCreditSmsQueueUrl},
 		{"AWS_API_ENGINE_WECREDIT_SMS_QUEUE_URL", config.Configs.AwsApiEngineWeCreditSmsQueueUrl},
@@ -430,6 +462,15 @@ func ValidateApiEngineSMSAuditTargets() error {
 	}
 	if strings.TrimSpace(config.Configs.AwsApiEngineWeCreditSmsQueueUrl) != "" && database.DBMarketing == nil {
 		return fmt.Errorf("AWS_API_ENGINE_WECREDIT_SMS_QUEUE_URL is set but Marketing DB is not connected")
+	}
+	return nil
+}
+
+// ValidateTrustfinSMSTrackingTarget refuses startup when the TrustFin SMS queue
+// is configured without the TrustFin Marketing pool that owns its tracking table.
+func ValidateTrustfinSMSTrackingTarget() error {
+	if strings.TrimSpace(config.Configs.AwsTrustfinSmsQueueUrl) != "" && database.DBTrustfinMarketing == nil {
+		return fmt.Errorf("AWS_TRUSTFIN_SMS_QUEUE_URL is set but TrustFin Marketing DB is not connected (set DB_NAME_TRUSTFIN_MARKETING and dedicated Trustfin Marketing credentials)")
 	}
 	return nil
 }
@@ -616,6 +657,10 @@ func ConsumerService(_ string) {
 		utils.Error(err)
 		return
 	}
+	if err := ValidateTrustfinSMSTrackingTarget(); err != nil {
+		utils.Error(err)
+		return
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -750,6 +795,9 @@ func queuePersistenceLane(queueURL string) (string, string) {
 	}
 	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsTrustfinWhatsappQueueUrl) {
 		return "trustfin", "whatsapp"
+	}
+	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsTrustfinSmsQueueUrl) {
+		return "trustfin", "sms"
 	}
 	if queueURL != "" && queueURL == strings.TrimSpace(config.Configs.AwsZapCashWhatsappQueueUrl) {
 		return "zapcash", "whatsapp"
@@ -2959,6 +3007,13 @@ func acceptAssignedVendor(data *sdkModels.CommApiRequestBody) bool {
 		utils.Error(fmt.Errorf("trustfin WhatsApp requires SINCH vendor, got %q commId=%s", data.Vendor, data.CommId))
 		return false
 	}
+	if strings.EqualFold(strings.TrimSpace(data.Client), variables.TrustFin) &&
+		strings.EqualFold(strings.TrimSpace(data.Channel), variables.SMS) &&
+		!channelHelper.IsApiEngineSource(data.Source) &&
+		!strings.EqualFold(strings.TrimSpace(data.Vendor), variables.PINNACLE) {
+		utils.Error(fmt.Errorf("trustfin SMS requires PINNACLE vendor, got %q commId=%s", data.Vendor, data.CommId))
+		return false
+	}
 	return true
 }
 
@@ -3857,7 +3912,8 @@ func recordMarketingSMSTrackingFromSend(data sdkModels.CommApiRequestBody, resul
 }
 
 func recordMarketingSMSTracking(data sdkModels.CommApiRequestBody, outcome, transactionId, errorMessage string) error {
-	err := database.InsertCommDispatchTracking(database.DBMarketing, config.Configs.CommMarketingInputTable, config.Configs.CommDispatchTrackingTable, database.CommDispatchTrackingRow{
+	inputTable, trackingTable := config.MarketingSMSTablesForClient(data.Client)
+	err := database.InsertCommDispatchTracking(database.MarketingDBForClient(data.Client), inputTable, trackingTable, database.CommDispatchTrackingRow{
 		Source:            data.Source,
 		SourceRowId:       data.SourceRowId,
 		Channel:           "SMS",
