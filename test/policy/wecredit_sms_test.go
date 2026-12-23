@@ -52,6 +52,33 @@ func TestNonMarketingSMSIsUnaffected(t *testing.T) {
 	}
 }
 
+func TestApiEngineSMSCutoff(t *testing.T) {
+	tests := []struct {
+		name    string
+		source  string
+		channel string
+		now     string
+		want    string
+	}{
+		{"before cutoff", "apiengine", "SMS", "2026-08-23 19:59:59", smspolicy.DecisionAllowed},
+		{"at cutoff", "apiengine", "SMS", "2026-08-23 20:00:00", smspolicy.DecisionCutoff},
+		{"after cutoff", "ApiEngine", "sms", "2026-08-23 23:30:00", smspolicy.DecisionCutoff},
+		{"next morning", "apiengine", "SMS", "2026-08-24 09:00:00", smspolicy.DecisionAllowed},
+		{"api-engine WhatsApp untouched", "apiengine", "WHATSAPP", "2026-08-23 21:00:00", smspolicy.DecisionAllowed},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := smspolicy.Evaluate(test.source, 0, test.channel, "", istTime(t, test.now))
+			if got.Code != test.want {
+				t.Fatalf("decision = %s, want %s", got.Code, test.want)
+			}
+			if got.Code == smspolicy.DecisionCutoff && got.Message != smspolicy.ApiEngineCutoffMessage {
+				t.Fatalf("message = %q", got.Message)
+			}
+		})
+	}
+}
+
 func TestRateLimitCrossingCutoffRequiresSecondDecision(t *testing.T) {
 	early := smspolicy.Evaluate("marketing", 42, "SMS", "2026-08-23", istTime(t, "2026-08-23 19:59:59"))
 	if !early.Allowed() {
