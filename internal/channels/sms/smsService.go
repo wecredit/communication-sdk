@@ -108,12 +108,14 @@ func SendSmsByProcessWithContext(ctx context.Context, msg sdkModels.CommApiReque
 			channelHelper.InventoryClient(msg.Client, msg.Source), msg.Vendor, acct.AccountName, msg.CommId))
 	} else if TrustfinMarketingSMSRequiresVendorAccount(msg.Client, msg.Source) {
 		utils.Error(fmt.Errorf("TrustFin SMS VendorAccount missing vendor=%s commId=%s; refusing ENV credential fallback", msg.Vendor, msg.CommId))
-		if err := channelHelper.SealRedisTerminalResult(msg, "", "", outcome.FailedFinal, TrustfinVendorAccountMissingMessage, time.Now()); err != nil {
-			utils.Error(fmt.Errorf("failed to seal Redis TrustFin SMS vendor-account-missing result: %v", err))
-		}
-
+		sealErr := channelHelper.SealRedisTerminalResult(msg, "", "", outcome.FailedFinal, TrustfinVendorAccountMissingMessage, time.Now())
 		response := extapimodels.SmsResponse{Outcome: outcome.FailedFinal, ResponseMessage: TrustfinVendorAccountMissingMessage}
-		return buildSmsResult(msg, req, response)
+		result, err := buildSmsResult(msg, req, response)
+		if sealErr != nil {
+			utils.Error(fmt.Errorf("failed to seal Redis TrustFin SMS vendor-account-missing result: %v", sealErr))
+			return result, fmt.Errorf("seal SMS terminal result: %w", sealErr)
+		}
+		return result, err
 	}
 
 	format, _, _, formatErr := templatevars.ClassifyTemplateFormat(req.TemplateText)

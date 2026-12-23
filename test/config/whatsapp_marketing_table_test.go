@@ -39,4 +39,9 @@ func TestMarketingSMSTablesForClient(t *testing.T) {
 	if input != variables.TrustfinCommMarketingInputTable || tracking != variables.TrustfinCommDispatchTrackingTable {
 		t.Fatalf("trustfin tables = %q, %q", input, tracking)
 	}
+	for _, client := range []string{"api-engine-trustfin", "API-Engine-WeCredit"} {
+		if input, tracking = config.MarketingSMSTablesForClient(client); input != "" || tracking != "" {
+			t.Fatalf("%s tables = %q, %q; want blank", client, input, tracking)
+		}
+	}
 }
