@@ -148,6 +148,18 @@ func HoldSQSAckAfterAcceptedAudits(accepted bool, inputErr, outputErr error) boo
 	return accepted && (inputErr != nil || outputErr != nil)
 }
 
+// HasChannelAuditDestination reports whether a sync audit insert for this
+// client would reach any enabled destination with an open pool.
+func HasChannelAuditDestination(client string) bool {
+	writeComm, writeCore := ChannelAuditDestinations(
+		client,
+		commInputOutputWriteWeCredit,
+		commInputOutputWriteZapCash,
+		zapCashV1InputOutputWrite,
+	)
+	return (writeComm && DBtechWrite != nil) || (writeCore && DBZapCashV1 != nil)
+}
+
 // InsertRowSync writes one channel audit row on the caller.
 // A disabled destination or a nil pool is a success. A full slot or a database
 // error is returned. ZapCash hold-ACK redelivery skips already-written sides via

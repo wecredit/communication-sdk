@@ -422,6 +422,9 @@ func MarkChannelAuditSideWritten(msg sdkModels.CommApiRequestBody, side string) 
 // PersistZapCashAuditIfNeeded writes missing audit destinations once per
 // Redis claim and marks each destination after its insert succeeds.
 func PersistZapCashAuditIfNeeded(msg sdkModels.CommApiRequestBody, table, side string, row map[string]interface{}) error {
+	if !database.HasChannelAuditDestination(msg.Client) {
+		return nil
+	}
 	if redis.RDB == nil {
 		return fmt.Errorf("audit repair Redis is unavailable")
 	}
