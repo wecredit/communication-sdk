@@ -358,6 +358,7 @@ var supportedChannels = map[string]string{
 	"wecredit:sms":                  MapperMarketingSMS,
 	"wecredit:whatsapp":             MapperMarketingWhatsapp,
 	"trustfin:whatsapp":             MapperMarketingWhatsapp,
+	"trustfin:sms":                  MapperMarketingSMS,
 	"api-engine-wecredit:sms":       MapperApiEngineSMS,
 	"api-engine-trustfin:sms":       MapperApiEngineSMS,
 	"zapcash:rcs":                   MapperZapCashRcsCore,

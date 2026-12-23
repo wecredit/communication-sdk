@@ -162,6 +162,16 @@ func handleApiEngineSMS(ctx context.Context, data sdkModels.CommApiRequestBody, 
 		return rejectRequestedVendor(ctx, data, sqsClient, queueURL, msg)
 	}
 
+	if dayErr := channelHelper.ClaimApiEngineSMSProcessDay(redis.RDB, data); dayErr != nil {
+		if !errors.Is(dayErr, channelHelper.ErrApiEngineSMSAlreadySentForProcess) && !errors.Is(dayErr, channelHelper.ErrApiEngineSMSProcessRequired) {
+			utils.Error(fmt.Errorf("[Client:%s EventId:%s] api-engine SMS process day claim failed: %v", data.Client, data.EventId, dayErr))
+			_ = redis.ReleaseMobileChannelHashField(redis.RDB, config.Configs.CommIdempotentKey, channelHelper.GenerateRedisKeyForRequest(data))
+			return false, false
+		}
+
+		return rejectApiEngineSMSDuplicate(ctx, data, dayErr.Error(), sqsClient, queueURL, msg)
+	}
+
 	result, err := sms.SendSmsByProcessWithContext(ctx, data)
 	if err != nil {
 		utils.Error(fmt.Errorf("[Client:%s CommId:%s EventId:%s] api-engine SMS send error: %v", data.Client, data.CommId, data.EventId, err))
@@ -220,12 +230,37 @@ func enrichApiEngineReplayResult(data sdkModels.CommApiRequestBody, result sms.S
 	return result
 }
 
+// rejectApiEngineSMSDuplicate seals the EventId claim with the duplicate reason,
+// writes a not-sent audit row, and deletes the message without a vendor hit.
+func rejectApiEngineSMSDuplicate(ctx context.Context, data sdkModels.CommApiRequestBody, reason string, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {
+	if err := channelHelper.UpdateRedisErrorMessage(data, reason); err != nil {
+		return false, false
+	}
+	if err := persistApiEngineSMSOutput(ctx, data, apiEngineFailedResult(data, reason)); err != nil {
+		utils.Error(fmt.Errorf("[Client:%s EventId:%s] api-engine SMS duplicate audit failed: %v", data.Client, data.EventId, err))
+		return false, false
+	}
+
+	utils.Info(fmt.Sprintf("[Client:%s CommId:%s EventId:%s] api-engine SMS skipped: %s", data.Client, data.CommId, data.EventId, reason))
+	deleted, delErr := deleteMessage(ctx, sqsClient, queueURL, msg, data)
+	if !deleted {
+		utils.Error(fmt.Errorf("failed to delete api-engine SMS duplicate: %v", delErr))
+	}
+
+	return true, deleted
+}
+
 // apiEngineAssignVendorRejectResult builds a terminal failed audit for catalog gaps.
 func apiEngineAssignVendorRejectResult(data sdkModels.CommApiRequestBody, message string) sms.SendSmsResult {
 	msg := strings.TrimSpace(message)
 	if msg == "" {
 		msg = "requested vendor is not active"
 	}
+	return apiEngineFailedResult(data, msg)
+}
+
+// apiEngineFailedResult is a terminal not-sent result that acknowledges SQS.
+func apiEngineFailedResult(data sdkModels.CommApiRequestBody, msg string) sms.SendSmsResult {
 	return sms.SendSmsResult{
 		Processed:      true,
 		AckSQS:         true,

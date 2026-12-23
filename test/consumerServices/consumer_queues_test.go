@@ -234,6 +234,92 @@ func TestValidateConsumerQueueURLsRejectsTrustfinCollisions(t *testing.T) {
 	}
 }
 
+func TestTrustfinSMSQueueLaneAndCollisions(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
+
+	smsURL := "https://sqs.example/trustfin-sms"
+	config.Configs = models.Config{
+		AwsTrustfinSmsQueueUrl:      smsURL,
+		AwsTrustfinWhatsappQueueUrl: "https://sqs.example/trustfin-wa",
+		AwsWeCreditSmsQueueUrl:      "https://sqs.example/wecredit-sms",
+	}
+	if err := services.ValidateConsumerQueueURLs(); err != nil {
+		t.Fatalf("rejected distinct Trustfin SMS URL: %v", err)
+	}
+	found := false
+	for _, u := range services.ConsumerQueueURLs() {
+		if u == smsURL {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("Trustfin SMS queue must be polled")
+	}
+	if !services.QueueLaneRejectsClient(smsURL, "wecredit") {
+		t.Fatal("WeCredit payload on Trustfin SMS queue must be rejected")
+	}
+	if services.QueueLaneRejectsClient(smsURL, "trustfin") {
+		t.Fatal("Trustfin payload on Trustfin SMS queue must be accepted")
+	}
+
+	for _, collide := range []func(){
+		func() { config.Configs.AwsWeCreditSmsQueueUrl = smsURL },
+		func() { config.Configs.AwsTrustfinWhatsappQueueUrl = smsURL },
+		func() { config.Configs.AwsApiEngineTrustfinSmsQueueUrl = smsURL },
+		func() { config.Configs.AwsZapCashQueueUrl = smsURL },
+	} {
+		config.Configs = models.Config{AwsTrustfinSmsQueueUrl: smsURL}
+		collide()
+		if err := services.ValidateConsumerQueueURLs(); err == nil {
+			t.Fatalf("accepted Trustfin SMS URL colliding with another lane: %+v", config.Configs)
+		}
+	}
+}
+
+func TestQueueLaneRejectsTrustfinSMSPayload(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
+
+	smsURL := "https://sqs.example/trustfin-sms"
+	config.Configs = models.Config{AwsTrustfinSmsQueueUrl: smsURL}
+	if services.QueueLaneRejectsTrustfinSMSPayload(smsURL, " Marketing ", "sms") {
+		t.Fatal("marketing SMS must be accepted on the Trustfin SMS queue")
+	}
+	for _, tc := range []struct{ source, channel string }{
+		{"apiengine", "SMS"},
+		{"", "SMS"},
+		{"csvfallback", "SMS"},
+		{"marketing", "WHATSAPP"},
+		{"marketing", ""},
+	} {
+		if !services.QueueLaneRejectsTrustfinSMSPayload(smsURL, tc.source, tc.channel) {
+			t.Fatalf("source=%q channel=%q must be rejected on the Trustfin SMS queue", tc.source, tc.channel)
+		}
+	}
+	if services.QueueLaneRejectsTrustfinSMSPayload("https://sqs.example/wecredit-sms", "apiengine", "WHATSAPP") {
+		t.Fatal("other queues must not use the Trustfin SMS payload rule")
+	}
+	config.Configs = models.Config{}
+	if services.QueueLaneRejectsTrustfinSMSPayload(smsURL, "apiengine", "WHATSAPP") {
+		t.Fatal("blank Trustfin SMS queue URL must not reject anything")
+	}
+}
+
+func TestValidateTrustfinSMSTrackingTargetNilPool(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
+
+	config.Configs = models.Config{}
+	if err := services.ValidateTrustfinSMSTrackingTarget(); err != nil {
+		t.Fatalf("blank Trustfin SMS queue must not require the pool: %v", err)
+	}
+	config.Configs.AwsTrustfinSmsQueueUrl = "https://sqs.example/trustfin-sms"
+	if err := services.ValidateTrustfinSMSTrackingTarget(); err == nil {
+		t.Fatal("Trustfin SMS queue without TrustFin Marketing pool must refuse startup")
+	}
+}
+
 func TestValidateConsumerQueueURLsRejectsSharedEqualsChannel(t *testing.T) {
 	prev := config.Configs
 	t.Cleanup(func() { config.Configs = prev })

@@ -432,7 +432,17 @@ func CsvFallbackAuditInsert(table string, columns []string, rows []map[string]in
 }
 
 func writeMarketingSMS(ctx context.Context, db *gorm.DB, records []Record) error {
-	table, err := approvedTable(config.Configs.CommDispatchTrackingTable)
+	if len(records) == 0 {
+		return nil
+	}
+	client := strings.TrimSpace(records[0].Client)
+	for _, record := range records[1:] {
+		if !strings.EqualFold(strings.TrimSpace(record.Client), client) {
+			return fmt.Errorf("SMS persistence batch mixes clients %q and %q", client, record.Client)
+		}
+	}
+	_, trackingTable := config.MarketingSMSTablesForClient(client)
+	table, err := approvedTable(trackingTable)
 	if err != nil {
 		return err
 	}

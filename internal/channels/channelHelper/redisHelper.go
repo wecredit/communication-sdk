@@ -25,6 +25,12 @@ var ErrWhatsappProcessRequired = errors.New("whatsapp process is required to ski
 // ErrWhatsappAlreadySentForProcess rejects a second send of the same process to the same mobile.
 var ErrWhatsappAlreadySentForProcess = errors.New("whatsapp already sent for this process")
 
+// ErrApiEngineSMSProcessRequired rejects an api-engine SMS with no process.
+var ErrApiEngineSMSProcessRequired = errors.New("sms process is required")
+
+// ErrApiEngineSMSAlreadySentForProcess rejects a second api-engine SMS of the same process to the same mobile today.
+var ErrApiEngineSMSAlreadySentForProcess = errors.New("sms already sent today for this process")
+
 // IsMarketingCampaignRequest is true for CommMarketingInput dispatch (EventId marketing-{id}).
 func IsMarketingCampaignRequest(data sdkModels.CommApiRequestBody) bool {
 	return strings.HasPrefix(strings.TrimSpace(data.EventId), "marketing-")
@@ -201,6 +207,42 @@ func ReleaseFlaggedWeCreditWhatsapp(rdb *goredis.Client, data sdkModels.CommApiR
 	eventID := strings.TrimSpace(data.EventId)
 	_ = redis.ReleaseMarketingCampaignDedupKeyIfValue(rdb, GenerateWhatsappProcessDedupKey(data.Client, data.ProcessName, data.Mobile), eventID)
 	_ = redis.ReleaseMarketingCampaignDedupKeyIfValue(rdb, GenerateMarketingCampaignDedupKey(data), eventID)
+}
+
+// GenerateApiEngineSMSProcessDedupKey is {inventoryClient}_sms_{process}_{mobile}.
+// The 1 AM IST FlushAll deletes it, so the claim sets no TTL.
+func GenerateApiEngineSMSProcessDedupKey(client, process, mobile string) string {
+	return fmt.Sprintf("%s_sms_%s_%s",
+		strings.ToLower(strings.TrimSpace(client)),
+		strings.ToLower(strings.TrimSpace(process)),
+		strings.TrimSpace(mobile))
+}
+
+// ClaimApiEngineSMSProcessDay allows one api-engine SMS per process and mobile
+// until the daily flush. A key already holding this EventId is a redelivery and
+// stays owned. Any other Redis error is returned for retry.
+func ClaimApiEngineSMSProcessDay(rdb *goredis.Client, data sdkModels.CommApiRequestBody) error {
+	if strings.TrimSpace(data.ProcessName) == "" {
+		return ErrApiEngineSMSProcessRequired
+	}
+
+	eventID := strings.TrimSpace(data.EventId)
+	key := GenerateApiEngineSMSProcessDedupKey(InventoryClient(data.Client, data.Source), data.ProcessName, data.Mobile)
+	owned, err := redis.ClaimMarketingCampaignDedupKey(rdb, key, eventID)
+	if err != nil {
+		return err
+	}
+	if owned {
+		return nil
+	}
+	existing, err := rdb.Get(context.Background(), key).Result()
+	if err != nil {
+		return fmt.Errorf("read api-engine SMS process day key: %w", err)
+	}
+	if strings.TrimSpace(existing) == eventID {
+		return nil
+	}
+	return ErrApiEngineSMSAlreadySentForProcess
 }
 
 func campaignDedupValueMatches(rdb *goredis.Client, key, eventID string) bool {
