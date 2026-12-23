@@ -109,12 +109,7 @@ func BuildGenericJSONPayload(data extapimodels.SmsRequestBody, accessKey, header
 	if uid := sanitizeClientUID(data.CommId); uid != "" {
 		msgItem["cust_ref"] = uid
 	}
-	if base := strings.TrimSpace(data.Base); base != "" {
-		msgItem["msg_tag"] = base
-		if sendsCampaignName(data) {
-			msgItem["campaignname"] = base
-		}
-	}
+	// Report tags (msg_tag/campaignname) are not configured on the Generic account yet.
 
 	return map[string]interface{}{
 		"version":   "1.0",
@@ -124,11 +119,12 @@ func BuildGenericJSONPayload(data extapimodels.SmsRequestBody, accessKey, header
 	}, nil
 }
 
-// sendsCampaignName is true for Trustfin marketing SMS. The per-message
-// campaignname feeds Pinnacle's CampaignName Wise API DLR report; WeCredit,
-// ZapCash and api-engine payloads stay byte-identical.
+// sendsCampaignName is true for WeCredit and Trustfin marketing SMS on the
+// Console JSON API. The top-level campaignname feeds Pinnacle's CampaignName
+// Wise API DLR report; ZapCash and api-engine payloads stay byte-identical.
 func sendsCampaignName(data extapimodels.SmsRequestBody) bool {
-	return strings.EqualFold(strings.TrimSpace(data.Client), variables.TrustFin) &&
+	client := strings.TrimSpace(data.Client)
+	return (strings.EqualFold(client, variables.TrustFin) || strings.EqualFold(client, variables.WeCredit)) &&
 		!strings.EqualFold(strings.TrimSpace(data.Source), "apiengine")
 }
 
@@ -167,17 +163,18 @@ func BuildConsoleJSONPayload(data extapimodels.SmsRequestBody, sender, message, 
 		msgItem["clientuid"] = uid
 	}
 	// extrares is a Pinnacle report tag; omit when Base is empty so ZapCash/legacy stays unchanged.
-	if base := strings.TrimSpace(data.Base); base != "" {
+	base := strings.TrimSpace(data.Base)
+	if base != "" {
 		msgItem["extrares"] = base
-		if sendsCampaignName(data) {
-			msgItem["campaignname"] = base
-		}
 	}
 
 	payload := map[string]interface{}{
 		"sender":      strings.TrimSpace(sender),
 		"message":     []map[string]interface{}{msgItem},
 		"messagetype": chooseMessageType(message),
+	}
+	if base != "" && sendsCampaignName(data) {
+		payload["campaignname"] = base
 	}
 	if data.DltTemplateId != 0 {
 		payload["dlttempid"] = strconv.FormatInt(data.DltTemplateId, 10)

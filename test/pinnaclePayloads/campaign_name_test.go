@@ -7,7 +7,7 @@ import (
 	extapimodels "github.com/wecredit/communication-sdk/internal/models/extApiModels"
 )
 
-func consoleMessageItem(t *testing.T, data extapimodels.SmsRequestBody) map[string]interface{} {
+func consolePayload(t *testing.T, data extapimodels.SmsRequestBody) (map[string]interface{}, map[string]interface{}) {
 	t.Helper()
 	payload, err := pinnacleSmsPayload.BuildConsoleJSONPayload(data, "TRUSTF", "hello", "entity")
 	if err != nil {
@@ -17,36 +17,43 @@ func consoleMessageItem(t *testing.T, data extapimodels.SmsRequestBody) map[stri
 	if !ok || len(items) != 1 {
 		t.Fatalf("message items = %#v", payload["message"])
 	}
-	return items[0]
+	return payload, items[0]
 }
 
-func TestConsolePayloadCampaignNameTrustfinMarketingOnly(t *testing.T) {
+func TestConsolePayloadCampaignNameTopLevelMarketingOnly(t *testing.T) {
 	base := extapimodels.SmsRequestBody{Mobile: "9876543210", Client: "trustfin", Source: "marketing", Base: " Jet Fund Dec "}
-	item := consoleMessageItem(t, base)
-	if item["campaignname"] != "Jet Fund Dec" || item["extrares"] != "Jet Fund Dec" {
-		t.Fatalf("trustfin item = %#v", item)
+	for _, client := range []string{"trustfin", "wecredit"} {
+		data := base
+		data.Client = client
+		payload, item := consolePayload(t, data)
+		if payload["campaignname"] != "Jet Fund Dec" || item["extrares"] != "Jet Fund Dec" {
+			t.Fatalf("%s payload = %#v", client, payload)
+		}
+		if _, ok := item["campaignname"]; ok {
+			t.Fatalf("%s campaignname must not be per-message", client)
+		}
 	}
 
 	blank := base
 	blank.Base = " "
-	if _, ok := consoleMessageItem(t, blank)["campaignname"]; ok {
+	if payload, _ := consolePayload(t, blank); payload["campaignname"] != nil {
 		t.Fatal("blank Base must omit campaignname")
-	}
-
-	wecredit := base
-	wecredit.Client = "wecredit"
-	if _, ok := consoleMessageItem(t, wecredit)["campaignname"]; ok {
-		t.Fatal("WeCredit Console payload must not gain campaignname")
 	}
 
 	apiEngine := base
 	apiEngine.Source = "apiengine"
-	if _, ok := consoleMessageItem(t, apiEngine)["campaignname"]; ok {
+	if payload, _ := consolePayload(t, apiEngine); payload["campaignname"] != nil {
 		t.Fatal("api-engine Trustfin Console payload must not gain campaignname")
+	}
+
+	apiEngineClient := base
+	apiEngineClient.Client = "api-engine-wecredit"
+	if payload, _ := consolePayload(t, apiEngineClient); payload["campaignname"] != nil {
+		t.Fatal("api-engine WeCredit Console payload must not gain campaignname")
 	}
 }
 
-func TestGenericPayloadCampaignNameIsPerMessage(t *testing.T) {
+func TestGenericPayloadOmitsReportTags(t *testing.T) {
 	payload, err := pinnacleSmsPayload.BuildGenericJSONPayload(extapimodels.SmsRequestBody{
 		Mobile: "9876543210", Client: "trustfin", Source: "marketing", Base: " Jet Fund Dec ",
 	}, "key", "TRUSTF", "hello", "entity")
@@ -54,23 +61,15 @@ func TestGenericPayloadCampaignNameIsPerMessage(t *testing.T) {
 		t.Fatalf("BuildGenericJSONPayload: %v", err)
 	}
 	if _, ok := payload["campaignname"]; ok {
-		t.Fatal("generic campaignname must not be top-level")
+		t.Fatal("generic payload must omit campaignname")
 	}
 	msgs, ok := payload["messages"].([]map[string]interface{})
 	if !ok || len(msgs) != 1 {
 		t.Fatalf("messages = %#v", payload["messages"])
 	}
-	if msgs[0]["campaignname"] != "Jet Fund Dec" || msgs[0]["msg_tag"] != "Jet Fund Dec" {
-		t.Fatalf("trustfin generic item = %#v", msgs[0])
-	}
-
-	apiEngine, err := pinnacleSmsPayload.BuildGenericJSONPayload(extapimodels.SmsRequestBody{
-		Mobile: "9876543210", Client: "trustfin", Source: "apiengine", Base: "Jet Fund Dec",
-	}, "key", "TRUSTF", "hello", "entity")
-	if err != nil {
-		t.Fatalf("BuildGenericJSONPayload: %v", err)
-	}
-	if _, ok := apiEngine["messages"].([]map[string]interface{})[0]["campaignname"]; ok {
-		t.Fatal("api-engine Trustfin Generic payload must not gain campaignname")
+	for _, key := range []string{"campaignname", "msg_tag", "extrares"} {
+		if _, ok := msgs[0][key]; ok {
+			t.Fatalf("generic item must omit %s: %#v", key, msgs[0])
+		}
 	}
 }
