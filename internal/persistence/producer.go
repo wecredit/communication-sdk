@@ -355,15 +355,16 @@ func streamBudget(client, channel string) int64 {
 }
 
 var supportedChannels = map[string]string{
-	"wecredit:sms":           MapperMarketingSMS,
-	"wecredit:whatsapp":      MapperMarketingWhatsapp,
-	"trustfin:whatsapp":      MapperMarketingWhatsapp,
+	"wecredit:sms":            MapperMarketingSMS,
+	"wecredit:whatsapp":       MapperMarketingWhatsapp,
+	"trustfin:whatsapp":       MapperMarketingWhatsapp,
+	"trustfin:sms":            MapperMarketingSMS,
 	"api-engine-wecredit:sms": MapperApiEngineSMS,
 	"api-engine-trustfin:sms": MapperApiEngineSMS,
-	"zapcash:rcs":            MapperZapCashRcsCore,
-	"zapcash:whatsapp":       MapperZapCashWhatsappCore,
-	"zapcash:ivr":            MapperZapCashIvrCore,
-	"zapcash:push":           MapperZapCashPushCore,
+	"zapcash:rcs":             MapperZapCashRcsCore,
+	"zapcash:whatsapp":        MapperZapCashWhatsappCore,
+	"zapcash:ivr":             MapperZapCashIvrCore,
+	"zapcash:push":            MapperZapCashPushCore,
 }
 
 // SupportedChannelMapperForTest exposes async lane registration for unit tests.

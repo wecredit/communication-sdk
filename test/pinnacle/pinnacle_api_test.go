@@ -194,6 +194,23 @@ func TestBuildPinnacleGenericJSONPayloadOmitsLinkFlagsWithoutURL(t *testing.T) {
 	}
 }
 
+func TestBuildPinnacleGenericJSONPayloadOmitsReportTags(t *testing.T) {
+	for _, client := range []string{"trustfin", "wecredit", "api-engine-trustfin"} {
+		payload, err := pinnaclepayloads.BuildGenericJSONPayload(extapimodels.SmsRequestBody{
+			Mobile: "7014850582", Client: client, Base: "jetfund_test",
+		}, "test-access-key", "TRUSTF", "Plain text TRUSTFIN", "1701178357752959245")
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := payload["messages"].([]map[string]interface{})[0]
+		for _, key := range []string{"campaignname", "msg_tag", "extrares"} {
+			if _, ok := msg[key]; ok {
+				t.Fatalf("%s generic payload must omit %s", client, key)
+			}
+		}
+	}
+}
+
 func TestNormalizePinnacleMSISDN(t *testing.T) {
 	got, err := pinnaclepayloads.NormalizeMSISDN("7014850582")
 	if err != nil {

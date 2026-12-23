@@ -76,3 +76,21 @@ func TestTerminalReplayResultPreservesTerminalAuditIdentity(t *testing.T) {
 		t.Fatalf("DltTemplateId = %#v, want expected DLT ID", result.DBData["DltTemplateId"])
 	}
 }
+
+func TestTrustfinMarketingSMSRequiresVendorAccount(t *testing.T) {
+	cases := []struct {
+		client, source string
+		want           bool
+	}{
+		{"trustfin", "marketing", true},
+		{" TrustFin ", "marketing", true},
+		{"trustfin", "apiengine", false},
+		{"wecredit", "marketing", false},
+		{"zapcash", "", false},
+	}
+	for _, tc := range cases {
+		if got := sms.TrustfinMarketingSMSRequiresVendorAccount(tc.client, tc.source); got != tc.want {
+			t.Fatalf("client=%q source=%q got %v, want %v", tc.client, tc.source, got, tc.want)
+		}
+	}
+}

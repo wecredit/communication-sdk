@@ -39,6 +39,23 @@ func WhatsappMarketingOutputTableForClient(client string) string {
 	return "dbo.CommWhatsappMarketingOutput"
 }
 
+// MarketingSMSTablesForClient returns the Marketing SMS input and tracking tables
+// for client. Trustfin uses fixed TrustfinComm* names in TrustFin_Marketing;
+// WeCredit uses COMM_MARKETING_INPUT_TABLE_NAME / COMM_DISPATCH_TRACKING_TABLE.
+// api-engine clients have no marketing SMS tables (and MarketingDBForClient may
+// pick another tenant's pool), so they get blank names and the write fails closed.
+func MarketingSMSTablesForClient(client string) (inputTable, trackingTable string) {
+	client = strings.ToLower(strings.TrimSpace(client))
+	if client == variables.TrustFin {
+		return variables.TrustfinCommMarketingInputTable, variables.TrustfinCommDispatchTrackingTable
+	}
+	if strings.HasPrefix(client, "api-engine-") {
+		return "", ""
+	}
+
+	return Configs.CommMarketingInputTable, Configs.CommDispatchTrackingTable
+}
+
 func LoadConfigs() error {
 	if err := LoadEnvironmentConfigs(); err != nil {
 		return err
@@ -503,6 +520,7 @@ var supportedCommWriteWorkerLanes = map[string]struct{}{
 	"wecredit:sms":            {},
 	"wecredit:whatsapp":       {},
 	"trustfin:whatsapp":       {},
+	"trustfin:sms":            {},
 	"api-engine-wecredit:sms": {},
 	"api-engine-trustfin:sms": {},
 	"zapcash:rcs":             {},

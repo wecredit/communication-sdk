@@ -57,3 +57,38 @@ func TestAssignVendorTrustfinWhatsappRejectsNonSinch(t *testing.T) {
 		t.Fatal("Trustfin WhatsApp must accept SINCH")
 	}
 }
+
+func TestAssignVendorTrustfinSMSRejectsNonPinnacle(t *testing.T) {
+	rejected := sdkModels.CommApiRequestBody{
+		Client:  variables.TrustFin,
+		Channel: variables.SMS,
+		Source:  "marketing",
+		Vendor:  variables.TIMES,
+		CommId:  "tf-sms-times",
+	}
+	if consumerServices.AcceptAssignedVendorForTest(&rejected) {
+		t.Fatal("Trustfin SMS must reject TIMES")
+	}
+
+	accepted := sdkModels.CommApiRequestBody{
+		Client:  variables.TrustFin,
+		Channel: variables.SMS,
+		Source:  "marketing",
+		Vendor:  variables.PINNACLE,
+		CommId:  "tf-sms-pinnacle",
+	}
+	if !consumerServices.AcceptAssignedVendorForTest(&accepted) {
+		t.Fatal("Trustfin SMS must accept PINNACLE")
+	}
+
+	apiEngine := sdkModels.CommApiRequestBody{
+		Client:  variables.TrustFin,
+		Channel: variables.SMS,
+		Source:  "apiengine",
+		Vendor:  variables.TIMES,
+		CommId:  "tf-apiengine-times",
+	}
+	if !consumerServices.AcceptAssignedVendorForTest(&apiEngine) {
+		t.Fatal("api-engine Trustfin SMS keeps its own vendor selection")
+	}
+}
