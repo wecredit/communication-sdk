@@ -111,6 +111,11 @@ func BuildGenericJSONPayload(data extapimodels.SmsRequestBody, accessKey, header
 	}
 	if base := strings.TrimSpace(data.Base); base != "" {
 		msgItem["msg_tag"] = base
+		// Trustfin marketing only: per-message campaignname feeds Pinnacle's
+		// CampaignName Wise API DLR report. Other clients keep the existing payload.
+		if strings.EqualFold(strings.TrimSpace(data.Client), "trustfin") {
+			msgItem["campaignname"] = base
+		}
 	}
 
 	return map[string]interface{}{

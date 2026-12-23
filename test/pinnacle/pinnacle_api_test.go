@@ -194,6 +194,30 @@ func TestBuildPinnacleGenericJSONPayloadOmitsLinkFlagsWithoutURL(t *testing.T) {
 	}
 }
 
+func TestBuildPinnacleGenericJSONPayloadCampaignNameTrustfinOnly(t *testing.T) {
+	build := func(client, base string) map[string]interface{} {
+		payload, err := pinnaclepayloads.BuildGenericJSONPayload(extapimodels.SmsRequestBody{
+			Mobile: "7014850582", Client: client, Base: base,
+		}, "test-access-key", "TRUSTF", "Plain text TRUSTFIN", "1701178357752959245")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return payload["messages"].([]map[string]interface{})[0]
+	}
+	if got := build("trustfin", " jetfund_test ")["campaignname"]; got != "jetfund_test" {
+		t.Fatalf("trustfin campaignname=%v", got)
+	}
+	if _, ok := build("trustfin", "")["campaignname"]; ok {
+		t.Fatal("campaignname should be omitted when Base is blank")
+	}
+	if _, ok := build("wecredit", "jetfund_test")["campaignname"]; ok {
+		t.Fatal("campaignname should be omitted for non-Trustfin clients")
+	}
+	if _, ok := build("api-engine-trustfin", "jetfund_test")["campaignname"]; ok {
+		t.Fatal("campaignname should be omitted for api-engine-trustfin")
+	}
+}
+
 func TestNormalizePinnacleMSISDN(t *testing.T) {
 	got, err := pinnaclepayloads.NormalizeMSISDN("7014850582")
 	if err != nil {
