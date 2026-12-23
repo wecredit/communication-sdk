@@ -169,7 +169,7 @@ func flaggedRow(eventID, process, mobile string) sdkModels.CommApiRequestBody {
 
 func newDedupRedis(t *testing.T) (*goredis.Client, *dedupRedis) {
 	t.Helper()
-	server := &dedupRedis{strings: map[string]string{}, failSetNX: map[string]bool{}}
+	server := &dedupRedis{strings: map[string]string{}, failSetNX: map[string]bool{}, failGet: map[string]bool{}}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -197,6 +197,7 @@ type dedupRedis struct {
 	mu        sync.Mutex
 	strings   map[string]string
 	failSetNX map[string]bool
+	failGet   map[string]bool
 }
 
 func (s *dedupRedis) set(key, value string) {
@@ -224,6 +225,12 @@ func (s *dedupRedis) fail(key string) {
 	s.failSetNX[key] = true
 }
 
+func (s *dedupRedis) failRead(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failGet[key] = true
+}
+
 func (s *dedupRedis) serve(conn net.Conn) {
 	defer conn.Close()
 	r := bufio.NewReader(conn)
@@ -247,6 +254,10 @@ func (s *dedupRedis) serve(conn net.Conn) {
 				_, _ = w.WriteString(":1\r\n")
 			}
 		case "GET":
+			if s.failGet[args[1]] {
+				_, _ = w.WriteString("-ERR redis down\r\n")
+				break
+			}
 			value, ok := s.strings[args[1]]
 			if !ok {
 				_, _ = w.WriteString("$-1\r\n")
