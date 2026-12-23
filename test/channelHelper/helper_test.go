@@ -294,6 +294,80 @@ func TestFetchTemplateDataProcessCaseInsensitive(t *testing.T) {
 	}
 }
 
+func TestFetchTemplateDataApiEngineMatchesNullStageTemplate(t *testing.T) {
+	templates := map[string]map[string]interface{}{
+		"Process:TRUSTFIN_LENDINGPLATE|Stage:|Client:api-engine-trustfin|Channel:SMS|Vendor:PINNACLE": {
+			"IsActive":     variables.Active,
+			"TemplateText": "lendingplate sms",
+		},
+	}
+	msg := sdkModels.CommApiRequestBody{
+		ProcessName: "TRUSTFIN_LENDINGPLATE",
+		Source:      "apiengine",
+		Client:      "api-engine-trustfin",
+		Channel:     "SMS",
+		Vendor:      "PINNACLE",
+	}
+
+	data, vendor, err := channelHelper.FetchTemplateData(msg, templates)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if vendor != "PINNACLE" {
+		t.Fatalf("vendor = %q, want PINNACLE", vendor)
+	}
+	if data["TemplateText"] != "lendingplate sms" {
+		t.Fatalf("TemplateText = %v", data["TemplateText"])
+	}
+}
+
+func TestFetchTemplateDataApiEnginePrefersStageZeroOverNullStage(t *testing.T) {
+	templates := map[string]map[string]interface{}{
+		"Process:TRUSTFIN_JETFUND|Stage:0.00|Client:api-engine-trustfin|Channel:SMS|Vendor:PINNACLE": {
+			"IsActive":     variables.Active,
+			"TemplateText": "stage zero",
+		},
+		"Process:TRUSTFIN_JETFUND|Stage:|Client:api-engine-trustfin|Channel:SMS|Vendor:PINNACLE": {
+			"IsActive":     variables.Active,
+			"TemplateText": "null stage",
+		},
+	}
+	msg := sdkModels.CommApiRequestBody{
+		ProcessName: "trustfin_jetfund",
+		Source:      "apiengine",
+		Client:      "api-engine-trustfin",
+		Channel:     "SMS",
+		Vendor:      "PINNACLE",
+	}
+
+	data, _, err := channelHelper.FetchTemplateData(msg, templates)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if data["TemplateText"] != "stage zero" {
+		t.Fatalf("TemplateText = %v, want stage zero", data["TemplateText"])
+	}
+}
+
+func TestFetchTemplateDataNullStageOnlyForApiEngine(t *testing.T) {
+	templates := map[string]map[string]interface{}{
+		"Process:BRANCH|Stage:|Client:wecredit|Channel:SMS|Vendor:PINNACLE": {
+			"IsActive":     variables.Active,
+			"TemplateText": "marketing",
+		},
+	}
+	msg := sdkModels.CommApiRequestBody{
+		ProcessName: "Branch",
+		Client:      "wecredit",
+		Channel:     "SMS",
+		Vendor:      "PINNACLE",
+	}
+
+	if _, _, err := channelHelper.FetchTemplateData(msg, templates); err == nil {
+		t.Fatal("expected no template for a non-api-engine stage-0 send against a NULL-stage row")
+	}
+}
+
 func TestFetchTemplateDataByReferenceMatchesByTemplateName(t *testing.T) {
 	templates := map[string]map[string]interface{}{
 		"a": {
