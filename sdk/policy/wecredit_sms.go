@@ -9,7 +9,7 @@ import (
 
 const (
 	CampaignDateLayout = "2006-01-02" // YYYY-MM-DD is the layout for campaign dates
-	CutoffHour         = 20          // 20:00 IST is the cutoff time for sending SMS messages
+	CutoffHour         = 20           // 20:00 IST is the cutoff time for sending SMS messages
 
 	DecisionAllowed             = "ALLOWED"                            // The SMS is allowed to be sent
 	DecisionCutoff              = "WECREDIT_SMS_CUTOFF"                // The SMS is blocked after 20:00 IST cutoff
@@ -21,6 +21,7 @@ const (
 	CutoffMessage              = "WeCredit SMS blocked after 20:00 IST cutoff; same-day campaign expired and will not be retried."
 	ExpiredMessage             = "WeCredit SMS campaign date has expired; message was not sent and will not be retried."
 	InvalidCampaignDateMessage = "WeCredit SMS blocked because its campaign date is missing, malformed, or later than the current business date."
+	ApiEngineCutoffMessage     = "Api-engine SMS blocked after 20:00 IST cutoff; message was not sent and will not be retried."
 )
 
 type Decision struct {
@@ -86,9 +87,23 @@ func IsRegulatedMarketingSMS(source string, sourceRowID int64, channel string) b
 		sourceRowID != 0 && strings.EqualFold(strings.TrimSpace(channel), "SMS")
 }
 
-// Function to evaluate the decision for a regulated marketing SMS
+// IsApiEngineSMS is true for api-engine transactional SMS (WeCredit and TrustFin).
+func IsApiEngineSMS(source, channel string) bool {
+	return strings.EqualFold(strings.TrimSpace(source), "apiengine") &&
+		strings.EqualFold(strings.TrimSpace(channel), "SMS")
+}
+
+// Function to evaluate the decision for a regulated marketing SMS.
+// Api-engine SMS has no campaign date, so only the 20:00 IST cutoff applies to it.
 func Evaluate(source string, sourceRowID int64, channel, campaignDate string, now time.Time) Decision {
 	currentIST := IST(now)
+	if IsApiEngineSMS(source, channel) {
+		if currentIST.Hour() >= CutoffHour {
+			return Decision{Code: DecisionCutoff, Message: ApiEngineCutoffMessage, CampaignDate: campaignDate, CurrentIST: currentIST}
+		}
+
+		return Decision{Code: DecisionAllowed, CampaignDate: campaignDate, CurrentIST: currentIST}
+	}
 	if !IsRegulatedMarketingSMS(source, sourceRowID, channel) {
 		return Decision{Code: DecisionAllowed, CampaignDate: campaignDate, CurrentIST: currentIST}
 	}
