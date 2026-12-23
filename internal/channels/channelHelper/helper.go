@@ -226,6 +226,10 @@ func FetchTemplateData(msg sdkModels.CommApiRequestBody, templateDetails map[str
 		return data, msg.Vendor, nil
 	}
 
+	if data, ok := stagelessApiEngineTemplate(msg, templateDetails); ok {
+		return data, msg.Vendor, nil
+	}
+
 	// 2. Stage fallback (same Process, same Client, same Channel, same Vendor, but any sub-stage in same integer part)
 	canonicalStage, _ := cache.CanonicalTemplateStage(msg.Stage)
 	stageWhole := strings.SplitN(canonicalStage, ".", 2)[0]
@@ -283,6 +287,24 @@ func FetchTemplateData(msg sdkModels.CommApiRequestBody, templateDetails map[str
 
 	return nil, "", fmt.Errorf("no fallback template found for Process: %s, Stage: %.2f, Client: %s, Channel: %s",
 		msg.ProcessName, msg.Stage, msg.Client, msg.Channel)
+}
+
+// stagelessApiEngineTemplate resolves a NULL-Stage template (cache key "Stage:")
+// for stage-less api-engine sends. Scoped to Source=apiengine because other
+// stage-0 senders must not pick up NULL-Stage marketing rows.
+func stagelessApiEngineTemplate(msg sdkModels.CommApiRequestBody, templates map[string]map[string]interface{}) (map[string]interface{}, bool) {
+	if !IsApiEngineSource(msg.Source) || msg.Stage != 0 {
+		return nil, false
+	}
+	key := fmt.Sprintf("Process:%s|Stage:|Client:%s|Channel:%s|Vendor:%s",
+		strings.ToUpper(strings.TrimSpace(msg.ProcessName)),
+		strings.TrimSpace(msg.Client),
+		strings.ToUpper(strings.TrimSpace(msg.Channel)),
+		strings.ToUpper(strings.TrimSpace(msg.Vendor)))
+	if data, ok := templates[key]; ok && data["IsActive"] == variables.Active {
+		return data, true
+	}
+	return firstActiveForPrefix(templates, key)
 }
 
 func firstActiveForPrefix(templates map[string]map[string]interface{}, prefix string) (map[string]interface{}, bool) {
