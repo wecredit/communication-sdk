@@ -111,9 +111,7 @@ func BuildGenericJSONPayload(data extapimodels.SmsRequestBody, accessKey, header
 	}
 	if base := strings.TrimSpace(data.Base); base != "" {
 		msgItem["msg_tag"] = base
-		// Trustfin marketing only: per-message campaignname feeds Pinnacle's
-		// CampaignName Wise API DLR report. Other clients keep the existing payload.
-		if strings.EqualFold(strings.TrimSpace(data.Client), "trustfin") {
+		if sendsCampaignName(data) {
 			msgItem["campaignname"] = base
 		}
 	}
@@ -124,6 +122,14 @@ func BuildGenericJSONPayload(data extapimodels.SmsRequestBody, accessKey, header
 		"accesskey": accessKey,
 		"messages":  []map[string]interface{}{msgItem},
 	}, nil
+}
+
+// sendsCampaignName is true for Trustfin marketing SMS. The per-message
+// campaignname feeds Pinnacle's CampaignName Wise API DLR report; WeCredit,
+// ZapCash and api-engine payloads stay byte-identical.
+func sendsCampaignName(data extapimodels.SmsRequestBody) bool {
+	return strings.EqualFold(strings.TrimSpace(data.Client), variables.TrustFin) &&
+		!strings.EqualFold(strings.TrimSpace(data.Source), "apiengine")
 }
 
 // NormalizeGenericDest returns a 10-digit Indian mobile for Generic dest[].
@@ -163,10 +169,7 @@ func BuildConsoleJSONPayload(data extapimodels.SmsRequestBody, sender, message, 
 	// extrares is a Pinnacle report tag; omit when Base is empty so ZapCash/legacy stays unchanged.
 	if base := strings.TrimSpace(data.Base); base != "" {
 		msgItem["extrares"] = base
-		// Per-message campaignname drives Pinnacle's CampaignName Wise API DLR report.
-		// Trustfin marketing only, so WeCredit/ZapCash/api-engine Console payloads stay byte-identical.
-		if strings.EqualFold(strings.TrimSpace(data.Client), variables.TrustFin) &&
-			!strings.EqualFold(strings.TrimSpace(data.Source), "apiengine") {
+		if sendsCampaignName(data) {
 			msgItem["campaignname"] = base
 		}
 	}

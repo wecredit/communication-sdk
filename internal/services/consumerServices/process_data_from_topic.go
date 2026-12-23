@@ -880,6 +880,17 @@ func QueueLaneRejectsCsvFallbackSource(queueURL, source string) bool {
 	return !strings.EqualFold(strings.TrimSpace(source), "csvfallback")
 }
 
+// QueueLaneRejectsTrustfinSMSPayload is true when the TrustFin SMS queue receives
+// anything other than nurture marketing SMS (Source=marketing, Channel=SMS).
+func QueueLaneRejectsTrustfinSMSPayload(queueURL, source, channel string) bool {
+	smsURL := strings.TrimSpace(config.Configs.AwsTrustfinSmsQueueUrl)
+	if smsURL == "" || strings.TrimSpace(queueURL) != smsURL {
+		return false
+	}
+	return !strings.EqualFold(strings.TrimSpace(source), "marketing") ||
+		!strings.EqualFold(strings.TrimSpace(channel), variables.SMS)
+}
+
 // queueClientMismatchRedisAction reports whether a queue-client mismatch may
 // terminal a Redis claim for the payload client. Always false: GenerateRedisKeyForRequest
 // scopes blank Client to wecredit, so writing "queue client mismatch" would poison
@@ -925,6 +936,21 @@ func refuseQueueCsvFallbackSourceMismatch(ctx context.Context, sqsClient *sqs.SQ
 	deleted, err := deleteMessage(ctx, sqsClient, queueURL, msg, data)
 	if !deleted {
 		utils.Error(fmt.Errorf("failed to delete csvfallback source mismatch message: %v", err))
+	}
+
+	return true, deleted
+}
+
+// refuseQueueTrustfinSMSPayloadMismatch deletes a non-marketing or non-SMS payload
+// on the TrustFin SMS lane without writing Redis claims.
+func refuseQueueTrustfinSMSPayloadMismatch(ctx context.Context, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, data sdkModels.CommApiRequestBody) (bool, bool) {
+	utils.Error(fmt.Errorf(
+		"[Client:%s CommId:%s Channel:%s Source:%s] trustfin SMS queue requires Source=marketing and Channel=SMS; refusing send",
+		data.Client, data.CommId, data.Channel, data.Source,
+	))
+	deleted, err := deleteMessage(ctx, sqsClient, queueURL, msg, data)
+	if !deleted {
+		utils.Error(fmt.Errorf("failed to delete trustfin SMS Source/Channel mismatch message: %v", err))
 	}
 
 	return true, deleted
@@ -1436,6 +1462,9 @@ func processMessage(ctx context.Context, sqsClient *sqs.SQS, queueURL string, ms
 	}
 	if QueueLaneRejectsCsvFallbackSource(queueURL, data.Source) {
 		return refuseQueueCsvFallbackSourceMismatch(ctx, sqsClient, queueURL, msg, data)
+	}
+	if QueueLaneRejectsTrustfinSMSPayload(queueURL, data.Source, data.Channel) {
+		return refuseQueueTrustfinSMSPayloadMismatch(ctx, sqsClient, queueURL, msg, data)
 	}
 	if QueueLaneRejectsApiEnginePayload(queueURL, data.Source, data.Channel) {
 		return refuseQueueApiEngineSourceMismatch(ctx, sqsClient, queueURL, msg, data)

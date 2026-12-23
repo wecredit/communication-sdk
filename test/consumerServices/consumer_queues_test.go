@@ -277,6 +277,35 @@ func TestTrustfinSMSQueueLaneAndCollisions(t *testing.T) {
 	}
 }
 
+func TestQueueLaneRejectsTrustfinSMSPayload(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
+
+	smsURL := "https://sqs.example/trustfin-sms"
+	config.Configs = models.Config{AwsTrustfinSmsQueueUrl: smsURL}
+	if services.QueueLaneRejectsTrustfinSMSPayload(smsURL, " Marketing ", "sms") {
+		t.Fatal("marketing SMS must be accepted on the Trustfin SMS queue")
+	}
+	for _, tc := range []struct{ source, channel string }{
+		{"apiengine", "SMS"},
+		{"", "SMS"},
+		{"csvfallback", "SMS"},
+		{"marketing", "WHATSAPP"},
+		{"marketing", ""},
+	} {
+		if !services.QueueLaneRejectsTrustfinSMSPayload(smsURL, tc.source, tc.channel) {
+			t.Fatalf("source=%q channel=%q must be rejected on the Trustfin SMS queue", tc.source, tc.channel)
+		}
+	}
+	if services.QueueLaneRejectsTrustfinSMSPayload("https://sqs.example/wecredit-sms", "apiengine", "WHATSAPP") {
+		t.Fatal("other queues must not use the Trustfin SMS payload rule")
+	}
+	config.Configs = models.Config{}
+	if services.QueueLaneRejectsTrustfinSMSPayload(smsURL, "apiengine", "WHATSAPP") {
+		t.Fatal("blank Trustfin SMS queue URL must not reject anything")
+	}
+}
+
 func TestValidateTrustfinSMSTrackingTargetNilPool(t *testing.T) {
 	prev := config.Configs
 	t.Cleanup(func() { config.Configs = prev })
