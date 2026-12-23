@@ -88,6 +88,8 @@ type Config struct {
 	AwsWeCreditCsvWhatsappQueueUrl string `envconfig:"AWS_WECREDIT_CSV_WHATSAPP_QUEUE_URL"`
 	// TrustFin WhatsApp marketing queue (Sinch-only; isolated Marketing DB).
 	AwsTrustfinWhatsappQueueUrl string `envconfig:"AWS_TRUSTFIN_WHATSAPP_QUEUE_URL"`
+	// TrustFin marketing SMS queue (Pinnacle-only; credentials from VendorAccountsConfig; isolated Marketing DB).
+	AwsTrustfinSmsQueueUrl string `envconfig:"AWS_TRUSTFIN_SMS_QUEUE_URL"`
 	// Deprecated for WeCredit SMS isolation — kept only as optional SNS fallback if queue URL is empty.
 	AwsWeCreditSmsTopicArn string `envconfig:"AWS_WECREDIT_SMS_TOPIC_ARN"`
 	AwsQueueUrl            string `envconfig:"AWS_QUEUE_URL"`
@@ -301,9 +303,12 @@ type Config struct {
 	// uses floor(client_total / slots) per task.
 	ProviderRPSTaskSlots string `envconfig:"PROVIDER_RPS_TASK_SLOTS" default:"2"`
 	// ProviderRPSApprovedCaps ceilings for guardrail (same key shapes as overrides).
-	// Client totals: Times/Sinch 120 SMS+WA, Pinnacle 40 SMS+WA, Vapio SMS 100.
+	// Client totals: Times/Sinch 120 SMS+WA, Pinnacle 40 SMS+WA, Vapio SMS 100,
+	// Pinnacle Trustfin SMS 165 (~10k/min). The Trustfin override (85 ≈ 5.1k/min) is
+	// AppConfig-only: a default override needs a matching task-def cap, or the
+	// startup fallback fails validation.
 	// AppConfig overrides this fallback so operational rate changes need no task-definition revision.
-	ProviderRPSApprovedCaps string `envconfig:"PROVIDER_RPS_APPROVED_CAPS" default:"sinch:wecredit:whatsapp:120,times:wecredit:whatsapp:120,sinch:wecredit:sms:120,times:wecredit:sms:120,pinnacle:wecredit:whatsapp:40,pinnacle:wecredit:sms:40,vapio:wecredit:sms:100,pinnacle:zapcash:ivr:50"`
+	ProviderRPSApprovedCaps string `envconfig:"PROVIDER_RPS_APPROVED_CAPS" default:"sinch:wecredit:whatsapp:120,times:wecredit:whatsapp:120,sinch:wecredit:sms:120,times:wecredit:sms:120,pinnacle:wecredit:whatsapp:40,pinnacle:wecredit:sms:40,vapio:wecredit:sms:100,pinnacle:zapcash:ivr:50,pinnacle:trustfin:sms:165"`
 
 	// Sinch Email API Variables
 	SinchEmailApiUrl   string `envconfig:"SINCH_EMAIL_API_URL"`

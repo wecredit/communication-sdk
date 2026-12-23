@@ -31,6 +31,12 @@ const (
 	TrustfinCommWhatsappMarketingOutputTable string = "dbo.TrustfinCommWhatsappMarketingOutput"
 )
 
+// TrustFin_Marketing SMS campaign tables (mirror WeCredit CommMarketingInput / CommDispatchTracking).
+const (
+	TrustfinCommMarketingInputTable   string = "dbo.TrustfinCommMarketingInput"
+	TrustfinCommDispatchTrackingTable string = "dbo.TrustfinCommDispatchTracking"
+)
+
 // Api-engine transactional SMS durable send-result tables (Marketing SQL Server pools).
 const (
 	ApiEngineWeCreditSMSOutputTable = "dbo.api_engine_wecredit_sms_output"

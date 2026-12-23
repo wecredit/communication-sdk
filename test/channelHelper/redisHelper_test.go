@@ -88,6 +88,20 @@ func TestGenerateRedisKeyForRequestSeparatesMarketingClientsWithSameId(t *testin
 	}
 }
 
+func TestTrustfinScopedMarketingEventIdStaysMarketingCampaign(t *testing.T) {
+	data := sdkModels.CommApiRequestBody{
+		Client:  "trustfin",
+		Channel: "SMS",
+		EventId: "marketing-trustfin_sms_42",
+	}
+	if !channelHelper.IsMarketingCampaignRequest(data) {
+		t.Fatal("scoped Trustfin EventId must keep marketing campaign dedup/policy")
+	}
+	if key := channelHelper.GenerateRedisKeyForRequest(data); key != "marketing-trustfin_sms_42_trustfin_sms" {
+		t.Fatalf("key = %q", key)
+	}
+}
+
 func TestGenerateRedisKeyForRequestKeepsNonMarketingEventId(t *testing.T) {
 	for _, eventID := range []string{"query-campaign-7", "4f9a0c1e2b"} {
 		key := channelHelper.GenerateRedisKeyForRequest(sdkModels.CommApiRequestBody{
