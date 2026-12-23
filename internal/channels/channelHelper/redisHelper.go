@@ -194,7 +194,14 @@ func ClaimApiEngineSMSProcessDay(rdb *goredis.Client, data sdkModels.CommApiRequ
 	if err != nil {
 		return err
 	}
-	if owned || campaignDedupValueMatches(rdb, key, eventID) {
+	if owned {
+		return nil
+	}
+	existing, err := rdb.Get(context.Background(), key).Result()
+	if err != nil {
+		return fmt.Errorf("read api-engine SMS process day key: %w", err)
+	}
+	if strings.TrimSpace(existing) == eventID {
 		return nil
 	}
 	return ErrApiEngineSMSAlreadySentForProcess

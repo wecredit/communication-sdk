@@ -64,6 +64,18 @@ func TestApiEngineSMSProcessDayClaimEmptyProcessAndRedisError(t *testing.T) {
 	}
 }
 
+func TestApiEngineSMSProcessDayClaimOwnerReadErrorIsRetryable(t *testing.T) {
+	client, stub := newDedupRedis(t)
+	key := "api-engine-trustfin_sms_jetfund_7014850582"
+	stub.set(key, "apiengine-sms-jetfund-1")
+	stub.failRead(key)
+
+	err := channelHelper.ClaimApiEngineSMSProcessDay(client, apiEngineSMSRow("apiengine-sms-jetfund-1", "jetfund", "7014850582"))
+	if err == nil || errors.Is(err, channelHelper.ErrApiEngineSMSAlreadySentForProcess) {
+		t.Fatalf("owner read error = %v, want a retryable claim error", err)
+	}
+}
+
 func apiEngineSMSRow(eventID, process, mobile string) sdkModels.CommApiRequestBody {
 	return sdkModels.CommApiRequestBody{
 		EventId:     eventID,
