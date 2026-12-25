@@ -62,6 +62,116 @@ func ResolveTemplateData(msg sdkModels.CommApiRequestBody, templateDetails map[s
 	return FetchTemplateData(msg, templateDetails)
 }
 
+const marketingWhatsappDispatchSource = "marketing"
+
+// ReallocateInactiveMarketingWhatsappRR picks another active WhatsApp template when
+// nurture round-robin already stamped TemplateName/AppId and category sync later
+// deactivated that name while the message was still queued.
+//
+// Named campaign TemplateName rows stay fail-closed: TrustPayloadWhatsappIdentity
+// is set only for blank-TemplateName marketing RR. Same process, client, vendor,
+// and AppId are required so the trusted Vendor+AppId pair stays valid. Replacement
+// TemplateVariables arity must match the campaign VariablesValue CSV. Lowest Id
+// wins so SQS retries stay stable. msg is updated to the replacement identity.
+func ReallocateInactiveMarketingWhatsappRR(msg *sdkModels.CommApiRequestBody, templateDetails map[string]map[string]interface{}) (map[string]interface{}, string, error) {
+	if msg == nil {
+		return nil, "", fmt.Errorf("whatsapp rr reallocation requires a message")
+	}
+
+	vendor := strings.ToUpper(strings.TrimSpace(msg.Vendor))
+	if !msg.TrustPayloadWhatsappIdentity {
+		return nil, vendor, fmt.Errorf("whatsapp rr reallocation requires nurture identity trust")
+	}
+
+	if !strings.EqualFold(strings.TrimSpace(msg.Source), marketingWhatsappDispatchSource) {
+		return nil, vendor, fmt.Errorf("whatsapp rr reallocation is marketing-only")
+	}
+
+	if strings.ToUpper(strings.TrimSpace(msg.Channel)) != "WHATSAPP" {
+		return nil, vendor, fmt.Errorf("whatsapp rr reallocation requires WHATSAPP channel")
+	}
+
+	originalName := strings.TrimSpace(msg.TemplateReference)
+	if originalName == "" {
+		return nil, vendor, fmt.Errorf("whatsapp rr reallocation requires template reference")
+	}
+
+	client := strings.ToLower(strings.TrimSpace(msg.Client))
+	process := strings.TrimSpace(msg.ProcessName)
+	wantAppID := strings.TrimSpace(msg.AppId)
+	wantVarCount := csvArity(msg.TemplateVariableValues)
+
+	var best map[string]interface{}
+	for _, key := range sortedTemplateKeys(templateDetails) {
+		val := templateDetails[key]
+		if val["IsActive"] != variables.Active {
+			continue
+		}
+
+		name, _ := val["TemplateName"].(string)
+		name = strings.TrimSpace(name)
+		if name == "" || strings.EqualFold(name, originalName) {
+			continue
+		}
+
+		rowClient, _ := val["Client"].(string)
+		rowChannel, _ := val["Channel"].(string)
+		rowVendor, _ := val["Vendor"].(string)
+		rowProcess, _ := val["Process"].(string)
+		if !strings.EqualFold(strings.TrimSpace(rowClient), client) {
+			continue
+		}
+
+		if !strings.EqualFold(strings.TrimSpace(rowChannel), "WHATSAPP") {
+			continue
+		}
+
+		if vendor != "" && !strings.EqualFold(strings.TrimSpace(rowVendor), vendor) {
+			continue
+		}
+
+		if !strings.EqualFold(strings.TrimSpace(rowProcess), process) {
+			continue
+		}
+
+		rowAppID, _ := val["AppId"].(string)
+		if wantAppID != "" && !strings.EqualFold(strings.TrimSpace(rowAppID), wantAppID) {
+			continue
+		}
+
+		rowVars, _ := val["TemplateVariables"].(string)
+		if csvArity(rowVars) != wantVarCount {
+			continue
+		}
+
+		if best == nil || templateID(val) < templateID(best) {
+			best = val
+		}
+	}
+
+	if best == nil {
+		return nil, vendor, fmt.Errorf("no active whatsapp templates for process %s client %s", process, client)
+	}
+
+	newName, _ := best["TemplateName"].(string)
+	newAppID, _ := best["AppId"].(string)
+	msg.TemplateReference = strings.TrimSpace(newName)
+	if appID := strings.TrimSpace(newAppID); appID != "" {
+		msg.AppId = appID
+	}
+
+	return best, vendor, nil
+}
+
+func csvArity(csv string) int {
+	csv = strings.TrimSpace(csv)
+	if csv == "" {
+		return 0
+	}
+	
+	return len(strings.Split(csv, ","))
+}
+
 // FetchTemplateDataByReference resolves an active template for CommMarketingInput dispatch.
 // SMS uses DltTemplateId; RCS/WhatsApp/Email use TemplateName.
 func FetchTemplateDataByReference(msg sdkModels.CommApiRequestBody, templateDetails map[string]map[string]interface{}) (map[string]interface{}, string, error) {
