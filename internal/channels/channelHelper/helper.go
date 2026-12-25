@@ -8,7 +8,6 @@ import (
 
 	"github.com/wecredit/communication-sdk/config"
 	"github.com/wecredit/communication-sdk/internal/channels/sms/templatevars"
-	"github.com/wecredit/communication-sdk/internal/database"
 	extapimodels "github.com/wecredit/communication-sdk/internal/models/extApiModels"
 	"github.com/wecredit/communication-sdk/pkg/cache"
 	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
@@ -77,10 +76,9 @@ func IsMissingWhatsappTemplateReference(err error) bool {
 //
 // Named campaign TemplateName rows stay fail-closed unless TrustPayloadWhatsappIdentity
 // is set. csvfallback is excluded by the Source==marketing check below. Vendor and
-// AppId are required and must match so the trusted identity stays valid. Replacement
-// TemplateVariables must equal the original template's names and order, and Link
-// must match so ButtonLink stays the original CTA. Lowest Id wins so SQS retries
-// stay stable. msg is updated to the replacement identity.
+// AppId are required and must match so the trusted identity stays valid. The
+// replacement row is used as-is for Link, variables, image, and CTA fields.
+// Lowest Id wins so SQS retries stay stable. msg is updated to the replacement identity.
 func ReallocateInactiveMarketingWhatsappRR(msg *sdkModels.CommApiRequestBody, templateDetails map[string]map[string]interface{}) (map[string]interface{}, string, error) {
 	if msg == nil {
 		return nil, "", fmt.Errorf("whatsapp rr reallocation requires a message")
@@ -108,10 +106,6 @@ func ReallocateInactiveMarketingWhatsappRR(msg *sdkModels.CommApiRequestBody, te
 
 	client := strings.ToLower(strings.TrimSpace(msg.Client))
 	process := strings.TrimSpace(msg.ProcessName)
-	wantVars, wantLink, err := originalWhatsappTemplateIdentity(msg, templateDetails, originalName, vendor, wantAppID)
-	if err != nil {
-		return nil, vendor, err
-	}
 
 	var best map[string]interface{}
 	for _, key := range sortedTemplateKeys(templateDetails) {
@@ -138,12 +132,6 @@ func ReallocateInactiveMarketingWhatsappRR(msg *sdkModels.CommApiRequestBody, te
 			!strings.EqualFold(strings.TrimSpace(rowAppID), wantAppID) {
 			continue
 		}
-
-		rowVars, _ := val["TemplateVariables"].(string)
-		rowLink, _ := val["Link"].(string)
-		if normalizeTemplateVariables(rowVars) != wantVars || strings.TrimSpace(rowLink) != wantLink {
-			continue
-		}
 		if best == nil || templateID(val) < templateID(best) {
 			best = val
 		}
@@ -158,66 +146,6 @@ func ReallocateInactiveMarketingWhatsappRR(msg *sdkModels.CommApiRequestBody, te
 	msg.AppId = wantAppID
 	msg.Vendor = vendor
 	return best, vendor, nil
-}
-
-func originalWhatsappTemplateIdentity(
-	msg *sdkModels.CommApiRequestBody,
-	templateDetails map[string]map[string]interface{},
-	originalName, vendor, appID string,
-) (string, string, error) {
-	client := strings.ToLower(strings.TrimSpace(msg.Client))
-	process := strings.TrimSpace(msg.ProcessName)
-	var wantVars, wantLink string
-	found := false
-	for _, key := range sortedTemplateKeys(templateDetails) {
-		val := templateDetails[key]
-		name, _ := val["TemplateName"].(string)
-		rowClient, _ := val["Client"].(string)
-		rowChannel, _ := val["Channel"].(string)
-		rowVendor, _ := val["Vendor"].(string)
-		rowProcess, _ := val["Process"].(string)
-		rowAppID, _ := val["AppId"].(string)
-		if !strings.EqualFold(strings.TrimSpace(name), originalName) ||
-			!strings.EqualFold(strings.TrimSpace(rowClient), client) ||
-			!strings.EqualFold(strings.TrimSpace(rowChannel), "WHATSAPP") ||
-			!strings.EqualFold(strings.TrimSpace(rowVendor), vendor) ||
-			!strings.EqualFold(strings.TrimSpace(rowProcess), process) ||
-			!strings.EqualFold(strings.TrimSpace(rowAppID), appID) {
-			continue
-		}
-		rowVars, _ := val["TemplateVariables"].(string)
-		rowLink, _ := val["Link"].(string)
-		rowVars = normalizeTemplateVariables(rowVars)
-		rowLink = strings.TrimSpace(rowLink)
-		if !found {
-			wantVars, wantLink, found = rowVars, rowLink, true
-			continue
-		}
-		if rowVars != wantVars || rowLink != wantLink {
-			return "", "", fmt.Errorf("ambiguous original whatsapp template identity: %s", originalName)
-		}
-	}
-	if found {
-		return wantVars, wantLink, nil
-	}
-
-	vars, link, err := database.FetchWhatsappTemplateIdentityByName(msg.Client, process, vendor, appID, originalName)
-	if err != nil {
-		return "", "", fmt.Errorf("whatsapp rr reallocation original template identity: %w", err)
-	}
-	return normalizeTemplateVariables(vars), strings.TrimSpace(link), nil
-}
-
-func normalizeTemplateVariables(csv string) string {
-	csv = strings.TrimSpace(csv)
-	if csv == "" {
-		return ""
-	}
-	parts := strings.Split(csv, ",")
-	for i, part := range parts {
-		parts[i] = strings.TrimSpace(part)
-	}
-	return strings.Join(parts, ",")
 }
 
 // FetchTemplateDataByReference resolves an active template for CommMarketingInput dispatch.
