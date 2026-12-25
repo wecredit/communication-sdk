@@ -617,6 +617,26 @@ func TestIsMissingWhatsappTemplateReferenceIgnoresAmbiguity(t *testing.T) {
 	}
 }
 
+func TestReallocateInactiveMarketingWhatsappRRFailsClosedOnAmbiguousOriginal(t *testing.T) {
+	first := waTemplateInactive(9, "w3_trustpaisa_utility_15_july_01", "app-w3", "")
+	first["Link"] = "https://a.example/day1"
+	second := waTemplateInactive(10, "w3_trustpaisa_utility_15_july_01", "app-w3", "")
+	second["Link"] = "https://a.example/day2"
+	live := waTemplate(11, "w3_trustpaisa_utility_21_03", "app-w3", "")
+	live["Link"] = "https://a.example/day1"
+	templates := map[string]map[string]interface{}{
+		"first":  first,
+		"second": second,
+		"live":   live,
+	}
+	msg := marketingRRMsg("w3_trustpaisa_utility_15_july_01", "app-w3")
+
+	_, _, err := channelHelper.ReallocateInactiveMarketingWhatsappRR(&msg, templates)
+	if err == nil || !strings.Contains(err.Error(), "ambiguous original whatsapp template identity") {
+		t.Fatalf("error = %v, want fail-closed ambiguous original", err)
+	}
+}
+
 func TestReallocateInactiveMarketingWhatsappRRRejectsCsvFallbackSource(t *testing.T) {
 	templates := map[string]map[string]interface{}{
 		"named": waTemplateInactive(9, "w3_trustpaisa_utility_15_july_01", "app-w3", ""),

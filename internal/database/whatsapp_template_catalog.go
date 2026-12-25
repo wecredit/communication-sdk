@@ -136,9 +136,10 @@ ORDER BY Id ASC`, tableName)
 	return rows, nil
 }
 
-// FetchWhatsappTemplateIdentityByName returns TemplateVariables and Link for one
-// WHATSAPP TemplateDetails row, including inactive rows. Reallocation uses this
+// FetchWhatsappTemplateIdentityByName returns TemplateVariables and Link for
+// WHATSAPP TemplateDetails rows, including inactive rows. Reallocation uses this
 // when category sync has already dropped the original name from the active cache.
+// Duplicate rows must agree on TemplateVariables and Link; otherwise it fails closed.
 func FetchWhatsappTemplateIdentityByName(client, process, vendor, appID, templateName string) (string, string, error) {
 	templateName = strings.TrimSpace(templateName)
 	if templateName == "" {
@@ -167,9 +168,7 @@ WHERE Channel = ?
   AND Process = ?
   AND Vendor = ?
   AND AppId = ?
-  AND TemplateName = ?
-ORDER BY Id DESC
-LIMIT 1`, tableName)
+  AND TemplateName = ?`, tableName)
 
 	var rows []struct {
 		TemplateVariables string `gorm:"column:TemplateVariables"`
@@ -190,7 +189,15 @@ LIMIT 1`, tableName)
 	if len(rows) == 0 {
 		return "", "", fmt.Errorf("original whatsapp template not found: %s", templateName)
 	}
-	return rows[0].TemplateVariables, rows[0].Link, nil
+
+	wantVars := strings.TrimSpace(rows[0].TemplateVariables)
+	wantLink := strings.TrimSpace(rows[0].Link)
+	for _, row := range rows[1:] {
+		if strings.TrimSpace(row.TemplateVariables) != wantVars || strings.TrimSpace(row.Link) != wantLink {
+			return "", "", fmt.Errorf("ambiguous original whatsapp template identity: %s", templateName)
+		}
+	}
+	return wantVars, wantLink, nil
 }
 
 // ResetWhatsappTemplateCatalogCacheForTest clears the in-process catalog cache.

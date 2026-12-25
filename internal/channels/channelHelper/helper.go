@@ -167,6 +167,8 @@ func originalWhatsappTemplateIdentity(
 ) (string, string, error) {
 	client := strings.ToLower(strings.TrimSpace(msg.Client))
 	process := strings.TrimSpace(msg.ProcessName)
+	var wantVars, wantLink string
+	found := false
 	for _, key := range sortedTemplateKeys(templateDetails) {
 		val := templateDetails[key]
 		name, _ := val["TemplateName"].(string)
@@ -185,7 +187,18 @@ func originalWhatsappTemplateIdentity(
 		}
 		rowVars, _ := val["TemplateVariables"].(string)
 		rowLink, _ := val["Link"].(string)
-		return normalizeTemplateVariables(rowVars), strings.TrimSpace(rowLink), nil
+		rowVars = normalizeTemplateVariables(rowVars)
+		rowLink = strings.TrimSpace(rowLink)
+		if !found {
+			wantVars, wantLink, found = rowVars, rowLink, true
+			continue
+		}
+		if rowVars != wantVars || rowLink != wantLink {
+			return "", "", fmt.Errorf("ambiguous original whatsapp template identity: %s", originalName)
+		}
+	}
+	if found {
+		return wantVars, wantLink, nil
 	}
 
 	vars, link, err := database.FetchWhatsappTemplateIdentityByName(msg.Client, process, vendor, appID, originalName)
