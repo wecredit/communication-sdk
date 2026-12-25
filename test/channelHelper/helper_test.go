@@ -1,6 +1,7 @@
 package channelHelper_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -482,16 +483,20 @@ func waTemplate(id int64, name, appID, vars string) map[string]interface{} {
 	}
 }
 
+func waTemplateInactive(id int64, name, appID, vars string) map[string]interface{} {
+	row := waTemplate(id, name, appID, vars)
+	row["IsActive"] = variables.Inactive
+	return row
+}
+
 func TestReallocateInactiveMarketingWhatsappRRPicksLowestCompatibleID(t *testing.T) {
 	templates := map[string]map[string]interface{}{
 		"later": waTemplate(20, "w3_trustpaisa_utility_21_02", "app-w3", ""),
 		"first": waTemplate(11, "w3_trustpaisa_utility_21_03", "app-w3", ""),
 		"other": waTemplate(5, "w5_trustpaisa_utility_21_01", "app-w5", ""),
-		"named": waTemplate(9, "w3_trustpaisa_utility_15_july_01", "app-w3", ""),
+		"named": waTemplateInactive(9, "w3_trustpaisa_utility_15_july_01", "app-w3", ""),
 	}
 	msg := marketingRRMsg("w3_trustpaisa_utility_15_july_01", "app-w3")
-	// Original RR name is already gone from the active cache after category sync.
-	delete(templates, "named")
 
 	data, vendor, err := channelHelper.ReallocateInactiveMarketingWhatsappRR(&msg, templates)
 	if err != nil {
@@ -503,8 +508,8 @@ func TestReallocateInactiveMarketingWhatsappRRPicksLowestCompatibleID(t *testing
 	if data["TemplateName"] != "w3_trustpaisa_utility_21_03" {
 		t.Fatalf("TemplateName = %v, want lowest compatible Id", data["TemplateName"])
 	}
-	if msg.TemplateReference != "w3_trustpaisa_utility_21_03" || msg.AppId != "app-w3" {
-		t.Fatalf("msg identity = %s/%s", msg.TemplateReference, msg.AppId)
+	if msg.TemplateReference != "w3_trustpaisa_utility_21_03" || msg.AppId != "app-w3" || msg.Vendor != "TIMES" {
+		t.Fatalf("msg identity = %s/%s/%s", msg.TemplateReference, msg.AppId, msg.Vendor)
 	}
 }
 
@@ -526,6 +531,7 @@ func TestReallocateInactiveMarketingWhatsappRRRejectsNamedCampaign(t *testing.T)
 
 func TestReallocateInactiveMarketingWhatsappRRFailsWhenAppIdCatalogEmpty(t *testing.T) {
 	templates := map[string]map[string]interface{}{
+		"named":      waTemplateInactive(9, "w3_trustpaisa_utility_15_july_01", "app-w3", ""),
 		"other-waba": waTemplate(5, "w5_trustpaisa_utility_21_01", "app-w5", ""),
 	}
 	msg := marketingRRMsg("w3_trustpaisa_utility_15_july_01", "app-w3")
@@ -536,26 +542,56 @@ func TestReallocateInactiveMarketingWhatsappRRFailsWhenAppIdCatalogEmpty(t *test
 	}
 }
 
-func TestReallocateInactiveMarketingWhatsappRRRequiresVariableArity(t *testing.T) {
+func TestReallocateInactiveMarketingWhatsappRRRequiresExactTemplateVariables(t *testing.T) {
 	templates := map[string]map[string]interface{}{
-		"mismatch": waTemplate(11, "w3_trustpaisa_utility_21_03", "app-w3", "CustomerName"),
-		"match":    waTemplate(12, "w3_trustpaisa_utility_21_05", "app-w3", "CustomerName,DueDate"),
+		"named":     waTemplateInactive(9, "w3_trustpaisa_utility_15_july_01", "app-w3", "CustomerName,DueDate"),
+		"mismatch":  waTemplate(11, "w3_trustpaisa_utility_21_03", "app-w3", "CustomerName"),
+		"reordered": waTemplate(13, "w3_trustpaisa_utility_21_04", "app-w3", "DueDate,CustomerName"),
+		"match":     waTemplate(12, "w3_trustpaisa_utility_21_05", "app-w3", "CustomerName,DueDate"),
 	}
 	msg := marketingRRMsg("w3_trustpaisa_utility_15_july_01", "app-w3")
-	msg.TemplateVariableValues = "Riya,2026-12-25"
+	// Empty positional values still use named TemplateVariables downstream.
 
 	data, _, err := channelHelper.ReallocateInactiveMarketingWhatsappRR(&msg, templates)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if data["TemplateName"] != "w3_trustpaisa_utility_21_05" {
-		t.Fatalf("TemplateName = %v, want arity match", data["TemplateName"])
+		t.Fatalf("TemplateName = %v, want exact TemplateVariables match", data["TemplateName"])
+	}
+}
+
+func TestReallocateInactiveMarketingWhatsappRRRejectsEmptyVendorOrAppId(t *testing.T) {
+	templates := map[string]map[string]interface{}{
+		"named": waTemplateInactive(9, "w3_trustpaisa_utility_15_july_01", "app-w3", ""),
+		"live":  waTemplate(11, "w3_trustpaisa_utility_21_03", "app-w3", ""),
+	}
+
+	msg := marketingRRMsg("w3_trustpaisa_utility_15_july_01", "app-w3")
+	msg.Vendor = ""
+	if _, _, err := channelHelper.ReallocateInactiveMarketingWhatsappRR(&msg, templates); err == nil {
+		t.Fatal("empty vendor must fail closed")
+	}
+
+	msg = marketingRRMsg("w3_trustpaisa_utility_15_july_01", "")
+	if _, _, err := channelHelper.ReallocateInactiveMarketingWhatsappRR(&msg, templates); err == nil {
+		t.Fatal("empty appId must fail closed")
+	}
+}
+
+func TestIsMissingWhatsappTemplateReferenceIgnoresAmbiguity(t *testing.T) {
+	if !channelHelper.IsMissingWhatsappTemplateReference(errors.New("no template found for reference: tpl")) {
+		t.Fatal("missing-reference errors should trigger reallocation")
+	}
+	if channelHelper.IsMissingWhatsappTemplateReference(errors.New("multiple active templates found for reference: tpl")) {
+		t.Fatal("ambiguity errors must stay fail-closed")
 	}
 }
 
 func TestReallocateInactiveMarketingWhatsappRRRejectsCsvFallbackSource(t *testing.T) {
 	templates := map[string]map[string]interface{}{
-		"live": waTemplate(11, "w3_trustpaisa_utility_21_03", "app-w3", ""),
+		"named": waTemplateInactive(9, "w3_trustpaisa_utility_15_july_01", "app-w3", ""),
+		"live":  waTemplate(11, "w3_trustpaisa_utility_21_03", "app-w3", ""),
 	}
 	msg := marketingRRMsg("w3_trustpaisa_utility_15_july_01", "app-w3")
 	msg.Source = "csvfallback"

@@ -77,7 +77,7 @@ func SendWpByProcess(msg sdkModels.CommApiRequestBody) (SendWhatsappResult, erro
 	}
 
 	data, matchedVendor, err := channelHelper.ResolveTemplateData(msg, templateDetails)
-	if err != nil {
+	if channelHelper.IsMissingWhatsappTemplateReference(err) {
 		originalRef := strings.TrimSpace(msg.TemplateReference)
 		if replacement, vendor, reallocErr := channelHelper.ReallocateInactiveMarketingWhatsappRR(&msg, templateDetails); reallocErr == nil {
 			utils.Info(fmt.Sprintf(
