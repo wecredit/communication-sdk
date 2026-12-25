@@ -136,20 +136,20 @@ ORDER BY Id ASC`, tableName)
 	return rows, nil
 }
 
-// FetchWhatsappTemplateVariablesByIdentity returns TemplateVariables for one
+// FetchWhatsappTemplateIdentityByName returns TemplateVariables and Link for one
 // WHATSAPP TemplateDetails row, including inactive rows. Reallocation uses this
 // when category sync has already dropped the original name from the active cache.
-func FetchWhatsappTemplateVariablesByIdentity(client, process, vendor, appID, templateName string) (string, error) {
+func FetchWhatsappTemplateIdentityByName(client, process, vendor, appID, templateName string) (string, string, error) {
 	templateName = strings.TrimSpace(templateName)
 	if templateName == "" {
-		return "", fmt.Errorf("template name is required")
+		return "", "", fmt.Errorf("template name is required")
 	}
 	db := DBtechRead
 	if db == nil {
 		db = DBtechWrite
 	}
 	if db == nil {
-		return "", fmt.Errorf("communication database is not initialized")
+		return "", "", fmt.Errorf("communication database is not initialized")
 	}
 
 	whatsappTemplateCatalogMu.Lock()
@@ -160,7 +160,7 @@ func FetchWhatsappTemplateVariablesByIdentity(client, process, vendor, appID, te
 	}
 
 	query := fmt.Sprintf(`
-SELECT TemplateVariables
+SELECT TemplateVariables, Link
 FROM %s
 WHERE Channel = ?
   AND Client = ?
@@ -173,6 +173,7 @@ LIMIT 1`, tableName)
 
 	var rows []struct {
 		TemplateVariables string `gorm:"column:TemplateVariables"`
+		Link              string `gorm:"column:Link"`
 	}
 	err := db.Raw(
 		query,
@@ -184,12 +185,12 @@ LIMIT 1`, tableName)
 		templateName,
 	).Scan(&rows).Error
 	if err != nil {
-		return "", fmt.Errorf("fetch whatsapp template variables: %w", err)
+		return "", "", fmt.Errorf("fetch whatsapp template identity: %w", err)
 	}
 	if len(rows) == 0 {
-		return "", fmt.Errorf("original whatsapp template not found: %s", templateName)
+		return "", "", fmt.Errorf("original whatsapp template not found: %s", templateName)
 	}
-	return rows[0].TemplateVariables, nil
+	return rows[0].TemplateVariables, rows[0].Link, nil
 }
 
 // ResetWhatsappTemplateCatalogCacheForTest clears the in-process catalog cache.

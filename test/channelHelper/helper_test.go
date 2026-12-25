@@ -542,6 +542,35 @@ func TestReallocateInactiveMarketingWhatsappRRFailsWhenAppIdCatalogEmpty(t *test
 	}
 }
 
+func TestReallocateInactiveMarketingWhatsappRRRequiresMatchingLink(t *testing.T) {
+	named := waTemplateInactive(9, "w3_trustpaisa_utility_15_july_01", "app-w3", "")
+	named["Link"] = "https://a.example/day1"
+	wrongLink := waTemplate(11, "w3_trustpaisa_utility_21_03", "app-w3", "")
+	wrongLink["Link"] = "https://a.example/day2"
+	match := waTemplate(12, "w3_trustpaisa_utility_21_05", "app-w3", "")
+	match["Link"] = "https://a.example/day1"
+	templates := map[string]map[string]interface{}{
+		"named":     named,
+		"wrongLink": wrongLink,
+		"match":     match,
+	}
+	msg := marketingRRMsg("w3_trustpaisa_utility_15_july_01", "app-w3")
+
+	data, _, err := channelHelper.ReallocateInactiveMarketingWhatsappRR(&msg, templates)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if data["TemplateName"] != "w3_trustpaisa_utility_21_05" {
+		t.Fatalf("TemplateName = %v, want matching Link replacement", data["TemplateName"])
+	}
+
+	delete(templates, "match")
+	msg = marketingRRMsg("w3_trustpaisa_utility_15_july_01", "app-w3")
+	if _, _, err := channelHelper.ReallocateInactiveMarketingWhatsappRR(&msg, templates); err == nil {
+		t.Fatal("different Link must fail closed")
+	}
+}
+
 func TestReallocateInactiveMarketingWhatsappRRRequiresExactTemplateVariables(t *testing.T) {
 	templates := map[string]map[string]interface{}{
 		"named":     waTemplateInactive(9, "w3_trustpaisa_utility_15_july_01", "app-w3", "CustomerName,DueDate"),
