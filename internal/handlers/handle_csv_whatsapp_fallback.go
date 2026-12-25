@@ -53,6 +53,7 @@ func jobStateResponse(state csvfallback.JobState, jobName string) gin.H {
 		"filePath":       state.FilePath,
 		"s3Key":          state.S3Key,
 		"bucket":         state.Bucket,
+		"lane":           state.Lane,
 		"status":         state.Status,
 		"runId":          state.RunID,
 		"lastLineNo":     state.LastLineNo,
@@ -103,9 +104,20 @@ func (h *CsvWhatsappFallbackHandler) CreateUpload(c *gin.Context) {
 	}, "presigned upload url created")
 }
 
+// writeJobLookupError answers a get/pause failure; a lane mismatch is a 409.
+func writeJobLookupError(c *gin.Context, err error) {
+	if errors.Is(err, csvfallback.ErrJobLaneMismatch) {
+		writeCsvFallbackError(c, http.StatusConflict, "JOB_LANE_MISMATCH", err.Error())
+		return
+	}
+	writeCsvFallbackError(c, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+}
+
 func writeStartJobError(c *gin.Context, err error) {
 	msg := err.Error()
 	switch {
+	case errors.Is(err, csvfallback.ErrJobLaneMismatch):
+		writeCsvFallbackError(c, http.StatusConflict, "JOB_LANE_MISMATCH", msg)
 	case strings.Contains(msg, "already running"):
 		writeCsvFallbackError(c, http.StatusConflict, "JOB_RUNNING", msg)
 	case strings.Contains(msg, "is DONE"):
@@ -119,7 +131,8 @@ func writeStartJobError(c *gin.Context, err error) {
 		strings.Contains(msg, "must be under"),
 		strings.Contains(msg, "must end with"),
 		strings.Contains(msg, "s3Key"),
-		strings.Contains(msg, "job name"):
+		strings.Contains(msg, "job name"),
+		strings.Contains(msg, "unsupported csv fallback lane"):
 		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", msg)
 	default:
 		writeCsvFallbackError(c, http.StatusInternalServerError, "INTERNAL_ERROR", msg)
@@ -146,6 +159,7 @@ func (h *CsvWhatsappFallbackHandler) StartJob(c *gin.Context) {
 		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST_BODY", "request body is invalid")
 		return
 	}
+	req.Lane = csvfallback.LaneWeCreditWhatsapp
 
 	state, err := csvfallback.StartJob(c.Request.Context(), req)
 	if err != nil {
@@ -210,6 +224,7 @@ func (h *CsvWhatsappFallbackHandler) startJobMultipart(c *gin.Context) {
 		DryRun:        dryRun,
 		Resume:        &resume,
 		Batch:         parseFormInt(c.PostForm("batch"), 0),
+		Lane:          csvfallback.LaneWeCreditWhatsapp,
 		ReplaceUpload: true,
 	}
 
@@ -258,9 +273,9 @@ func (h *CsvWhatsappFallbackHandler) GetJob(c *gin.Context) {
 		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
-	state, err := csvfallback.GetJob(c.Request.Context(), internalredis.RDB, jobName)
+	state, err := csvfallback.GetJob(c.Request.Context(), internalredis.RDB, jobName, csvfallback.LaneWeCreditWhatsapp)
 	if err != nil {
-		writeCsvFallbackError(c, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+		writeJobLookupError(c, err)
 		return
 	}
 	writeCsvFallbackSuccess(c, http.StatusOK, jobStateResponse(state, jobName), "csv whatsapp fallback job status")
@@ -284,9 +299,9 @@ func (h *CsvWhatsappFallbackHandler) PauseJob(c *gin.Context) {
 		writeCsvFallbackError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
-	state, err := csvfallback.PauseJob(c.Request.Context(), internalredis.RDB, jobName)
+	state, err := csvfallback.PauseJob(c.Request.Context(), internalredis.RDB, jobName, csvfallback.LaneWeCreditWhatsapp)
 	if err != nil {
-		writeCsvFallbackError(c, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+		writeJobLookupError(c, err)
 		return
 	}
 	writeCsvFallbackSuccess(c, http.StatusOK, jobStateResponse(state, jobName), "pause requested")
@@ -305,6 +320,7 @@ func (h *CsvWhatsappFallbackHandler) ResumeJob(c *gin.Context) {
 	}
 	resume := true
 	req.Resume = &resume
+	req.Lane = csvfallback.LaneWeCreditWhatsapp
 	state, err := csvfallback.StartJob(c.Request.Context(), req)
 	if err != nil {
 		writeStartJobError(c, err)

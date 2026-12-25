@@ -81,9 +81,11 @@ func SetClockForTest(fn func() time.Time) func() {
 
 func IST(timeValue time.Time) time.Time { return timeValue.In(istLocation) } // Convert the given time to IST timezone
 
-// IsRegulatedMarketingSMS checks if the given source, sourceRowID, and channel are for a regulated marketing SMS
+// IsRegulatedMarketingSMS checks if the given source, sourceRowID, and channel are for a regulated marketing SMS.
+// CSV fallback SMS is the same promotional traffic published outside Marketing, so it follows the same rule.
 func IsRegulatedMarketingSMS(source string, sourceRowID int64, channel string) bool {
-	return strings.EqualFold(strings.TrimSpace(source), "marketing") &&
+	source = strings.TrimSpace(source)
+	return (strings.EqualFold(source, "marketing") || strings.EqualFold(source, "csvfallback")) &&
 		sourceRowID != 0 && strings.EqualFold(strings.TrimSpace(channel), "SMS")
 }
 

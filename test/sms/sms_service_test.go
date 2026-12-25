@@ -77,6 +77,35 @@ func TestTerminalReplayResultPreservesTerminalAuditIdentity(t *testing.T) {
 	}
 }
 
+func TestCsvFallbackSMSBlockedAtWeCreditCutoff(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Kolkata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoreClock := smspolicy.SetClockForTest(func() time.Time {
+		return time.Date(2026, 8, 24, 20, 0, 0, 0, loc)
+	})
+	t.Cleanup(restoreClock)
+
+	result, err := sms.SendSmsByProcess(sdkModels.CommApiRequestBody{
+		Source:            "csvfallback",
+		SourceRowId:       7,
+		Client:            "wecredit",
+		Channel:           "SMS",
+		CampaignDate:      "2026-08-24",
+		TemplateReference: "1707177364212095135",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Accepted || result.TransactionID != "" || !result.AckSQS {
+		t.Fatalf("csvfallback SMS at 20:00 = accepted=%v txn=%q ack=%v, want blocked and acked", result.Accepted, result.TransactionID, result.AckSQS)
+	}
+	if result.DBData["IsSent"] == 1 {
+		t.Fatal("csvfallback SMS at 20:00 must not be recorded as sent")
+	}
+}
+
 func TestTrustfinMarketingSMSRequiresVendorAccount(t *testing.T) {
 	cases := []struct {
 		client, source string

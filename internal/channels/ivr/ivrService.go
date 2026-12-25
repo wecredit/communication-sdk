@@ -82,6 +82,17 @@ type AttemptResult struct {
 
 // SendAttempt places at most one Pinnacle call for an established stamp.
 func SendAttempt(ctx context.Context, data *sdkModels.CommApiRequestBody, inputAudit map[string]interface{}) AttemptResult {
+	return sendAttempt(ctx, data, inputAudit, false)
+}
+
+// SendAttemptWithoutCoreAudits is SendAttempt for callers that persist their own
+// audit (CSV fallback). It never writes Core IVR tables and always returns the
+// audit maps with DeferredPersist set.
+func SendAttemptWithoutCoreAudits(ctx context.Context, data *sdkModels.CommApiRequestBody, inputAudit map[string]interface{}) AttemptResult {
+	return sendAttempt(ctx, data, inputAudit, true)
+}
+
+func sendAttempt(ctx context.Context, data *sdkModels.CommApiRequestBody, inputAudit map[string]interface{}, callerOwnsAudits bool) AttemptResult {
 	if data == nil {
 		return AttemptResult{DeleteMessage: true}
 	}
@@ -92,7 +103,7 @@ func SendAttempt(ctx context.Context, data *sdkModels.CommApiRequestBody, inputA
 
 	voiceID, templateName, reject := resolveSend(*data)
 	if reject != "" {
-		return finishNotSent(*data, inputAudit, templateName, reject)
+		return finishNotSent(*data, inputAudit, templateName, reject, callerOwnsAudits)
 	}
 
 	pause := channelHelper.SendPauseDecision(data.Client, data.Channel, data.Vendor)
@@ -105,11 +116,11 @@ func SendAttempt(ctx context.Context, data *sdkModels.CommApiRequestBody, inputA
 	}
 
 	if !channelHelper.ShouldHitVendorForSend(data.Client, data.Channel, data.Vendor) {
-		return finishNotSent(*data, inputAudit, templateName, "should_hit_vendor_off")
+		return finishNotSent(*data, inputAudit, templateName, "should_hit_vendor_off", callerOwnsAudits)
 	}
 
 	if decision := channelHelper.EvaluateZapCashSendCutoff(data.Client); !decision.Allowed() {
-		return finishNotSent(*data, inputAudit, templateName, decision.Code)
+		return finishNotSent(*data, inputAudit, templateName, decision.Code, callerOwnsAudits)
 	}
 
 	if ctx.Err() != nil {
@@ -122,7 +133,7 @@ func SendAttempt(ctx context.Context, data *sdkModels.CommApiRequestBody, inputA
 
 	// Re-check after WaitFor so a 19:59 admit cannot dial past the IST hour.
 	if decision := channelHelper.EvaluateZapCashSendCutoff(data.Client); !decision.Allowed() {
-		return finishNotSent(*data, inputAudit, templateName, decision.Code)
+		return finishNotSent(*data, inputAudit, templateName, decision.Code, callerOwnsAudits)
 	}
 
 	redisKey := channelHelper.GenerateRedisKeyForRequest(*data)
@@ -136,7 +147,7 @@ func SendAttempt(ctx context.Context, data *sdkModels.CommApiRequestBody, inputA
 	case 1:
 	case 0:
 		utils.Info(fmt.Sprintf("ivr_attempt_already_marked commId=%s", data.CommId))
-		return AttemptResult{AlreadyMarked: true, DeleteMessage: !deferZapCashCoreAudits(data.Client, data.Channel)}
+		return AttemptResult{AlreadyMarked: true, DeleteMessage: !callerOwnsAudits && !deferZapCashCoreAudits(data.Client, data.Channel)}
 	default:
 		utils.Error(fmt.Errorf("ivr_attempt_stamp_failed commId=%s", data.CommId))
 		return AttemptResult{}
@@ -144,7 +155,7 @@ func SendAttempt(ctx context.Context, data *sdkModels.CommApiRequestBody, inputA
 
 	if ctx.Err() != nil {
 		recordOutcome(*data, "", markerUnknown)
-		return finalizeAudits(*data, inputAudit, templateName, false, pinnacleIvr.PrefixUnknown+" cancelled", "", "")
+		return finalizeAudits(*data, inputAudit, templateName, false, pinnacleIvr.PrefixUnknown+" cancelled", "", "", callerOwnsAudits)
 	}
 
 	result, callErr := pinnacleIvr.PostSingleCall(ctx, config.Configs.PinnacleZapcashIvrApiUrl, pinnacleIvr.CallRequest{
@@ -205,7 +216,7 @@ func SendAttempt(ctx context.Context, data *sdkModels.CommApiRequestBody, inputA
 		// ))
 	}
 
-	return finalizeAudits(*data, inputAudit, templateName, result.IsSent, result.ResponseMessage, result.TransactionID, result.CampaignID)
+	return finalizeAudits(*data, inputAudit, templateName, result.IsSent, result.ResponseMessage, result.TransactionID, result.CampaignID, callerOwnsAudits)
 }
 
 func resolveSend(data sdkModels.CommApiRequestBody) (voiceID, templateName, reject string) {
@@ -244,14 +255,14 @@ func resolveSend(data sdkModels.CommApiRequestBody) (voiceID, templateName, reje
 	return voice, strings.TrimSpace(name), ""
 }
 
-func finishNotSent(data sdkModels.CommApiRequestBody, inputAudit map[string]interface{}, templateName, category string) AttemptResult {
+func finishNotSent(data sdkModels.CommApiRequestBody, inputAudit map[string]interface{}, templateName, category string, callerOwnsAudits bool) AttemptResult {
 	redisKey := channelHelper.GenerateRedisKeyForRequest(data)
 	if _, err := stampClaimFn(config.Configs.CommIdempotentKey, redisKey, markerNotSent); err != nil {
 		utils.Error(fmt.Errorf("ivr_attempt_stamp_ambiguous commId=%s category=%s", data.CommId, category))
 	}
 
 	utils.Info(fmt.Sprintf("ivr_not_sent commId=%s category=%s", data.CommId, category))
-	return finalizeAudits(data, inputAudit, templateName, false, pinnacleIvr.PrefixNotSent+" "+category, "", "")
+	return finalizeAudits(data, inputAudit, templateName, false, pinnacleIvr.PrefixNotSent+" "+category, "", "", callerOwnsAudits)
 }
 
 func cancelBeforeStamp(data sdkModels.CommApiRequestBody) AttemptResult {
@@ -276,9 +287,9 @@ func deferZapCashCoreAudits(client, channel string) bool {
 	return persistence.AsyncEnabled(client, channel) && persistence.WriterActive(client, channel)
 }
 
-func finalizeAudits(data sdkModels.CommApiRequestBody, inputAudit map[string]interface{}, templateName string, isSent bool, responseMessage, transactionID, campaignID string) AttemptResult {
+func finalizeAudits(data sdkModels.CommApiRequestBody, inputAudit map[string]interface{}, templateName string, isSent bool, responseMessage, transactionID, campaignID string, callerOwnsAudits bool) AttemptResult {
 	input, output := buildAuditMaps(data, inputAudit, templateName, isSent, responseMessage, transactionID, campaignID)
-	if deferZapCashCoreAudits(data.Client, data.Channel) {
+	if callerOwnsAudits || deferZapCashCoreAudits(data.Client, data.Channel) {
 		// Terminal not-sent / provider rejects must still ACK SQS even when the
 		// async Core stream is paused — otherwise overnight reclaim redials.
 		// Accepted dials keep hold-ACK until enqueue succeeds (repair on sealed redelivery).

@@ -32,6 +32,7 @@ type JobState struct {
 	FilePath       string
 	S3Key          string
 	Bucket         string
+	Lane           string
 	Status         string
 	RunID          string
 	LastLineNo     int64
@@ -108,6 +109,7 @@ func LoadJobState(ctx context.Context, rdb *goredis.Client, jobName string) (Job
 	state.FilePath = vals["filePath"]
 	state.S3Key = vals["s3Key"]
 	state.Bucket = vals["bucket"]
+	state.Lane = vals["lane"]
 	state.Status = vals["status"]
 	state.RunID = vals["runId"]
 	state.UpdatedOn = vals["updatedOn"]
@@ -127,6 +129,7 @@ func saveJobFields(state JobState) map[string]interface{} {
 		"filePath":       state.FilePath,
 		"s3Key":          state.S3Key,
 		"bucket":         state.Bucket,
+		"lane":           state.Lane,
 		"status":         state.Status,
 		"runId":          state.RunID,
 		"lastLineNo":     strconv.FormatInt(state.LastLineNo, 10),

@@ -133,6 +133,18 @@ func StartConsumer(port string) {
 		csvFallback.POST("/jobs/resume", csvFallbackHandler.ResumeJob)
 	}
 
+	// Lane-aware CSV Marketing-bypass (WeCredit WA/SMS, Trustfin WA, ZapCash WA/RCS/PUSH/IVR).
+	multiCsvHandler := handlers.NewCsvFallbackHandler()
+	admin.GET("/csv-fallback/lanes", multiCsvHandler.ListLanes)
+	multiCsv := admin.Group("/csv-fallback/:lane")
+	{
+		multiCsv.POST("/uploads", multiCsvHandler.CreateUpload)
+		multiCsv.POST("/jobs", multiCsvHandler.StartJob)
+		multiCsv.GET("/jobs", multiCsvHandler.GetJob)
+		multiCsv.POST("/jobs/pause", multiCsvHandler.PauseJob)
+		multiCsv.POST("/jobs/resume", multiCsvHandler.ResumeJob)
+	}
+
 	// if err := r.Run(":" + port); err != nil {
 	if err := r.Run("0.0.0.0:" + port); err != nil {
 		log.Fatalf("Failed to start server: %v", err)

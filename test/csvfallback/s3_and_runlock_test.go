@@ -54,15 +54,64 @@ func TestValidateAllowedS3Key(t *testing.T) {
 	prev := config.Configs
 	t.Cleanup(func() { config.Configs = prev })
 	config.Configs = models.Config{CsvWhatsappFallbackS3Prefix: "csvfallback/"}
+	wa := csvfallback.MustLane(csvfallback.LaneWeCreditWhatsapp)
+	sms := csvfallback.MustLane(csvfallback.LaneWeCreditSMS)
+	zc := csvfallback.MustLane(csvfallback.LaneZapCashIVR)
 
-	if err := csvfallback.ValidateAllowedS3Key("job-a", "csvfallback/job-a/2026-12-14/x.csv"); err != nil {
+	cases := []struct {
+		name string
+		lane csvfallback.Lane
+		job  string
+		key  string
+		ok   bool
+	}{
+		{"lane folder", sms, "job-a", "csvfallback/wecredit-sms/job-a/2026-12-18/x.csv", true},
+		{"other lane folder", zc, "job-a", "csvfallback/wecredit-sms/job-a/2026-12-18/x.csv", false},
+		{"other job", sms, "job-a", "csvfallback/wecredit-sms/other/2026-12-18/x.csv", false},
+		{"wrong prefix", sms, "job-a", "other/wecredit-sms/job-a/x.csv", false},
+		{"wa lane folder", wa, "job-a", "csvfallback/wecredit-whatsapp/job-a/2026-12-18/x.csv", true},
+		{"wa legacy key", wa, "job-a", "csvfallback/job-a/2026-12-14/x.csv", true},
+		{"legacy key off wa", sms, "job-a", "csvfallback/job-a/2026-12-14/x.csv", false},
+		{"wa job named like a lane", wa, "wecredit-sms", "csvfallback/wecredit-sms/job-b/x.csv", false},
+	}
+	for _, tc := range cases {
+		err := csvfallback.ValidateAllowedS3Key(tc.lane, tc.job, tc.key)
+		if tc.ok && err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if !tc.ok && err == nil {
+			t.Fatalf("%s: expected rejection", tc.name)
+		}
+	}
+}
+
+func TestFallbackS3BucketPrefersSharedBucket(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
+
+	config.Configs = models.Config{CsvWhatsappFallbackS3Bucket: "comm-wecredit-csv-whatsapp-prod"}
+	if got := csvfallback.FallbackS3Bucket(); got != "comm-wecredit-csv-whatsapp-prod" {
+		t.Fatalf("legacy fallback got %q", got)
+	}
+	config.Configs.CsvFallbackS3Bucket = "comm-csv-fallback-prod"
+	if got := csvfallback.FallbackS3Bucket(); got != "comm-csv-fallback-prod" {
+		t.Fatalf("shared bucket got %q", got)
+	}
+}
+
+func TestCreatePresignedUploadUsesLaneFolder(t *testing.T) {
+	prev := config.Configs
+	t.Cleanup(func() { config.Configs = prev })
+	config.Configs = models.Config{
+		CsvFallbackS3Bucket:               "comm-csv-fallback-staging",
+		CsvWhatsappFallbackMaxUploadBytes: "104857600",
+	}
+	got, err := csvfallback.CreatePresignedUploadForLane(&fakeObjectStore{}, csvfallback.LaneZapCashIVR, "zc-job", time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := csvfallback.ValidateAllowedS3Key("job-a", "csvfallback/other/2026-12-14/x.csv"); err == nil {
-		t.Fatal("expected job mismatch")
-	}
-	if err := csvfallback.ValidateAllowedS3Key("job-a", "other/job-a/x.csv"); err == nil {
-		t.Fatal("expected prefix mismatch")
+	if got.Bucket != "comm-csv-fallback-staging" || !strings.HasPrefix(got.S3Key, "csvfallback/zapcash-ivr/zc-job/2026-12-18/") {
+		t.Fatalf("%+v", got)
 	}
 }
 
@@ -88,7 +137,7 @@ func TestCreatePresignedUploadOK(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Bucket != "comm-wecredit-csv-whatsapp-staging" || got.UploadURL == "" || !strings.HasPrefix(got.S3Key, "csvfallback/wa-job/") {
+	if got.Bucket != "comm-wecredit-csv-whatsapp-staging" || got.UploadURL == "" || !strings.HasPrefix(got.S3Key, "csvfallback/wecredit-whatsapp/wa-job/") {
 		t.Fatalf("%+v", got)
 	}
 	if got.MaxBytes != 104857600 {

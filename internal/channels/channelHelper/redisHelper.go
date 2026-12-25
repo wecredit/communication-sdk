@@ -3,6 +3,7 @@ package channelHelper
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -60,6 +61,18 @@ func GenerateMarketingCampaignDedupKey(data sdkModels.CommApiRequestBody) string
 		return fmt.Sprintf("%s_%s_%s", client, strings.ToLower(channel), mobile)
 	}
 
+	// ZapCash CSV rows are per loan, stage, day and slot (the nurture EventId
+	// identity); a borrower with two loans at one stage gets both.
+	if client == "zapcash" {
+		subject := strings.TrimSpace(data.ApplicationNumber)
+		if subject == "" {
+			subject = "phone:" + mobile
+		}
+		return fmt.Sprintf("zapcash_%s_%s_%.2f_%s_%s",
+			strings.ToLower(channel), subject, data.Stage,
+			strings.TrimSpace(data.CampaignDate), strings.ToLower(strings.TrimSpace(data.CollectionSlot)))
+	}
+
 	campaign := strings.ToLower(strings.TrimSpace(data.ProcessName))
 	key := fmt.Sprintf("%s_%s_%s_%s", mobile, client, campaign, channel)
 
@@ -68,6 +81,31 @@ func GenerateMarketingCampaignDedupKey(data sdkModels.CommApiRequestBody) string
 	}
 
 	return key
+}
+
+// ZapCashNurtureDuplicateMessage is the terminal reason for a ZapCash CSV row
+// that nurture already claimed for the same loan, stage, channel, date and slot.
+const ZapCashNurtureDuplicateMessage = "zapcash nurture already sent this loan, stage, channel and slot today"
+
+// ZapCashNurtureEventID is the EventId nurture-engine slot mode publishes for a
+// ZapCash collection send (GenerateZapCashEventID in pollingServices). The SDK
+// claims it as a bare CommIdempotentKey field, so a CSV row can see a same-day
+// nurture send. Keep the identity string in step with nurture.
+func ZapCashNurtureEventID(data sdkModels.CommApiRequestBody) string {
+	customer := strings.TrimSpace(data.ApplicationNumber)
+	if customer == "" {
+		customer = "phone:" + strings.TrimSpace(data.Mobile)
+	}
+	slot := strings.ToLower(strings.TrimSpace(data.CollectionSlot))
+	if slot == "" {
+		slot = "morning"
+	}
+	identity := strings.Join([]string{
+		"zapcash", customer, fmt.Sprintf("%.2f", data.Stage),
+		strings.ToUpper(strings.TrimSpace(data.Channel)), strings.TrimSpace(data.CampaignDate), slot,
+	}, "|")
+	sum := sha256.Sum256([]byte(identity))
+	return hex.EncodeToString(sum[:])
 }
 
 // GenerateWhatsappProcessDedupKey is the flagged marketing WhatsApp key
@@ -384,6 +422,9 @@ func MarkChannelAuditSideWritten(msg sdkModels.CommApiRequestBody, side string) 
 // PersistZapCashAuditIfNeeded writes missing audit destinations once per
 // Redis claim and marks each destination after its insert succeeds.
 func PersistZapCashAuditIfNeeded(msg sdkModels.CommApiRequestBody, table, side string, row map[string]interface{}) error {
+	if !database.HasChannelAuditDestination(msg.Client) {
+		return nil
+	}
 	if redis.RDB == nil {
 		return fmt.Errorf("audit repair Redis is unavailable")
 	}
