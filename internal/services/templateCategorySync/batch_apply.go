@@ -11,6 +11,7 @@ import (
 	"github.com/wecredit/communication-sdk/internal/database"
 	"github.com/wecredit/communication-sdk/sdk/utils"
 	"github.com/wecredit/communication-sdk/sdk/variables"
+	"gorm.io/gorm"
 )
 
 const (
@@ -46,12 +47,10 @@ func flushCategoryUpdates(vendor string, pending map[string]TemplateCategoryRow,
 		sample := pending[names[0]]
 		computed := ComputeCategoryUpdate(sample.Name, sample.Category, sample.Status)
 		n, err := applyNamesInBatches(vendor, names, computed, syncRunAt, pending)
-
+		total += n
 		if err != nil {
 			return total, err
 		}
-
-		total += n
 	}
 
 	return total, nil
@@ -61,10 +60,10 @@ func applyNamesInBatches(vendor string, names []string, computed ApplyCategoryUp
 	var total int
 	for _, chunk := range ChunkStrings(names, categorySyncBatchSize) {
 		n, err := applyChunkWithFailurePolicy(vendor, chunk, computed, syncRunAt, pending)
+		total += n
 		if err != nil {
 			return total, err
 		}
-		total += n
 	}
 
 	return total, nil
@@ -110,15 +109,33 @@ func applyBatchCategoryUpdate(vendor string, names []string, computed ApplyCateg
 
 	updates := CategoryUpdatesMap(computed, touchedAt)
 	changedSQL, changedArgs := CategoryChangedPredicate(computed)
-	res := database.DBtechWrite.Table(config.Configs.TemplateDetailsTable).
-		Where("Client = ? AND Channel = ? AND Vendor = ? AND TemplateName IN ?", categorySyncClient, variables.WhatsApp, vendor, names).
-		Where(changedSQL, changedArgs...).
-		Updates(updates)
-	if res.Error != nil {
-		return 0, res.Error
+	var affected int64
+	err := database.DBtechWrite.Transaction(func(tx *gorm.DB) error {
+		base := tx.Table(config.Configs.TemplateDetailsTable).
+			Where("Client = ? AND Channel = ? AND Vendor = ? AND TemplateName IN ?", categorySyncClient, variables.WhatsApp, vendor, names)
+		if strings.EqualFold(computed.ProviderCategory, "MARKETING") {
+			// Check the stored category before the regular update overwrites it.
+			transition := CategoryUpdatesMap(computed, touchedAt)
+			transition["IsActive"] = false
+			if templateHealthEnabled() {
+				transition["CategorySyncDeactivatedOn"] = time.Now().UTC().Truncate(time.Millisecond)
+			}
+			result := base.Session(&gorm.Session{}).
+				Where("IsActive = 1 AND ProviderTemplateCategory = ?", "UTILITY").
+				Updates(transition)
+			if result.Error != nil {
+				return result.Error
+			}
+			affected += result.RowsAffected
+		}
+		res := base.Where(changedSQL, changedArgs...).Updates(updates)
+		affected += res.RowsAffected
+		return res.Error
+	})
+	if err != nil {
+		return 0, err
 	}
-
-	return int(res.RowsAffected), nil
+	return int(affected), nil
 }
 
 // CategoryUpdatesMap builds the TemplateDetails UPDATE for one sync payload.

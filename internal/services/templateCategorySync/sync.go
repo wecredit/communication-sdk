@@ -1,10 +1,14 @@
 package templateCategorySync
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -13,6 +17,7 @@ import (
 	"github.com/wecredit/communication-sdk/config"
 	"github.com/wecredit/communication-sdk/internal/configurationcache"
 	"github.com/wecredit/communication-sdk/internal/database"
+	"github.com/wecredit/communication-sdk/internal/models/apiModels"
 	internalredis "github.com/wecredit/communication-sdk/internal/redis"
 	"github.com/wecredit/communication-sdk/sdk/utils"
 	"github.com/wecredit/communication-sdk/sdk/variables"
@@ -48,21 +53,38 @@ func SyncTimesAndPinnacle() error {
 		return nil
 	}
 
+	healthEnabled := templateHealthEnabled()
+	if healthEnabled {
+		lockKey, lockToken, claimed, lockErr := acquireHealthSyncLock()
+		if lockErr != nil {
+			return lockErr
+		}
+		if !claimed {
+			utils.Info("WhatsApp template health sync skipped: another SDK task owns the run lock")
+			return nil
+		}
+		defer func() {
+			if err := releaseHealthSyncLock(lockKey, lockToken); err != nil {
+				utils.Error(fmt.Errorf("WhatsApp template health sync lock release failed: %v", err))
+			}
+		}()
+	}
+	started := time.Now().UTC().Truncate(time.Millisecond)
 	var updated int
 	var runErrs []string
 
-	if n, err := syncTimes(); err != nil {
+	timesUpdated, err := syncTimes()
+	updated += timesUpdated
+	if err != nil {
 		utils.Error(fmt.Errorf("Times template category sync: %v", err))
 		runErrs = append(runErrs, err.Error())
-	} else {
-		updated += n
 	}
 
-	if n, err := syncPinnacle(); err != nil {
+	pinnacleUpdated, err := syncPinnacle()
+	updated += pinnacleUpdated
+	if err != nil {
 		utils.Error(fmt.Errorf("Pinnacle template category sync: %v", err))
 		runErrs = append(runErrs, err.Error())
-	} else {
-		updated += n
 	}
 
 	utils.Info(fmt.Sprintf("WhatsApp template category sync finished: rows_touched=%d", updated))
@@ -70,6 +92,9 @@ func SyncTimesAndPinnacle() error {
 		publishTemplateCacheInvalidation()
 	}
 
+	if healthEnabled {
+		sendTemplateHealthAlerts(started)
+	}
 	if len(runErrs) > 0 {
 		return fmt.Errorf("WhatsApp template category sync incomplete: %s", strings.Join(runErrs, "; "))
 	}
@@ -611,26 +636,8 @@ func ComputeCategoryUpdate(templateName, apiCategory, apiStatus string) ApplyCat
 }
 
 func applyCategoryUpdate(vendor, templateName, apiCategory, apiStatus string) (int, error) {
-	// Hermis updates by template_name only with no advisory/mutation lock against
-	// admin template APIs — same last-writer-wins columns here. Batch failure fallback uses time.Now().
 	computed := ComputeCategoryUpdate(templateName, apiCategory, apiStatus)
-	var touchedAt *time.Time
-	if computed.TouchCategoryOn {
-		now := time.Now()
-		touchedAt = &now
-	}
-	updates := CategoryUpdatesMap(computed, touchedAt)
-	changedSQL, changedArgs := CategoryChangedPredicate(computed)
-
-	res := database.DBtechWrite.Table(config.Configs.TemplateDetailsTable).
-		Where("Client = ? AND Channel = ? AND Vendor = ? AND TemplateName = ?", categorySyncClient, variables.WhatsApp, vendor, templateName).
-		Where(changedSQL, changedArgs...).
-		Updates(updates)
-	if res.Error != nil {
-		return 0, res.Error
-	}
-
-	return int(res.RowsAffected), nil
+	return applyBatchCategoryUpdate(vendor, []string{templateName}, computed, time.Now())
 }
 
 // deactivateMissingTemplates handles provider APIs that omit inactive or
@@ -643,21 +650,18 @@ func deactivateMissingTemplates(vendor string, local map[string]struct{}, pendin
 		return 0, nil
 	}
 
-	res := database.DBtechWrite.Table(config.Configs.TemplateDetailsTable).
+	result := database.DBtechWrite.Table(config.Configs.TemplateDetailsTable).
 		Where("Client = ? AND Channel = ? AND Vendor = ? AND TemplateName IN ?", categorySyncClient, variables.WhatsApp, vendor, names).
 		Where("(IsActive <> 0 OR NOT (Error <=> ?))", missingFromListingError).
 		Updates(map[string]interface{}{
-			"IsActive":  false,
-			"Error":     missingFromListingError,
-			"UpdatedOn": time.Now(),
-			"UpdatedBy": categorySyncUpdatedBy,
+			"IsActive": false, "Error": missingFromListingError, "UpdatedOn": time.Now(), "UpdatedBy": categorySyncUpdatedBy,
 		})
-	if res.Error != nil {
-		return 0, fmt.Errorf("deactivate missing %s templates: %w", vendor, res.Error)
+	if result.Error != nil {
+		return 0, fmt.Errorf("deactivate missing %s templates: %w", vendor, result.Error)
 	}
 
-	utils.Info(fmt.Sprintf("WhatsApp template category sync vendor=%s missing_from_listing=%d deactivated=%d", vendor, len(names), res.RowsAffected))
-	return int(res.RowsAffected), nil
+	utils.Info(fmt.Sprintf("WhatsApp template category sync vendor=%s missing_from_listing=%d deactivated=%d", vendor, len(names), result.RowsAffected))
+	return int(result.RowsAffected), nil
 }
 
 func timesTemplateListBaseURL() string {
@@ -683,4 +687,240 @@ func publishTemplateCacheInvalidation() {
 	}
 
 	utils.Info(fmt.Sprintf("template category sync: cache invalidation published version=%d", version))
+}
+
+const healthSyncLockTTL = 40 * time.Minute
+
+func templateHealthEnabled() bool {
+	return strings.EqualFold(strings.TrimSpace(config.Configs.WhatsappTemplateHealthEnabled), "true")
+}
+
+func acquireHealthSyncLock() (key, token string, claimed bool, err error) {
+	if internalredis.RDB == nil {
+		return "", "", false, fmt.Errorf("Redis is required when WhatsApp template health is enabled")
+	}
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", "", false, fmt.Errorf("create WhatsApp template sync lock token: %w", err)
+	}
+	token = hex.EncodeToString(raw[:])
+	key = strings.ToLower(strings.TrimSpace(config.Configs.Environment)) + ":whatsapp-template-health-sync"
+	claimed, err = internalredis.RDB.SetNX(context.Background(), key, token, healthSyncLockTTL).Result()
+	if err != nil {
+		return "", "", false, fmt.Errorf("claim WhatsApp template sync lock: %w", err)
+	}
+	return key, token, claimed, nil
+}
+
+func releaseHealthSyncLock(key, token string) error {
+	if internalredis.RDB == nil || key == "" || token == "" {
+		return fmt.Errorf("invalid WhatsApp template sync lock")
+	}
+	const script = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end`
+	if _, err := internalredis.RDB.Eval(context.Background(), script, []string{key}, token).Result(); err != nil {
+		return fmt.Errorf("release WhatsApp template sync lock: %w", err)
+	}
+	return nil
+}
+
+const (
+	teamsTemplateAlertTimeout  = 15 * time.Second
+	teamsTemplateAlertMaxBytes = 28 * 1024
+	teamsTemplateAlertAttempts = 3
+)
+
+type templateTeamsCard struct {
+	Schema       string                   `json:"$schema"`
+	Type         string                   `json:"type"`
+	Version      string                   `json:"version"`
+	FallbackText string                   `json:"fallbackText"`
+	MSTeams      map[string]string        `json:"msteams"`
+	Body         []map[string]interface{} `json:"body"`
+}
+
+func sendTemplateHealthAlerts(syncStarted time.Time) {
+	webhook := strings.TrimSpace(config.Configs.TeamsWeCreditWebhookUrl)
+	if webhook == "" {
+		return
+	}
+
+	var changes []apiModels.WhatsappTemplateHealthItem
+	err := database.DBtechWrite.Table(config.Configs.TemplateDetailsTable).
+		Select("Id, Process, TemplateName").
+		Where("Client = ? AND Channel = ? AND IsActive = 0 AND CategorySyncDeactivatedOn >= ?", categorySyncClient, variables.WhatsApp, syncStarted).
+		Order("Process ASC, TemplateName ASC, Id ASC").Scan(&changes).Error
+	if err != nil {
+		utils.Error(fmt.Errorf("read WhatsApp templates deactivated by category sync: %w", err))
+		return
+	}
+	if len(changes) == 0 {
+		return
+	}
+
+	if err := sendTemplateTeamsCard(webhook, buildTemplateChangeCard(changes)); err != nil {
+		utils.Error(fmt.Errorf("WhatsApp template change Teams alert failed: %v", err))
+	}
+	summary, err := currentTemplateHealthSummary()
+	if err != nil {
+		utils.Error(fmt.Errorf("WhatsApp template health Teams summary unavailable: %v", err))
+		return
+	}
+	if err := sendTemplateTeamsCard(webhook, buildTemplateSummaryCard(summary)); err != nil {
+		utils.Error(fmt.Errorf("WhatsApp template count Teams alert failed: %v", err))
+	}
+}
+
+func buildTemplateChangeCard(changes []apiModels.WhatsappTemplateHealthItem) templateTeamsCard {
+	body := []map[string]interface{}{
+		{"type": "TextBlock", "size": "Large", "weight": "Bolder", "color": "accent", "wrap": true, "text": "WhatsApp templates deactivated — WeCredit"},
+	}
+	for start := 0; start < len(changes); {
+		process := changes[start].Process
+		end := start + 1
+		for end < len(changes) && changes[end].Process == process {
+			end++
+		}
+		body = append(body, map[string]interface{}{
+			"type": "TextBlock", "text": "Process: " + process, "size": "Medium", "weight": "Bolder", "wrap": true, "spacing": "Medium",
+		})
+		visibleEnd := min(start+4, end)
+		rows := make([][]teamsTableCell, 0, visibleEnd-start)
+		for _, change := range changes[start:visibleEnd] {
+			rows = append(rows, []teamsTableCell{
+				{text: change.TemplateName},
+				{text: "UTILITY → MARKETING", color: "accent", bold: true},
+				{text: "Active → Inactive", color: "attention", bold: true},
+			})
+		}
+		body = append(body, teamsGridTable([]int{5, 3, 3}, []teamsTableCell{
+			{text: "Template"}, {text: "Category"}, {text: "Active status"},
+		}, rows))
+		if omitted := end - visibleEnd; omitted > 0 {
+			body = append(body, map[string]interface{}{"type": "TextBlock", "isSubtle": true, "wrap": true, "text": fmt.Sprintf("See the dashboard for the rest (%d).", omitted)})
+		}
+		start = end
+	}
+	return templateTeamsCard{Schema: "http://adaptivecards.io/schemas/adaptive-card.json", Type: "AdaptiveCard", Version: "1.5", FallbackText: "WeCredit WhatsApp template deactivations are available in the template health dashboard.", MSTeams: map[string]string{"width": "Full"}, Body: body}
+}
+
+func buildTemplateSummaryCard(summary []apiModels.WhatsappTemplateHealthSummary) templateTeamsCard {
+	body := []map[string]interface{}{
+		{"type": "TextBlock", "size": "Large", "weight": "Bolder", "wrap": true, "text": "WhatsApp template inventory — WeCredit"},
+	}
+	if len(summary) == 0 {
+		body = append(body, map[string]interface{}{"type": "TextBlock", "wrap": true, "text": "No WhatsApp templates are configured."})
+	} else {
+		widths := []int{4, 2, 2, 2}
+		rows := make([][]teamsTableCell, 0, len(summary))
+		for _, row := range summary {
+			rows = append(rows, []teamsTableCell{
+				{text: row.Process},
+				{text: fmt.Sprint(row.ActiveTemplates), align: "right"},
+				{text: fmt.Sprint(row.InactiveTemplates), align: "right"},
+				{text: fmt.Sprint(row.TotalTemplates), align: "right"},
+			})
+		}
+		body = append(body, teamsGridTable(widths, []teamsTableCell{
+			{text: "Process"}, {text: "Active", align: "right"}, {text: "Inactive", align: "right"}, {text: "Total", align: "right"},
+		}, rows))
+	}
+	return templateTeamsCard{Schema: "http://adaptivecards.io/schemas/adaptive-card.json", Type: "AdaptiveCard", Version: "1.5", FallbackText: "WeCredit WhatsApp template counts by process are available in the template health dashboard.", MSTeams: map[string]string{"width": "Full"}, Body: body}
+}
+
+type teamsTableCell struct {
+	text  string
+	color string
+	align string
+	bold  bool
+}
+
+func teamsGridTable(widths []int, headings []teamsTableCell, data [][]teamsTableCell) map[string]interface{} {
+	columns := make([]map[string]int, 0, len(widths))
+	for _, width := range widths {
+		columns = append(columns, map[string]int{"width": width})
+	}
+	rows := make([]map[string]interface{}, 0, len(data)+1)
+	rows = append(rows, teamsGridRow(headings, true))
+	for _, cells := range data {
+		rows = append(rows, teamsGridRow(cells, false))
+	}
+	return map[string]interface{}{
+		"type": "Table", "columns": columns, "rows": rows, "firstRowAsHeaders": true,
+		"showGridLines": true, "gridStyle": "emphasis", "verticalCellContentAlignment": "center",
+	}
+}
+
+func teamsGridRow(cells []teamsTableCell, header bool) map[string]interface{} {
+	items := make([]map[string]interface{}, 0, len(cells))
+	for _, cell := range cells {
+		block := map[string]interface{}{"type": "TextBlock", "text": cell.text, "wrap": true}
+		if header || cell.bold {
+			block["weight"] = "Bolder"
+		}
+		if cell.color != "" {
+			block["color"] = cell.color
+		}
+		if cell.align != "" {
+			block["horizontalAlignment"] = cell.align
+		}
+		item := map[string]interface{}{"type": "TableCell", "items": []map[string]interface{}{block}}
+		if header {
+			item["style"] = "emphasis"
+		}
+		items = append(items, item)
+	}
+	row := map[string]interface{}{"type": "TableRow", "cells": items}
+	if header {
+		row["style"] = "emphasis"
+	}
+	return row
+}
+
+func currentTemplateHealthSummary() ([]apiModels.WhatsappTemplateHealthSummary, error) {
+	var rows []apiModels.WhatsappTemplateHealthSummary
+	err := database.DBtechWrite.Table(config.Configs.TemplateDetailsTable).
+		Select("Client, Process, SUM(CASE WHEN IsActive = 1 THEN 1 ELSE 0 END) AS ActiveTemplates, SUM(CASE WHEN IsActive = 0 THEN 1 ELSE 0 END) AS InactiveTemplates, COUNT(*) AS TotalTemplates").
+		Where("Client = ? AND Channel = ?", categorySyncClient, "WHATSAPP").
+		Group("Client, Process").Order("Process ASC").Scan(&rows).Error
+	return rows, err
+}
+
+func sendTemplateTeamsCard(webhook string, card templateTeamsCard) error {
+	payload := map[string]interface{}{"type": "message", "attachments": []map[string]interface{}{{"contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": nil, "content": card}}}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("encode Teams card: %w", err)
+	}
+
+	if len(body) > teamsTemplateAlertMaxBytes {
+		return fmt.Errorf("Teams card exceeds %d bytes", teamsTemplateAlertMaxBytes)
+	}
+
+	client := &http.Client{Timeout: teamsTemplateAlertTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var lastErr error
+	for attempt := 1; attempt <= teamsTemplateAlertAttempts; attempt++ {
+		req, reqErr := http.NewRequest(http.MethodPost, webhook, bytes.NewReader(body))
+		if reqErr != nil {
+			return fmt.Errorf("build Teams request")
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, reqErr := client.Do(req)
+		if reqErr != nil {
+			lastErr = fmt.Errorf("Teams request failed")
+		} else {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted {
+				return nil
+			}
+			lastErr = fmt.Errorf("Teams webhook returned HTTP %d", resp.StatusCode)
+			if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusInternalServerError && resp.StatusCode != http.StatusBadGateway && resp.StatusCode != http.StatusServiceUnavailable && resp.StatusCode != http.StatusGatewayTimeout {
+				break
+			}
+		}
+
+		if attempt < teamsTemplateAlertAttempts {
+			time.Sleep(time.Duration(attempt) * time.Second)
+		}
+	}
+	return lastErr
 }

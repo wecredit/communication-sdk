@@ -511,3 +511,101 @@ func writeTemplateServiceError(c *gin.Context, err error) {
 		writeTemplateError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "an internal error occurred")
 	}
 }
+
+func (h *TemplateHandler) GetWhatsappTemplateHealthSummary(c *gin.Context) {
+	client, process, ok := h.whatsappTemplateHealthFilters(c)
+	if !ok {
+		return
+	}
+	rows, err := h.Service.GetWhatsappTemplateHealthSummary(client, process)
+	if err != nil {
+		writeTemplateServiceError(c, err)
+		return
+	}
+	writeTemplateSuccess(c, http.StatusOK, gin.H{"processes": rows}, "WhatsApp template health summary retrieved successfully", nil)
+}
+
+func (h *TemplateHandler) ListWhatsappTemplateHealthTemplates(c *gin.Context) {
+	client, process, ok := h.whatsappTemplateHealthFilters(c)
+	if !ok {
+		return
+	}
+	page, pageSize, err := parseTemplatePagination(c)
+	if err != nil {
+		writeTemplateError(c, http.StatusBadRequest, "INVALID_PAGINATION", err.Error())
+		return
+	}
+	search := strings.TrimSpace(c.Query("search"))
+	if utf8.RuneCountInString(search) > maxTemplateSearchLength {
+		writeTemplateError(c, http.StatusBadRequest, "INVALID_SEARCH", "search must be at most 100 characters")
+		return
+	}
+	status := strings.ToLower(strings.TrimSpace(c.Query("status")))
+	if status != "" && status != "active" && status != "inactive" {
+		writeTemplateError(c, http.StatusBadRequest, "INVALID_STATUS", "status must be active or inactive")
+		return
+	}
+	result, err := h.Service.ListWhatsappTemplateHealthTemplates(client, process, search, status, strings.TrimSpace(c.Query("vendor")), page, pageSize, false)
+	if err != nil {
+		writeTemplateServiceError(c, err)
+		return
+	}
+	meta := &apiModels.TemplatePaginationMeta{Page: page, PageSize: pageSize, TotalItems: result.TotalItems,
+		TotalPages:      calculateTotalPages(result.TotalItems, pageSize),
+		HasNextPage:     int64(page) < calculateTotalPages(result.TotalItems, pageSize),
+		HasPreviousPage: page > 1 && result.TotalItems > 0}
+	writeTemplateSuccess(c, http.StatusOK, result.Items, "WhatsApp templates retrieved successfully", meta)
+}
+
+func (h *TemplateHandler) ListWhatsappTemplateHealthChanges(c *gin.Context) {
+	client, process, ok := h.whatsappTemplateHealthFilters(c)
+	if !ok {
+		return
+	}
+	page, pageSize, err := parseTemplatePagination(c)
+	if err != nil {
+		writeTemplateError(c, http.StatusBadRequest, "INVALID_PAGINATION", err.Error())
+		return
+	}
+	result, err := h.Service.ListWhatsappTemplateHealthTemplates(client, process, "", "", "", page, pageSize, true)
+	if err != nil {
+		writeTemplateServiceError(c, err)
+		return
+	}
+	totalPages := calculateTotalPages(result.TotalItems, pageSize)
+	meta := &apiModels.TemplatePaginationMeta{Page: page, PageSize: pageSize, TotalItems: result.TotalItems,
+		TotalPages: totalPages, HasNextPage: int64(page) < totalPages, HasPreviousPage: page > 1 && result.TotalItems > 0}
+	writeTemplateSuccess(c, http.StatusOK, gin.H{"items": result.Items}, "WhatsApp templates deactivated by category sync retrieved successfully", meta)
+}
+
+func (h *TemplateHandler) whatsappTemplateHealthFilters(c *gin.Context) (string, string, bool) {
+	if !strings.EqualFold(strings.TrimSpace(config.Configs.WhatsappTemplateHealthEnabled), "true") {
+		writeTemplateError(c, http.StatusServiceUnavailable, "FEATURE_DISABLED", "WhatsApp template health is not enabled")
+		return "", "", false
+	}
+	client, err := middleware.ApplyClientListFilter(c, strings.TrimSpace(c.Query("client")))
+	if err != nil {
+		writeTemplateError(c, http.StatusForbidden, "FORBIDDEN", "access denied for this client")
+		return "", "", false
+	}
+	if client == "" {
+		client = "wecredit"
+	}
+	if client != "wecredit" {
+		writeTemplateError(c, http.StatusForbidden, "FORBIDDEN", "WhatsApp template health is currently available for WeCredit only")
+		return "", "", false
+	}
+	process, err := middleware.ApplyTemplateProcessFilter(c, c.Query("process"))
+	if err != nil {
+		writeTemplateError(c, http.StatusForbidden, "FORBIDDEN", "access denied for this process")
+		return "", "", false
+	}
+	if scope, ok := middleware.GetCommAdminScope(c); ok && scope.ProcessOwner {
+		client = scope.AllowedClients[0]
+	}
+	if process != "" && middleware.EnforceTemplateHealthAccess(c, client, process) != nil {
+		writeTemplateError(c, http.StatusForbidden, "FORBIDDEN", "access denied for this client or process")
+		return "", "", false
+	}
+	return client, process, true
+}

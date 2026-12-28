@@ -177,9 +177,10 @@ func BulkTemplateImportLimits() (int, int64) {
 // to three locking SELECTs per CSV row, which made a 1,400-row import slow
 // enough to hit the Gateway timeout.
 type bulkValidationIndex struct {
-	duplicates *BulkTemplateDuplicateIndex
-	active     map[string]struct{}
-	stages     map[string]struct{}
+	categorySyncDeactivatedIDs map[int]struct{}
+	duplicates                 *BulkTemplateDuplicateIndex
+	active                     map[string]struct{}
+	stages                     map[string]struct{}
 }
 
 // BulkTemplateDuplicateIndex maps exact template identities to existing rows.
@@ -235,9 +236,10 @@ func (i *BulkTemplateDuplicateIndex) Match(t apiModels.Templatedetails) (int, er
 }
 
 type bulkReactivation struct {
-	Row                      int
-	TemplateId               int
-	ProviderTemplateCategory string
+	Row                           int
+	TemplateId                    int
+	ProviderTemplateCategory      string
+	ClearCategorySyncDeactivation bool
 }
 
 type bulkTemplateScope struct {
@@ -255,9 +257,10 @@ type bulkStageMapping struct {
 
 func buildBulkValidationIndex(tx *gorm.DB, rows []BulkTemplateRow) (*bulkValidationIndex, error) {
 	index := &bulkValidationIndex{
-		duplicates: NewBulkTemplateDuplicateIndex(),
-		active:     make(map[string]struct{}),
-		stages:     make(map[string]struct{}),
+		duplicates:                 NewBulkTemplateDuplicateIndex(),
+		categorySyncDeactivatedIDs: make(map[int]struct{}),
+		active:                     make(map[string]struct{}),
+		stages:                     make(map[string]struct{}),
 	}
 
 	scopes := make(map[bulkTemplateScope]struct{}, len(rows))
@@ -291,6 +294,9 @@ func buildBulkValidationIndex(tx *gorm.DB, rows []BulkTemplateRow) (*bulkValidat
 		for _, template := range existing {
 			normalizeTemplate(&template)
 			index.duplicates.Add(template)
+			if template.CategorySyncDeactivatedOn != nil {
+				index.categorySyncDeactivatedIDs[template.Id] = struct{}{}
+			}
 		}
 	}
 
@@ -351,7 +357,12 @@ func validateBulkRows(index *bulkValidationIndex, rows []BulkTemplateRow, result
 		}
 
 		if reactivateID > 0 {
-			reactivations = append(reactivations, bulkReactivation{Row: row.Row, TemplateId: reactivateID, ProviderTemplateCategory: strings.ToUpper(strings.TrimSpace(row.Template.ProviderTemplateCategory))})
+			_, wasSyncDeactivated := index.categorySyncDeactivatedIDs[reactivateID]
+			reactivations = append(reactivations, bulkReactivation{
+				Row: row.Row, TemplateId: reactivateID,
+				ProviderTemplateCategory:      strings.ToUpper(strings.TrimSpace(row.Template.ProviderTemplateCategory)),
+				ClearCategorySyncDeactivation: wasSyncDeactivated,
+			})
 			continue
 		}
 		validated = append(validated, row)
@@ -363,15 +374,24 @@ func validateBulkRows(index *bulkValidationIndex, rows []BulkTemplateRow, result
 // reactivateBulkTemplates turns matched inactive rows back on. A non-blank CSV
 // Provider Template Category replaces the stored one; a blank one keeps it.
 func reactivateBulkTemplates(tx *gorm.DB, reactivations []bulkReactivation, actor string) error {
-	idsByCategory := make(map[string][]int)
+	type reactivationGroup struct {
+		category              string
+		clearSyncDeactivation bool
+	}
+	idsByGroup := make(map[reactivationGroup][]int)
+	healthEnabled := strings.EqualFold(strings.TrimSpace(config.Configs.WhatsappTemplateHealthEnabled), "true")
 	for _, r := range reactivations {
-		idsByCategory[r.ProviderTemplateCategory] = append(idsByCategory[r.ProviderTemplateCategory], r.TemplateId)
+		group := reactivationGroup{category: r.ProviderTemplateCategory, clearSyncDeactivation: healthEnabled || r.ClearCategorySyncDeactivation}
+		idsByGroup[group] = append(idsByGroup[group], r.TemplateId)
 	}
 	now := adminNow()
-	for category, ids := range idsByCategory {
+	for group, ids := range idsByGroup {
 		updates := map[string]interface{}{"IsActive": true, "UpdatedOn": now, "UpdatedBy": actor}
-		if category != "" {
-			updates["ProviderTemplateCategory"] = category
+		if group.clearSyncDeactivation {
+			updates["CategorySyncDeactivatedOn"] = nil
+		}
+		if group.category != "" {
+			updates["ProviderTemplateCategory"] = group.category
 		}
 		update := tx.Session(&gorm.Session{NewDB: true}).Table(config.Configs.TemplateDetailsTable).
 			Where("Id IN ? AND IsActive = ?", ids, false).
