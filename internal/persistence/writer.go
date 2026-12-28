@@ -476,8 +476,16 @@ func (r *Runtime) runLeasedWriter(stream, lane, mapper, leaseKey, token string) 
 		workersWG.Add(1)
 		go func() {
 			defer workersWG.Done()
-			for messages := range jobs {
-				r.processMessages(ctx, stream, lane, mapper, messages)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case messages, ok := <-jobs:
+					if !ok || ctx.Err() != nil {
+						return
+					}
+					r.processMessages(ctx, stream, lane, mapper, messages)
+				}
 			}
 		}()
 	}
