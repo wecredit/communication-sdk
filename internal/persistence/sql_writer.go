@@ -106,6 +106,37 @@ func writeZapCashCore(ctx context.Context, db *gorm.DB, records []Record) error 
 	}
 	rowsByTable := make(map[string][]map[string]interface{})
 	marksByTable := make(map[string][]auditMark)
+	claimFields := make([]string, 0, len(records))
+	claimFieldSet := make(map[string]struct{}, len(records))
+	for _, record := range records {
+		field := strings.TrimSpace(record.AuditKey)
+		if field == "" {
+			field = strings.TrimSpace(record.EventID)
+		}
+		if field == "" {
+			continue
+		}
+		if _, exists := claimFieldSet[field]; exists {
+			continue
+		}
+		claimFieldSet[field] = struct{}{}
+		claimFields = append(claimFields, field)
+	}
+
+	claimMarkers := make(map[string]map[string]bool, len(claimFields))
+	if len(claimFields) > 0 {
+		claims, err := commredis.GetTerminalResults(commredis.RDB, config.Configs.CommIdempotentKey, claimFields)
+		if err != nil {
+			return fmt.Errorf("check Core audit markers: %w", err)
+		}
+		for index, field := range claimFields {
+			claimMarkers[field] = map[string]bool{
+				AuditSideInput:  commredis.AuditSideWritten(claims[index], AuditSideInput),
+				AuditSideOutput: commredis.AuditSideWritten(claims[index], AuditSideOutput),
+			}
+		}
+	}
+
 	for _, record := range records {
 		if !IsZapCashCoreMapper(record.Mapper) || record.CommID == "" || record.HitAt.IsZero() {
 			return fmt.Errorf("invalid ZapCash Core persistence record")
@@ -145,17 +176,7 @@ func writeZapCashCore(ctx context.Context, db *gorm.DB, records []Record) error 
 			sides = append(sides, sideRow{table: outputTable, name: AuditSideOutput, row: output})
 		}
 
-		writtenSides := map[string]bool{}
-		if field != "" {
-			// One HGET per claim covers Input+Output; avoid N round-trips per CommId.
-			claim, err := commredis.GetTerminalResult(commredis.RDB, config.Configs.CommIdempotentKey, field)
-			if err != nil {
-				return fmt.Errorf("check Core audit markers for %s: %w", field, err)
-			}
-
-			writtenSides[AuditSideInput] = commredis.AuditSideWritten(claim, AuditSideInput)
-			writtenSides[AuditSideOutput] = commredis.AuditSideWritten(claim, AuditSideOutput)
-		}
+		writtenSides := claimMarkers[field]
 
 		for _, side := range sides {
 			if side.row == nil {
@@ -178,12 +199,18 @@ func writeZapCashCore(ctx context.Context, db *gorm.DB, records []Record) error 
 		if err := insertCoreAuditBatch(ctx, db, table, rows); err != nil {
 			return err
 		}
-		for _, mark := range marksByTable[table] {
-			if mark.field != "" {
-				if err := commredis.MarkAuditSideWritten(commredis.RDB, config.Configs.CommIdempotentKey, mark.field, mark.side); err != nil {
-					return fmt.Errorf("mark Core audit %s/%s: %w", mark.field, mark.side, err)
-				}
+		marks := marksByTable[table]
+		fields := make([]string, 0, len(marks))
+		sides := make([]string, 0, len(marks))
+		for _, mark := range marks {
+			if mark.field == "" {
+				continue
 			}
+			fields = append(fields, mark.field)
+			sides = append(sides, mark.side)
+		}
+		if err := commredis.MarkAuditSidesWrittenBatch(commredis.RDB, config.Configs.CommIdempotentKey, fields, sides); err != nil {
+			return fmt.Errorf("mark Core audit batch for table %s: %w", table, err)
 		}
 	}
 	return nil
