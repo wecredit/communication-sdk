@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/wecredit/communication-sdk/config"
-	"github.com/wecredit/communication-sdk/internal/database"
 	"github.com/wecredit/communication-sdk/sdk/utils"
 	"github.com/wecredit/communication-sdk/sdk/variables"
 	"gorm.io/gorm"
@@ -24,7 +23,7 @@ const (
 // leaf failures are joined and returned so the cron is not marked fully successful.
 
 // flushCategoryUpdates applies batched UPDATEs for all pending names for one vendor.
-func flushCategoryUpdates(vendor string, pending map[string]TemplateCategoryRow, syncRunAt time.Time) (int, error) {
+func flushCategoryUpdates(db *gorm.DB, vendor, appID string, pending map[string]TemplateCategoryRow, syncRunAt time.Time) (int, error) {
 	if len(pending) == 0 {
 		return 0, nil
 	}
@@ -46,7 +45,7 @@ func flushCategoryUpdates(vendor string, pending map[string]TemplateCategoryRow,
 
 		sample := pending[names[0]]
 		computed := ComputeCategoryUpdate(sample.Name, sample.Category, sample.Status)
-		n, err := applyNamesInBatches(vendor, names, computed, syncRunAt, pending)
+		n, err := applyNamesInBatches(db, vendor, appID, names, computed, syncRunAt, pending)
 		total += n
 		if err != nil {
 			return total, err
@@ -56,10 +55,10 @@ func flushCategoryUpdates(vendor string, pending map[string]TemplateCategoryRow,
 	return total, nil
 }
 
-func applyNamesInBatches(vendor string, names []string, computed ApplyCategoryUpdateResult, syncRunAt time.Time, pending map[string]TemplateCategoryRow) (int, error) {
+func applyNamesInBatches(db *gorm.DB, vendor, appID string, names []string, computed ApplyCategoryUpdateResult, syncRunAt time.Time, pending map[string]TemplateCategoryRow) (int, error) {
 	var total int
 	for _, chunk := range ChunkStrings(names, categorySyncBatchSize) {
-		n, err := applyChunkWithFailurePolicy(vendor, chunk, computed, syncRunAt, pending)
+		n, err := applyChunkWithFailurePolicy(db, vendor, appID, chunk, computed, syncRunAt, pending)
 		total += n
 		if err != nil {
 			return total, err
@@ -70,19 +69,19 @@ func applyNamesInBatches(vendor string, names []string, computed ApplyCategoryUp
 }
 
 // applyChunkWithFailurePolicy: retry batch once, split halves on repeat failure, per-name fallback uses time.Now().
-func applyChunkWithFailurePolicy(vendor string, names []string, computed ApplyCategoryUpdateResult, syncRunAt time.Time, pending map[string]TemplateCategoryRow) (int, error) {
+func applyChunkWithFailurePolicy(db *gorm.DB, vendor, appID string, names []string, computed ApplyCategoryUpdateResult, syncRunAt time.Time, pending map[string]TemplateCategoryRow) (int, error) {
 	if len(names) == 0 {
 		return 0, nil
 	}
 
-	n, err := applyBatchCategoryUpdate(vendor, names, computed, syncRunAt)
+	n, err := applyBatchCategoryUpdate(db, vendor, appID, names, computed, syncRunAt)
 	if err == nil {
 		return n, nil
 	}
 
 	utils.Error(fmt.Errorf("metric_name=whatsapp_template_sync_batch_failed_total vendor=%s chunk_size=%d: %v", vendor, len(names), err))
 
-	n, err = applyBatchCategoryUpdate(vendor, names, computed, syncRunAt)
+	n, err = applyBatchCategoryUpdate(db, vendor, appID, names, computed, syncRunAt)
 	if err == nil {
 		return n, nil
 	}
@@ -90,17 +89,17 @@ func applyChunkWithFailurePolicy(vendor string, names []string, computed ApplyCa
 
 	if len(names) == 1 {
 		row := pending[names[0]]
-		return applyCategoryUpdate(vendor, row.Name, row.Category, row.Status)
+		return applyCategoryUpdate(db, vendor, appID, row.Name, row.Category, row.Status)
 	}
 
 	// Still apply both halves (partial progress); surface any leaf failures to the cron.
 	mid := len(names) / 2
-	n1, err1 := applyChunkWithFailurePolicy(vendor, names[:mid], computed, syncRunAt, pending)
-	n2, err2 := applyChunkWithFailurePolicy(vendor, names[mid:], computed, syncRunAt, pending)
+	n1, err1 := applyChunkWithFailurePolicy(db, vendor, appID, names[:mid], computed, syncRunAt, pending)
+	n2, err2 := applyChunkWithFailurePolicy(db, vendor, appID, names[mid:], computed, syncRunAt, pending)
 	return n1 + n2, errors.Join(err1, err2)
 }
 
-func applyBatchCategoryUpdate(vendor string, names []string, computed ApplyCategoryUpdateResult, syncRunAt time.Time) (int, error) {
+func applyBatchCategoryUpdate(db *gorm.DB, vendor, appID string, names []string, computed ApplyCategoryUpdateResult, syncRunAt time.Time) (int, error) {
 	var touchedAt *time.Time
 	if computed.TouchCategoryOn {
 		t := syncRunAt
@@ -110,23 +109,14 @@ func applyBatchCategoryUpdate(vendor string, names []string, computed ApplyCateg
 	updates := CategoryUpdatesMap(computed, touchedAt)
 	changedSQL, changedArgs := CategoryChangedPredicate(computed)
 	var affected int64
-	err := database.DBtechWrite.Transaction(func(tx *gorm.DB) error {
-		base := tx.Table(config.Configs.TemplateDetailsTable).
-			Where("Client = ? AND Channel = ? AND Vendor = ? AND TemplateName IN ?", categorySyncClient, variables.WhatsApp, vendor, names)
+	err := db.Transaction(func(tx *gorm.DB) error {
+		base := templateAccountQuery(tx, vendor, appID, names)
 		if strings.EqualFold(computed.ProviderCategory, "MARKETING") {
-			// Check the stored category before the regular update overwrites it.
-			transition := CategoryUpdatesMap(computed, touchedAt)
-			transition["IsActive"] = false
-			if templateHealthEnabled() {
-				transition["CategorySyncDeactivatedOn"] = time.Now().UTC().Truncate(time.Millisecond)
+			n, err := deactivateMarketingTransitions(base.Session(&gorm.Session{}), computed, touchedAt)
+			if err != nil {
+				return err
 			}
-			result := base.Session(&gorm.Session{}).
-				Where("IsActive = 1 AND ProviderTemplateCategory = ?", "UTILITY").
-				Updates(transition)
-			if result.Error != nil {
-				return result.Error
-			}
-			affected += result.RowsAffected
+			affected += n
 		}
 		res := base.Where(changedSQL, changedArgs...).Updates(updates)
 		affected += res.RowsAffected
@@ -136,6 +126,25 @@ func applyBatchCategoryUpdate(vendor string, names []string, computed ApplyCateg
 		return 0, err
 	}
 	return int(affected), nil
+}
+
+func templateAccountQuery(db *gorm.DB, vendor, appID string, names []string) *gorm.DB {
+	// App IDs can be credentials. Match the provider's case-sensitive identity
+	// even when the TemplateDetails collation is case-insensitive.
+	return db.Table(config.Configs.TemplateDetailsTable).
+		Where("Client = ? AND Channel = ? AND Vendor = ? AND TemplateName IN ?", categorySyncClient, variables.WhatsApp, vendor, names).
+		Where("CAST(TRIM(AppId) AS BINARY) = CAST(? AS BINARY)", appID)
+}
+
+func deactivateMarketingTransitions(base *gorm.DB, computed ApplyCategoryUpdateResult, touchedAt *time.Time) (int64, error) {
+	transition := base.Where("IsActive = 1 AND ProviderTemplateCategory = ?", "UTILITY")
+	values := CategoryUpdatesMap(computed, touchedAt)
+	values["IsActive"] = false
+	if templateHealthEnabled() {
+		values["CategorySyncDeactivatedOn"] = time.Now().UTC().Truncate(time.Millisecond)
+	}
+	result := transition.Updates(values)
+	return result.RowsAffected, result.Error
 }
 
 // CategoryUpdatesMap builds the TemplateDetails UPDATE for one sync payload.
@@ -186,24 +195,30 @@ func CategoryChangedPredicate(computed ApplyCategoryUpdateResult) (string, []int
 	return "(" + strings.Join(conds, " OR ") + ")", args
 }
 
-func loadLocalTemplateNames(vendor string) (map[string]struct{}, error) {
-	var names []string
-	err := database.DBtechWrite.Table(config.Configs.TemplateDetailsTable).
-		Where("Client = ? AND Channel = ? AND Vendor = ? AND TemplateName IS NOT NULL AND TemplateName <> ''", categorySyncClient, variables.WhatsApp, vendor).
-		Distinct("TemplateName").
-		Pluck("TemplateName", &names).Error
+func loadLocalTemplateNames(db *gorm.DB, vendor string) (map[string]map[string]struct{}, error) {
+	var rows []struct {
+		AppID string `gorm:"column:AppId"`
+		Name  string `gorm:"column:TemplateName"`
+	}
+	err := db.Table(config.Configs.TemplateDetailsTable).
+		Select("AppId, TemplateName").
+		Where("Client = ? AND Channel = ? AND Vendor = ? AND AppId IS NOT NULL AND AppId <> '' AND TemplateName IS NOT NULL AND TemplateName <> ''", categorySyncClient, variables.WhatsApp, vendor).
+		Scan(&rows).Error
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load %s WhatsApp template accounts: %w", vendor, err)
 	}
 
-	out := make(map[string]struct{}, len(names))
-	for _, raw := range names {
-		n := strings.TrimSpace(raw)
-		if n == "" {
+	out := make(map[string]map[string]struct{})
+	for _, row := range rows {
+		appID := strings.TrimSpace(row.AppID)
+		name := strings.TrimSpace(row.Name)
+		if appID == "" || name == "" {
 			continue
 		}
-		out[n] = struct{}{}
+		if out[appID] == nil {
+			out[appID] = make(map[string]struct{})
+		}
+		out[appID][name] = struct{}{}
 	}
-
 	return out, nil
 }

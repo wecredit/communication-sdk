@@ -65,13 +65,21 @@ func ChunkStrings(names []string, size int) [][]string {
 	return out
 }
 
-// MergeTemplatesIntoPending records API templates in traversal order (last occurrence wins per name).
+// MergeTemplatesIntoPending records API templates in traversal order within one provider account.
 // Returns apiSeen (non-empty names from API) and skippedMissing (not in local set).
 func MergeTemplatesIntoPending(
-	local map[string]struct{},
-	pending map[string]TemplateCategoryRow,
+	appID string,
+	localByApp map[string]map[string]struct{},
+	pendingByApp map[string]map[string]TemplateCategoryRow,
 	rows []TemplateCategoryRow,
 ) (apiSeen, skippedMissing int) {
+	local := localByApp[appID]
+	pending := pendingByApp[appID]
+	if pending == nil {
+		// A successfully listed account may have zero templates.
+		pending = make(map[string]TemplateCategoryRow)
+		pendingByApp[appID] = pending
+	}
 	for _, row := range rows {
 		name := strings.TrimSpace(row.Name)
 		if name == "" {
@@ -115,7 +123,7 @@ func MissingTemplateNames(local map[string]struct{}, pending map[string]Template
 			names = append(names, name)
 		}
 	}
-	
+
 	sort.Strings(names)
 	return names
 }
