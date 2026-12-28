@@ -455,14 +455,33 @@ func (r *Runtime) runLeasedWriter(stream, lane, mapper, leaseKey, token string) 
 	instance := uuid.NewString()
 	var workersWG sync.WaitGroup
 	metrics.GaugeByChannel("CommWriteActiveWorkers", "Count", parts[0], parts[1], float64(workers))
+	// Keep only one extra batch buffered; a large work queue would leave PEL
+	// entries idle long enough for XAUTOCLAIM to revisit them.
+	jobs := make(chan []redislib.XMessage, 1)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		defer close(jobs)
+		consumer := writerConsumerName(lane, instance, 0)
+		r.runWriter(ctx, stream, lane, mapper, consumer, func(messages []redislib.XMessage) bool {
+			select {
+			case jobs <- messages:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		})
+	}()
 	for index := 0; index < workers; index++ {
 		workersWG.Add(1)
-		go func(workerIndex int) {
+		go func() {
 			defer workersWG.Done()
-			consumer := writerConsumerName(lane, instance, workerIndex)
-			r.runWriter(ctx, stream, lane, mapper, consumer, workerIndex == 0)
-		}(index)
+			for messages := range jobs {
+				r.processMessages(ctx, stream, lane, mapper, messages)
+			}
+		}()
 	}
+	<-readerDone
 	workersWG.Wait()
 	cancel()
 	<-renewDone
@@ -472,7 +491,9 @@ func (r *Runtime) runLeasedWriter(stream, lane, mapper, leaseKey, token string) 
 	_, _ = releaseLeaseScript.Run(releaseCtx, r.redis, []string{leaseKey}, token).Result()
 }
 
-func (r *Runtime) runWriter(ctx context.Context, stream, lane, mapper, consumer string, coordinator bool) {
+// runWriter owns the lane's only blocking stream read. It dispatches batches to
+// the configured processor workers so idle workers never pin Redis connections.
+func (r *Runtime) runWriter(ctx context.Context, stream, lane, mapper, consumer string, dispatch func([]redislib.XMessage) bool) {
 	nextClaim := time.Now()
 	nextMetric := time.Now()
 	for {
@@ -480,12 +501,12 @@ func (r *Runtime) runWriter(ctx context.Context, stream, lane, mapper, consumer 
 			return
 		}
 		now := time.Now()
-		if coordinator && !now.Before(nextMetric) {
+		if !now.Before(nextMetric) {
 			r.emitStreamMetrics(ctx, stream, lane)
 			nextMetric = now.Add(writerMetricEvery)
 		}
-		if coordinator && !now.Before(nextClaim) {
-			r.reclaimPending(ctx, stream, lane, mapper, consumer)
+		if !now.Before(nextClaim) {
+			r.reclaimPending(ctx, stream, lane, mapper, consumer, dispatch)
 			nextClaim = now.Add(writerClaimEvery)
 			continue
 		}
@@ -507,11 +528,13 @@ func (r *Runtime) runWriter(ctx context.Context, stream, lane, mapper, consumer 
 			}
 			continue
 		}
-		r.processMessages(ctx, stream, lane, mapper, messages)
+		if len(messages) > 0 && !dispatch(messages) {
+			return
+		}
 	}
 }
 
-func (r *Runtime) reclaimPending(ctx context.Context, stream, lane, mapper, consumer string) {
+func (r *Runtime) reclaimPending(ctx context.Context, stream, lane, mapper, consumer string, dispatch func([]redislib.XMessage) bool) {
 	batchSize := BatchLimit(mapper)
 	start := "0-0"
 	for {
@@ -529,7 +552,9 @@ func (r *Runtime) reclaimPending(ctx context.Context, stream, lane, mapper, cons
 		}
 		if len(messages) > 0 {
 			metrics.CountByReason("CommWriteReclaimed", lane, "pending", len(messages))
-			r.processMessages(ctx, stream, lane, mapper, messages)
+			if !dispatch(messages) {
+				return
+			}
 		}
 		if !continueAutoClaim(start, next, ctx.Err() != nil) {
 			if next == start && next != "0-0" {

@@ -547,6 +547,34 @@ func GetTerminalResult(RDB *redis.Client, commIdempotentKey, redisKey string) (r
 	return getMobileChannelRedisData(context.Background(), RDB, commIdempotentKey, redisKey)
 }
 
+// GetTerminalResults reads a batch of claim fields with one Redis round trip.
+// Missing fields return zero-value envelopes, matching GetTerminalResult.
+func GetTerminalResults(rdb *redis.Client, hash string, fields []string) ([]redisModels.MobileChannelRedisData, error) {
+	results := make([]redisModels.MobileChannelRedisData, len(fields))
+	if len(fields) == 0 {
+		return results, nil
+	}
+	if rdb == nil {
+		return nil, fmt.Errorf("redis client is nil")
+	}
+
+	values, err := rdb.HMGet(context.Background(), hash, fields...).Result()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get terminal results: %w", err)
+	}
+	for index, value := range values {
+		text, ok := value.(string)
+		if !ok || text == "" {
+			continue
+		}
+		if err := json.Unmarshal([]byte(text), &results[index]); err != nil {
+			results[index].TransactionId = text
+		}
+	}
+
+	return results, nil
+}
+
 const (
 	AuditSideInput  = "input"
 	AuditSideOutput = "output"
@@ -560,7 +588,7 @@ func AcquireAuditRepairLock(RDB *redis.Client, hash, field, side, token string, 
 	if strings.TrimSpace(token) == "" || ttl <= 0 {
 		return false, fmt.Errorf("audit repair lock token and positive ttl are required")
 	}
-	
+
 	key := auditRepairLockKey(hash, field, side)
 	return RDB.SetNX(context.Background(), key, token, ttl).Result()
 }
@@ -661,6 +689,66 @@ func MarkAuditSideWritten(RDB *redis.Client, commIdempotentKey, redisKey, side s
 
 	if err := markAuditSideWrittenScript.Run(context.Background(), RDB, []string{commIdempotentKey}, redisKey, side).Err(); err != nil {
 		return fmt.Errorf("mark audit side %s for %s: %w", side, redisKey, err)
+	}
+	return nil
+}
+
+const markAuditSidesWrittenBatchLua = `
+for i = 1, #ARGV, 2 do
+  local field = ARGV[i]
+  local side = ARGV[i + 1]
+  local value = redis.call('HGET', KEYS[1], field)
+  local data = {}
+  if value then
+    local ok, decoded = pcall(cjson.decode, value)
+    if ok and type(decoded) == 'table' then
+      data = decoded
+    elseif ok then
+      data.transactionId = tostring(decoded)
+    else
+      data.transactionId = value
+    end
+  end
+  if side == 'input' then
+    data.inputAuditWritten = true
+  elseif side == 'output' then
+    data.outputAuditWritten = true
+  else
+    return redis.error_reply('unsupported audit side ' .. side)
+  end
+  redis.call('HSET', KEYS[1], field, cjson.encode(data))
+end
+return #ARGV / 2
+`
+
+// MarkAuditSidesWrittenBatch atomically applies the audit markers for one SQL
+// table batch with a single Redis round trip. Args are field/side pairs.
+func MarkAuditSidesWrittenBatch(rdb *redis.Client, hash string, fields, sides []string) error {
+	if len(fields) != len(sides) {
+		return fmt.Errorf("audit marker fields and sides must have the same length")
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	if rdb == nil {
+		return fmt.Errorf("redis client is nil")
+	}
+	args := make([]interface{}, 0, len(fields)*2)
+	for index, field := range fields {
+		if strings.TrimSpace(field) == "" {
+			continue
+		}
+		side := strings.ToLower(strings.TrimSpace(sides[index]))
+		if side != AuditSideInput && side != AuditSideOutput {
+			return fmt.Errorf("unsupported audit side %q", sides[index])
+		}
+		args = append(args, field, side)
+	}
+	if len(args) == 0 {
+		return nil
+	}
+	if err := rdb.Eval(context.Background(), markAuditSidesWrittenBatchLua, []string{hash}, args...).Err(); err != nil {
+		return fmt.Errorf("mark audit sides written batch: %w", err)
 	}
 	return nil
 }
