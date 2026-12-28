@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/wecredit/communication-sdk/internal/database"
 	"github.com/wecredit/communication-sdk/internal/models/apiModels"
 	internalredis "github.com/wecredit/communication-sdk/internal/redis"
+	"github.com/wecredit/communication-sdk/internal/services/apiServices"
 	"github.com/wecredit/communication-sdk/sdk/utils"
 	"github.com/wecredit/communication-sdk/sdk/variables"
 )
@@ -729,6 +731,8 @@ const (
 	teamsTemplateAlertAttempts = 3
 )
 
+var errTemplateTeamsCardTooLarge = errors.New("Teams template card exceeds the payload limit")
+
 type templateTeamsCard struct {
 	Schema       string                   `json:"$schema"`
 	Type         string                   `json:"type"`
@@ -746,9 +750,9 @@ func sendTemplateHealthAlerts(syncStarted time.Time) {
 
 	var changes []apiModels.WhatsappTemplateHealthItem
 	err := database.DBtechWrite.Table(config.Configs.TemplateDetailsTable).
-		Select("Id, Process, TemplateName").
+		Select("Id, Process, COALESCE(Vendor, '') AS Vendor, TemplateName").
 		Where("Client = ? AND Channel = ? AND IsActive = 0 AND CategorySyncDeactivatedOn >= ?", categorySyncClient, variables.WhatsApp, syncStarted).
-		Order("Process ASC, TemplateName ASC, Id ASC").Scan(&changes).Error
+		Order("Process ASC, Vendor ASC, TemplateName ASC, Id ASC").Scan(&changes).Error
 	if err != nil {
 		utils.Error(fmt.Errorf("read WhatsApp templates deactivated by category sync: %w", err))
 		return
@@ -757,35 +761,50 @@ func sendTemplateHealthAlerts(syncStarted time.Time) {
 		return
 	}
 
-	if err := sendTemplateTeamsCard(webhook, buildTemplateChangeCard(changes)); err != nil {
+	var changeGroups [][]apiModels.WhatsappTemplateHealthItem
+	for start := 0; start < len(changes); {
+		process := changes[start].Process
+		vendor := changes[start].Vendor
+		end := start + 1
+		for end < len(changes) && changes[end].Process == process && changes[end].Vendor == vendor {
+			end++
+		}
+		changeGroups = append(changeGroups, changes[start:end])
+		start = end
+	}
+	if err := sendTemplateTeamsCards(webhook, changeGroups, buildTemplateChangeCard); err != nil {
 		utils.Error(fmt.Errorf("WhatsApp template change Teams alert failed: %v", err))
 	}
-	summary, err := currentTemplateHealthSummary()
+
+	templateService := apiServices.TemplateService{ReadDB: database.DBtechWrite}
+	summary, err := templateService.GetWhatsappTemplateHealthSummary(categorySyncClient, "", "")
 	if err != nil {
 		utils.Error(fmt.Errorf("WhatsApp template health Teams summary unavailable: %v", err))
 		return
 	}
-	if err := sendTemplateTeamsCard(webhook, buildTemplateSummaryCard(summary)); err != nil {
+	var inventory []templateInventoryRow
+	for _, process := range summary {
+		for _, vendor := range process.Vendors {
+			inventory = append(inventory, templateInventoryRow{process: process.Process, WhatsappTemplateHealthVendorSummary: vendor})
+		}
+	}
+	if err := sendTemplateTeamsCards(webhook, inventory, buildTemplateSummaryCard); err != nil {
 		utils.Error(fmt.Errorf("WhatsApp template count Teams alert failed: %v", err))
 	}
 }
 
-func buildTemplateChangeCard(changes []apiModels.WhatsappTemplateHealthItem) templateTeamsCard {
+func buildTemplateChangeCard(groups [][]apiModels.WhatsappTemplateHealthItem) templateTeamsCard {
 	body := []map[string]interface{}{
 		{"type": "TextBlock", "size": "Large", "weight": "Bolder", "color": "accent", "wrap": true, "text": "WhatsApp templates deactivated — WeCredit"},
 	}
-	for start := 0; start < len(changes); {
-		process := changes[start].Process
-		end := start + 1
-		for end < len(changes) && changes[end].Process == process {
-			end++
-		}
+	for _, group := range groups {
+		first := group[0]
 		body = append(body, map[string]interface{}{
-			"type": "TextBlock", "text": "Process: " + process, "size": "Medium", "weight": "Bolder", "wrap": true, "spacing": "Medium",
+			"type": "TextBlock", "text": first.Process + " · " + templateVendorLabel(first.Vendor), "size": "Medium", "weight": "Bolder", "wrap": true, "spacing": "Medium",
 		})
-		visibleEnd := min(start+4, end)
-		rows := make([][]teamsTableCell, 0, visibleEnd-start)
-		for _, change := range changes[start:visibleEnd] {
+		visible := min(4, len(group))
+		rows := make([][]teamsTableCell, 0, visible)
+		for _, change := range group[:visible] {
 			rows = append(rows, []teamsTableCell{
 				{text: change.TemplateName},
 				{text: "UTILITY → MARKETING", color: "accent", bold: true},
@@ -795,36 +814,48 @@ func buildTemplateChangeCard(changes []apiModels.WhatsappTemplateHealthItem) tem
 		body = append(body, teamsGridTable([]int{5, 3, 3}, []teamsTableCell{
 			{text: "Template"}, {text: "Category"}, {text: "Active status"},
 		}, rows))
-		if omitted := end - visibleEnd; omitted > 0 {
+		if omitted := len(group) - visible; omitted > 0 {
 			body = append(body, map[string]interface{}{"type": "TextBlock", "isSubtle": true, "wrap": true, "text": fmt.Sprintf("See the dashboard for the rest (%d).", omitted)})
 		}
-		start = end
 	}
 	return templateTeamsCard{Schema: "http://adaptivecards.io/schemas/adaptive-card.json", Type: "AdaptiveCard", Version: "1.5", FallbackText: "WeCredit WhatsApp template deactivations are available in the template health dashboard.", MSTeams: map[string]string{"width": "Full"}, Body: body}
 }
 
-func buildTemplateSummaryCard(summary []apiModels.WhatsappTemplateHealthSummary) templateTeamsCard {
+type templateInventoryRow struct {
+	process string
+	apiModels.WhatsappTemplateHealthVendorSummary
+}
+
+func buildTemplateSummaryCard(summary []templateInventoryRow) templateTeamsCard {
 	body := []map[string]interface{}{
 		{"type": "TextBlock", "size": "Large", "weight": "Bolder", "wrap": true, "text": "WhatsApp template inventory — WeCredit"},
 	}
 	if len(summary) == 0 {
 		body = append(body, map[string]interface{}{"type": "TextBlock", "wrap": true, "text": "No WhatsApp templates are configured."})
 	} else {
-		widths := []int{4, 2, 2, 2}
+		widths := []int{4, 3, 2, 2, 2}
 		rows := make([][]teamsTableCell, 0, len(summary))
 		for _, row := range summary {
 			rows = append(rows, []teamsTableCell{
-				{text: row.Process},
+				{text: row.process},
+				{text: templateVendorLabel(row.Vendor)},
 				{text: fmt.Sprint(row.ActiveTemplates), align: "right"},
 				{text: fmt.Sprint(row.InactiveTemplates), align: "right"},
 				{text: fmt.Sprint(row.TotalTemplates), align: "right"},
 			})
 		}
 		body = append(body, teamsGridTable(widths, []teamsTableCell{
-			{text: "Process"}, {text: "Active", align: "right"}, {text: "Inactive", align: "right"}, {text: "Total", align: "right"},
+			{text: "Process"}, {text: "Vendor"}, {text: "Active", align: "right"}, {text: "Inactive", align: "right"}, {text: "Total", align: "right"},
 		}, rows))
 	}
 	return templateTeamsCard{Schema: "http://adaptivecards.io/schemas/adaptive-card.json", Type: "AdaptiveCard", Version: "1.5", FallbackText: "WeCredit WhatsApp template counts by process are available in the template health dashboard.", MSTeams: map[string]string{"width": "Full"}, Body: body}
+}
+
+func templateVendorLabel(vendor string) string {
+	if strings.TrimSpace(vendor) == "" {
+		return "Unspecified"
+	}
+	return vendor
 }
 
 type teamsTableCell struct {
@@ -876,13 +907,17 @@ func teamsGridRow(cells []teamsTableCell, header bool) map[string]interface{} {
 	return row
 }
 
-func currentTemplateHealthSummary() ([]apiModels.WhatsappTemplateHealthSummary, error) {
-	var rows []apiModels.WhatsappTemplateHealthSummary
-	err := database.DBtechWrite.Table(config.Configs.TemplateDetailsTable).
-		Select("Client, Process, SUM(CASE WHEN IsActive = 1 THEN 1 ELSE 0 END) AS ActiveTemplates, SUM(CASE WHEN IsActive = 0 THEN 1 ELSE 0 END) AS InactiveTemplates, COUNT(*) AS TotalTemplates").
-		Where("Client = ? AND Channel = ?", categorySyncClient, "WHATSAPP").
-		Group("Client, Process").Order("Process ASC").Scan(&rows).Error
-	return rows, err
+func sendTemplateTeamsCards[T any](webhook string, rows []T, buildCard func([]T) templateTeamsCard) error {
+	err := sendTemplateTeamsCard(webhook, buildCard(rows))
+	// The size check runs before posting, so splitting cannot resend a posted card.
+	if err != errTemplateTeamsCardTooLarge || len(rows) < 2 {
+		return err
+	}
+	middle := len(rows) / 2
+	return errors.Join(
+		sendTemplateTeamsCards(webhook, rows[:middle], buildCard),
+		sendTemplateTeamsCards(webhook, rows[middle:], buildCard),
+	)
 }
 
 func sendTemplateTeamsCard(webhook string, card templateTeamsCard) error {
@@ -893,7 +928,7 @@ func sendTemplateTeamsCard(webhook string, card templateTeamsCard) error {
 	}
 
 	if len(body) > teamsTemplateAlertMaxBytes {
-		return fmt.Errorf("Teams card exceeds %d bytes", teamsTemplateAlertMaxBytes)
+		return errTemplateTeamsCardTooLarge
 	}
 
 	client := &http.Client{Timeout: teamsTemplateAlertTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

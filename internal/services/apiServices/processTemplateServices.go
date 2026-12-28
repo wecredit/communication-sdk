@@ -507,10 +507,14 @@ func publishTemplateInvalidation(templateVersion int64) {
 	))
 }
 
-func (s *TemplateService) GetWhatsappTemplateHealthSummary(client, process string) ([]apiModels.WhatsappTemplateHealthSummary, error) {
-	var rows []apiModels.WhatsappTemplateHealthSummary
+func (s *TemplateService) GetWhatsappTemplateHealthSummary(client, process, vendor string) ([]apiModels.WhatsappTemplateHealthSummary, error) {
+	var vendorRows []struct {
+		Client  string `gorm:"column:Client"`
+		Process string `gorm:"column:Process"`
+		apiModels.WhatsappTemplateHealthVendorSummary
+	}
 	query := s.ReadDB.Table(config.Configs.TemplateDetailsTable).
-		Select("Client, Process, SUM(CASE WHEN IsActive = 1 THEN 1 ELSE 0 END) AS ActiveTemplates, SUM(CASE WHEN IsActive = 0 THEN 1 ELSE 0 END) AS InactiveTemplates, COUNT(*) AS TotalTemplates").
+		Select("Client, Process, COALESCE(Vendor, '') AS Vendor, SUM(CASE WHEN IsActive = 1 THEN 1 ELSE 0 END) AS ActiveTemplates, SUM(CASE WHEN IsActive = 0 THEN 1 ELSE 0 END) AS InactiveTemplates, COUNT(*) AS TotalTemplates").
 		Where("Channel = ?", "WHATSAPP")
 	if client != "" {
 		query = query.Where("Client = ?", client)
@@ -518,8 +522,23 @@ func (s *TemplateService) GetWhatsappTemplateHealthSummary(client, process strin
 	if process != "" {
 		query = query.Where("Process = ?", process)
 	}
-	if err := query.Group("Client, Process").Order("Client ASC, Process ASC").Scan(&rows).Error; err != nil {
+	if vendor != "" {
+		query = query.Where("Vendor = ?", strings.ToUpper(vendor))
+	}
+	if err := query.Group("Client, Process, COALESCE(Vendor, '')").
+		Order("Client ASC, Process ASC, Vendor ASC").Scan(&vendorRows).Error; err != nil {
 		return nil, fmt.Errorf("list WhatsApp template health summary: %w", err)
+	}
+	rows := make([]apiModels.WhatsappTemplateHealthSummary, 0)
+	for _, vendorRow := range vendorRows {
+		if len(rows) == 0 || rows[len(rows)-1].Client != vendorRow.Client || rows[len(rows)-1].Process != vendorRow.Process {
+			rows = append(rows, apiModels.WhatsappTemplateHealthSummary{Client: vendorRow.Client, Process: vendorRow.Process})
+		}
+		row := &rows[len(rows)-1]
+		row.ActiveTemplates += vendorRow.ActiveTemplates
+		row.InactiveTemplates += vendorRow.InactiveTemplates
+		row.TotalTemplates += vendorRow.TotalTemplates
+		row.Vendors = append(row.Vendors, vendorRow.WhatsappTemplateHealthVendorSummary)
 	}
 	return rows, nil
 }

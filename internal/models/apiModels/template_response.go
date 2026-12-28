@@ -72,11 +72,21 @@ type TemplateListResult struct {
 }
 
 type WhatsappTemplateHealthSummary struct {
-	Client            string `gorm:"column:Client" json:"client"`
-	Process           string `gorm:"column:Process" json:"process"`
-	ActiveTemplates   int64  `gorm:"column:ActiveTemplates" json:"activeTemplates"`
-	InactiveTemplates int64  `gorm:"column:InactiveTemplates" json:"inactiveTemplates"`
-	TotalTemplates    int64  `gorm:"column:TotalTemplates" json:"totalTemplates"`
+	Client  string `json:"client"`
+	Process string `json:"process"`
+	WhatsappTemplateHealthCounts
+	Vendors []WhatsappTemplateHealthVendorSummary `json:"vendors"`
+}
+
+type WhatsappTemplateHealthVendorSummary struct {
+	Vendor string `gorm:"column:Vendor" json:"vendor"`
+	WhatsappTemplateHealthCounts
+}
+
+type WhatsappTemplateHealthCounts struct {
+	ActiveTemplates   int64 `gorm:"column:ActiveTemplates" json:"activeTemplates"`
+	InactiveTemplates int64 `gorm:"column:InactiveTemplates" json:"inactiveTemplates"`
+	TotalTemplates    int64 `gorm:"column:TotalTemplates" json:"totalTemplates"`
 }
 
 type WhatsappTemplateHealthItem struct {

@@ -83,15 +83,19 @@ func (h *TemplateHandler) GetTemplates(c *gin.Context) {
 		return
 	}
 
-	totalPages := calculateTotalPages(result.TotalItems, pageSize)
-	writeTemplateSuccess(c, http.StatusOK, result.Items, "Templates retrieved successfully", &apiModels.TemplatePaginationMeta{
+	writeTemplateSuccess(c, http.StatusOK, result.Items, "Templates retrieved successfully", templatePaginationMeta(page, pageSize, result.TotalItems))
+}
+
+func templatePaginationMeta(page, pageSize int, totalItems int64) *apiModels.TemplatePaginationMeta {
+	totalPages := calculateTotalPages(totalItems, pageSize)
+	return &apiModels.TemplatePaginationMeta{
 		Page:            page,
 		PageSize:        pageSize,
-		TotalItems:      result.TotalItems,
+		TotalItems:      totalItems,
 		TotalPages:      totalPages,
 		HasNextPage:     int64(page) < totalPages,
-		HasPreviousPage: page > 1 && result.TotalItems > 0,
-	})
+		HasPreviousPage: page > 1 && totalItems > 0,
+	}
 }
 
 func (h *TemplateHandler) ListTemplateProcesses(c *gin.Context) {
@@ -517,12 +521,19 @@ func (h *TemplateHandler) GetWhatsappTemplateHealthSummary(c *gin.Context) {
 	if !ok {
 		return
 	}
-	rows, err := h.Service.GetWhatsappTemplateHealthSummary(client, process)
+	page, pageSize, err := parseTemplatePagination(c)
+	if err != nil {
+		writeTemplateError(c, http.StatusBadRequest, "INVALID_PAGINATION", err.Error())
+		return
+	}
+	rows, err := h.Service.GetWhatsappTemplateHealthSummary(client, process, strings.TrimSpace(c.Query("vendor")))
 	if err != nil {
 		writeTemplateServiceError(c, err)
 		return
 	}
-	writeTemplateSuccess(c, http.StatusOK, gin.H{"processes": rows}, "WhatsApp template health summary retrieved successfully", nil)
+	start := min((page-1)*pageSize, len(rows))
+	end := min(page*pageSize, len(rows))
+	writeTemplateSuccess(c, http.StatusOK, gin.H{"processes": rows[start:end]}, "WhatsApp template health summary retrieved successfully", templatePaginationMeta(page, pageSize, int64(len(rows))))
 }
 
 func (h *TemplateHandler) ListWhatsappTemplateHealthTemplates(c *gin.Context) {
@@ -550,11 +561,7 @@ func (h *TemplateHandler) ListWhatsappTemplateHealthTemplates(c *gin.Context) {
 		writeTemplateServiceError(c, err)
 		return
 	}
-	meta := &apiModels.TemplatePaginationMeta{Page: page, PageSize: pageSize, TotalItems: result.TotalItems,
-		TotalPages:      calculateTotalPages(result.TotalItems, pageSize),
-		HasNextPage:     int64(page) < calculateTotalPages(result.TotalItems, pageSize),
-		HasPreviousPage: page > 1 && result.TotalItems > 0}
-	writeTemplateSuccess(c, http.StatusOK, result.Items, "WhatsApp templates retrieved successfully", meta)
+	writeTemplateSuccess(c, http.StatusOK, result.Items, "WhatsApp templates retrieved successfully", templatePaginationMeta(page, pageSize, result.TotalItems))
 }
 
 func (h *TemplateHandler) ListWhatsappTemplateHealthChanges(c *gin.Context) {
@@ -567,15 +574,12 @@ func (h *TemplateHandler) ListWhatsappTemplateHealthChanges(c *gin.Context) {
 		writeTemplateError(c, http.StatusBadRequest, "INVALID_PAGINATION", err.Error())
 		return
 	}
-	result, err := h.Service.ListWhatsappTemplateHealthTemplates(client, process, "", "", "", page, pageSize, true)
+	result, err := h.Service.ListWhatsappTemplateHealthTemplates(client, process, "", "", strings.TrimSpace(c.Query("vendor")), page, pageSize, true)
 	if err != nil {
 		writeTemplateServiceError(c, err)
 		return
 	}
-	totalPages := calculateTotalPages(result.TotalItems, pageSize)
-	meta := &apiModels.TemplatePaginationMeta{Page: page, PageSize: pageSize, TotalItems: result.TotalItems,
-		TotalPages: totalPages, HasNextPage: int64(page) < totalPages, HasPreviousPage: page > 1 && result.TotalItems > 0}
-	writeTemplateSuccess(c, http.StatusOK, gin.H{"items": result.Items}, "WhatsApp templates deactivated by category sync retrieved successfully", meta)
+	writeTemplateSuccess(c, http.StatusOK, gin.H{"items": result.Items}, "WhatsApp templates deactivated by category sync retrieved successfully", templatePaginationMeta(page, pageSize, result.TotalItems))
 }
 
 func (h *TemplateHandler) whatsappTemplateHealthFilters(c *gin.Context) (string, string, bool) {
