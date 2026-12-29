@@ -67,7 +67,9 @@ func ResolveCommAdminScope(role, username string, cfg CommScopeConfig) (CommAdmi
 // processOwnerScope parses the signed identity role used by read-only template health users.
 // The process may contain underscores and dashes; colon is reserved as a delimiter.
 func processOwnerScope(role string) (CommAdminScope, bool) {
-	if strings.EqualFold(strings.TrimSpace(role), "process_owner:wecredit") {
+	// Resolve the read-only role before the general marketing_ client prefix.
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "marketing_wecredit_process", "process_owner:wecredit":
 		return CommAdminScope{AllowedClients: []string{"wecredit"}, ProcessOwner: true}, true
 	}
 

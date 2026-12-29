@@ -695,10 +695,20 @@ func buildTemplateSummaryCard(summary []templateInventoryRow, syncStarted time.T
 		widths := []int{4, 3, 2, 2, 2}
 		rows := make([][]teamsTableCell, 0, len(summary))
 		for _, row := range summary {
+			active := teamsTableCell{text: fmt.Sprint(row.ActiveTemplates), align: "right"}
+			switch {
+			case row.ActiveTemplates == 0:
+				active.text += " · Critical"
+				active.color = "attention"
+			case row.ActiveTemplates < 5:
+				active.text += " · Low"
+				active.color = "warning"
+			}
+			active.bold = active.color != ""
 			rows = append(rows, []teamsTableCell{
-				{text: row.process},
-				{text: templateVendorLabel(row.Vendor)},
-				{text: fmt.Sprint(row.ActiveTemplates), align: "right"},
+				{text: row.process, color: active.color, bold: active.bold},
+				{text: templateVendorLabel(row.Vendor), color: active.color, bold: active.bold},
+				active,
 				{text: fmt.Sprint(row.InactiveTemplates), align: "right"},
 				{text: fmt.Sprint(row.TotalTemplates), align: "right"},
 			})
