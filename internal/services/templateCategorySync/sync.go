@@ -499,8 +499,11 @@ func ComputeCategoryUpdate(templateName, apiCategory, apiStatus string) ApplyCat
 		errMsg = fmt.Sprintf("Template changes Utility to %s category", category)
 		touch = true
 		isActive = false
-	} else if !isActive && strings.EqualFold(category, "UTILITY") {
-		errMsg = utilityNotApprovedError
+	} else if !isActive {
+		errMsg = "Template is not approved by the provider"
+		if strings.EqualFold(category, "UTILITY") {
+			errMsg = utilityNotApprovedError
+		}
 	}
 
 	return ApplyCategoryUpdateResult{
@@ -656,12 +659,12 @@ func buildTemplateChangeCard(changes []apiModels.WhatsappTemplateHealthItem) tem
 		})
 		rows := make([][]teamsTableCell, 0, end-start)
 		for _, change := range changes[start:end] {
-			reason := "UTILITY → MARKETING"
+			reason := change.Error
 			switch change.Error {
+			case "", "Template changes Utility to MARKETING category":
+				reason = "UTILITY → MARKETING"
 			case missingFromListingError:
 				reason = "Missing from provider list"
-			case utilityNotApprovedError:
-				reason = utilityNotApprovedError
 			}
 			rows = append(rows, []teamsTableCell{
 				{text: change.TemplateName},

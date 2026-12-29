@@ -69,21 +69,31 @@ func TestCanRestoreUtility(t *testing.T) {
 	}
 }
 
-func TestUnapprovedUtilityUpdatesSyncDeactivationMarker(t *testing.T) {
+func TestUnapprovedTemplatesUpdateSyncDeactivationMarker(t *testing.T) {
 	previous := config.Configs.WhatsappTemplateHealthEnabled
 	t.Cleanup(func() { config.Configs.WhatsappTemplateHealthEnabled = previous })
 	config.Configs.WhatsappTemplateHealthEnabled = "true"
-	computed := templateCategorySync.ComputeCategoryUpdate("foo_utility_v1", "UTILITY", "PAUSED")
-	updates := templateCategorySync.CategoryUpdatesMap(computed, nil)
-	marker, ok := updates["CategorySyncDeactivatedOn"].(clause.Expr)
-	if !ok || marker.SQL != "CASE WHEN IsActive = 1 THEN ? ELSE CategorySyncDeactivatedOn END" || len(marker.Vars) != 1 {
-		t.Fatalf("expected marker to be set only when the sync turns an active template off: %#v", marker)
-	}
-	if updates["IsActive"] != false || updates["Error"] != "Utility template is not approved" {
-		t.Fatalf("expected a deactivation with its provider reason: %#v", updates)
+	for _, tc := range []struct {
+		category string
+		reason   string
+	}{
+		{category: "UTILITY", reason: "Utility template is not approved"},
+		{category: "MARKETING", reason: "Template is not approved by the provider"},
+		{category: "AUTHENTICATION", reason: "Template is not approved by the provider"},
+	} {
+		computed := templateCategorySync.ComputeCategoryUpdate("template_v1", tc.category, "PAUSED")
+		updates := templateCategorySync.CategoryUpdatesMap(computed, nil)
+		marker, ok := updates["CategorySyncDeactivatedOn"].(clause.Expr)
+		if !ok || marker.SQL != "CASE WHEN IsActive = 1 THEN ? ELSE CategorySyncDeactivatedOn END" || len(marker.Vars) != 1 {
+			t.Errorf("%s: expected a marker only when the sync turns an active template off: %#v", tc.category, marker)
+		}
+		if updates["IsActive"] != false || updates["Error"] != tc.reason {
+			t.Errorf("%s: expected deactivation with its provider reason: %#v", tc.category, updates)
+		}
 	}
 
 	config.Configs.WhatsappTemplateHealthEnabled = "false"
+	computed := templateCategorySync.ComputeCategoryUpdate("template_v1", "MARKETING", "PAUSED")
 	if _, ok := templateCategorySync.CategoryUpdatesMap(computed, nil)["CategorySyncDeactivatedOn"]; ok {
 		t.Fatal("expected no marker with template health disabled")
 	}

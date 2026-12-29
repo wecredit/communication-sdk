@@ -119,8 +119,7 @@ func applyBatchCategoryUpdate(db *gorm.DB, vendor, appID string, names []string,
 			affected += n
 		}
 		if templateHealthEnabled() && computed.CanRestoreUtility() {
-			// Use the marker rather than the stored category so a template can recover
-			// after reporting UTILITY with a non-approved status on an earlier run.
+			// The marker identifies templates the sync turned off, regardless of their previous category.
 			recovery := CategoryUpdatesMap(computed, touchedAt)
 			recovery["IsActive"] = true
 			recovery["CategorySyncDeactivatedOn"] = nil
@@ -181,7 +180,7 @@ func CategoryUpdatesMap(computed ApplyCategoryUpdateResult, categoryUpdatedOn *t
 
 	if !computed.IsActive {
 		updates["IsActive"] = false
-		if templateHealthEnabled() && strings.EqualFold(computed.ProviderCategory, "UTILITY") {
+		if templateHealthEnabled() {
 			markSyncDeactivation(updates)
 		}
 	}
