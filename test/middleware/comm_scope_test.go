@@ -110,7 +110,7 @@ func TestApplyClientListFilter(t *testing.T) {
 }
 
 func TestWeCreditProcessOwnerCanReadAllWeCreditProcesses(t *testing.T) {
-	scope, err := middleware.ResolveCommAdminScope("process_owner:wecredit", "", middleware.NewCommScopeConfig("", ""))
+	scope, err := middleware.ResolveCommAdminScope("marketing_wecredit_process", "", middleware.NewCommScopeConfig("", ""))
 	if err != nil || !scope.ProcessOwner || scope.Unrestricted {
 		t.Fatalf("expected restricted process-owner scope, got %+v, %v", scope, err)
 	}
