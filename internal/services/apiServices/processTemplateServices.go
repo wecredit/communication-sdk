@@ -306,7 +306,11 @@ func (s *TemplateService) UpdateTemplateById(id int, updates apiModels.TemplateU
 			if result.RowsAffected != 1 {
 				return ErrTemplateStale
 			}
-			if !wasActive && saved.IsActive && (current.CategorySyncDeactivatedOn != nil || strings.EqualFold(strings.TrimSpace(config.Configs.WhatsappTemplateHealthEnabled), "true")) {
+			providerIdentityChanged := current.Client != saved.Client || current.Channel != saved.Channel ||
+				current.Vendor != saved.Vendor || current.AppId != saved.AppId || current.TemplateName != saved.TemplateName
+			// An explicit admin status or a different provider identity supersedes the cron's deactivation.
+			clearSyncDeactivation := current.CategorySyncDeactivatedOn != nil && (updates.IsActive != nil || providerIdentityChanged)
+			if clearSyncDeactivation || (!wasActive && saved.IsActive && strings.EqualFold(strings.TrimSpace(config.Configs.WhatsappTemplateHealthEnabled), "true")) {
 				if err := tx.Session(&gorm.Session{NewDB: true}).Table(config.Configs.TemplateDetailsTable).
 					Where("Id = ?", id).Update("CategorySyncDeactivatedOn", nil).Error; err != nil {
 					return fmt.Errorf("update template %d clear category sync deactivation: %w", id, err)
@@ -366,27 +370,19 @@ func (s *TemplateService) SetTemplatesActive(ids []int, active bool, actorUserna
 			}
 
 			now := adminNow()
-			changed := false
+			activeStateChanged := false
+			healthEnabled := strings.EqualFold(strings.TrimSpace(config.Configs.WhatsappTemplateHealthEnabled), "true")
 			for _, row := range rows {
-				if row.IsActive != active {
-					changed = true
-				}
-			}
-
-			if !changed {
-				return nil
-			}
-
-			for _, row := range rows {
-				if row.IsActive == active {
+				if row.IsActive == active && row.CategorySyncDeactivatedOn == nil {
 					continue
 				}
+				activeStateChanged = activeStateChanged || row.IsActive != active
 				update := tx.Session(&gorm.Session{NewDB: true}).Table(config.Configs.TemplateDetailsTable).Where("Id = ?", row.Id)
 				if !unrestricted {
 					update = update.Where("Client IN ?", allowedClients)
 				}
 				values := map[string]interface{}{"IsActive": active, "UpdatedOn": now, "UpdatedBy": actorUsername}
-				if active && (row.CategorySyncDeactivatedOn != nil || strings.EqualFold(strings.TrimSpace(config.Configs.WhatsappTemplateHealthEnabled), "true")) {
+				if row.CategorySyncDeactivatedOn != nil || (active && healthEnabled) {
 					values["CategorySyncDeactivatedOn"] = nil
 				}
 				result := update.Updates(values)
@@ -395,6 +391,9 @@ func (s *TemplateService) SetTemplatesActive(ids []int, active bool, actorUserna
 				}
 			}
 
+			if !activeStateChanged {
+				return nil
+			}
 			invalidationVersion, err = configurationcache.IncrementTemplateVersion(tx, config.Configs.ConfigurationVersionTable)
 			return err
 		})
