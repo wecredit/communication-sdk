@@ -44,19 +44,52 @@ func TestChunkStrings(t *testing.T) {
 }
 
 func TestMergeTemplatesIntoPendingLastWins(t *testing.T) {
-	local := map[string]struct{}{"foo_utility_v1": {}}
-	pending := make(map[string]templateCategorySync.TemplateCategoryRow)
+	local := map[string]map[string]struct{}{"app-one": {"foo_utility_v1": {}}}
+	pending := make(map[string]map[string]templateCategorySync.TemplateCategoryRow)
 	rows := []templateCategorySync.TemplateCategoryRow{
 		{Name: "foo_utility_v1", Category: "UTILITY", Status: "APPROVED"},
 		{Name: "foo_utility_v1", Category: "MARKETING", Status: "APPROVED"},
 	}
-	seen, skipped := templateCategorySync.MergeTemplatesIntoPending(local, pending, rows)
+	seen, skipped := templateCategorySync.MergeTemplatesIntoPending("app-one", local, pending, rows)
 	if seen != 2 || skipped != 0 {
 		t.Fatalf("seen=%d skipped=%d", seen, skipped)
 	}
-	got := templateCategorySync.ResolvePendingUpdate(pending, "foo_utility_v1")
+	got := templateCategorySync.ResolvePendingUpdate(pending["app-one"], "foo_utility_v1")
 	if got.ProviderCategory != "MARKETING" || !got.TouchCategoryOn {
 		t.Fatalf("last wins = %+v", got)
+	}
+}
+
+func TestMergeTemplatesKeepsProviderAccountsSeparate(t *testing.T) {
+	const shared = "payment_reminder"
+	local := map[string]map[string]struct{}{
+		"app-one":      {shared: {}, "only-in-first-account": {}},
+		"app-two":      {shared: {}},
+		"app-unlisted": {shared: {}},
+	}
+	pending := make(map[string]map[string]templateCategorySync.TemplateCategoryRow)
+	templateCategorySync.MergeTemplatesIntoPending("app-one", local, pending, []templateCategorySync.TemplateCategoryRow{
+		{Name: shared, Category: "MARKETING", Status: "APPROVED"},
+	})
+	_, skipped := templateCategorySync.MergeTemplatesIntoPending("app-two", local, pending, []templateCategorySync.TemplateCategoryRow{
+		{Name: shared, Category: "UTILITY", Status: "APPROVED"},
+		{Name: "only-in-first-account", Category: "UTILITY", Status: "APPROVED"},
+	})
+	if skipped != 1 {
+		t.Fatalf("skipped=%d, want one template from a different account", skipped)
+	}
+	if got := pending["app-one"][shared].Category; got != "MARKETING" {
+		t.Fatalf("app-one category=%q, want MARKETING", got)
+	}
+	if got := pending["app-two"][shared].Category; got != "UTILITY" {
+		t.Fatalf("app-two category=%q, want UTILITY", got)
+	}
+	missing := templateCategorySync.MissingTemplateNames(local["app-one"], pending["app-one"])
+	if len(missing) != 1 || missing[0] != "only-in-first-account" {
+		t.Fatalf("app-one missing=%v, want only-in-first-account", missing)
+	}
+	if _, listed := pending["app-unlisted"]; listed {
+		t.Fatal("an unlisted account must not be treated as an empty successful listing")
 	}
 }
 
