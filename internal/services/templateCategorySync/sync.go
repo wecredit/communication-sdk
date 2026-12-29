@@ -132,11 +132,11 @@ func runTemplateCategorySync(db *gorm.DB) error {
 		publishTemplateCacheInvalidation(db)
 	}
 
-	var alertErr error
-	if updated > 0 && templateHealthEnabled() {
-		alertErr = sendTemplateHealthAlerts(db, started)
+	syncErr := errors.Join(timesErr, pinnacleErr)
+	if !templateHealthEnabled() {
+		return syncErr
 	}
-	return errors.Join(timesErr, pinnacleErr, alertErr)
+	return errors.Join(syncErr, sendTemplateHealthAlerts(db, started, updated, syncErr != nil))
 }
 
 func syncTimes(db *gorm.DB) (int, error) {
@@ -518,11 +518,16 @@ func deactivateMissingTemplates(db *gorm.DB, vendor, appID string, local map[str
 		return 0, nil
 	}
 
+	updates := map[string]interface{}{
+		"IsActive": false, "Error": missingFromListingError, "UpdatedOn": time.Now(), "UpdatedBy": categorySyncUpdatedBy,
+	}
+	if templateHealthEnabled() {
+		// GORM sorts map assignments by column, so MySQL reads IsActive before the UPDATE clears it.
+		updates["CategorySyncDeactivatedOn"] = gorm.Expr("CASE WHEN IsActive = 1 THEN ? ELSE CategorySyncDeactivatedOn END", time.Now().UTC().Truncate(time.Millisecond))
+	}
 	result := templateAccountQuery(db, vendor, appID, names).
 		Where("(IsActive <> 0 OR NOT (Error <=> ?))", missingFromListingError).
-		Updates(map[string]interface{}{
-			"IsActive": false, "Error": missingFromListingError, "UpdatedOn": time.Now(), "UpdatedBy": categorySyncUpdatedBy,
-		})
+		Updates(updates)
 	if result.Error != nil {
 		return 0, fmt.Errorf("deactivate missing %s templates: %w", vendor, result.Error)
 	}
@@ -577,15 +582,40 @@ type templateTeamsCard struct {
 	Body         []map[string]interface{} `json:"body"`
 }
 
-func sendTemplateHealthAlerts(db *gorm.DB, syncStarted time.Time) error {
+func sendTemplateHealthAlerts(db *gorm.DB, syncStarted time.Time, updated int, syncFailed bool) error {
 	webhook := strings.TrimSpace(config.Configs.TeamsWeCreditWebhookUrl)
 	if webhook == "" {
 		return nil
 	}
 
+	var changeErr error
+	if updated > 0 {
+		changeErr = sendTemplateChangeAlert(db, webhook, syncStarted)
+	}
+
+	templateService := apiServices.TemplateService{ReadDB: db}
+	summary, err := templateService.GetWhatsappTemplateHealthSummary(categorySyncClient, "", "")
+	if err != nil {
+		return errors.Join(changeErr, fmt.Errorf("read WhatsApp template inventory for Teams: %w", err))
+	}
+	var inventory []templateInventoryRow
+	for _, process := range summary {
+		for _, vendor := range process.Vendors {
+			inventory = append(inventory, templateInventoryRow{process: process.Process, WhatsappTemplateHealthVendorSummary: vendor})
+		}
+	}
+	if err := sendTemplateTeamsCards(webhook, inventory, func(rows []templateInventoryRow) templateTeamsCard {
+		return buildTemplateSummaryCard(rows, syncStarted, syncFailed)
+	}); err != nil {
+		return errors.Join(changeErr, fmt.Errorf("post WhatsApp template inventory card: %w", err))
+	}
+	return changeErr
+}
+
+func sendTemplateChangeAlert(db *gorm.DB, webhook string, syncStarted time.Time) error {
 	var changes []apiModels.WhatsappTemplateHealthItem
 	err := db.Table(config.Configs.TemplateDetailsTable).
-		Select("Id, COALESCE(Process, '') AS Process, COALESCE(Vendor, '') AS Vendor, TemplateName").
+		Select("Id, COALESCE(Process, '') AS Process, COALESCE(Vendor, '') AS Vendor, TemplateName, COALESCE(Error, '') AS Error").
 		Where("Client = ? AND Channel = ? AND IsActive = 0 AND CategorySyncDeactivatedOn >= ?", categorySyncClient, variables.WhatsApp, syncStarted).
 		Order("Process ASC, Vendor ASC, TemplateName ASC, Id ASC").Scan(&changes).Error
 	if err != nil {
@@ -606,26 +636,10 @@ func sendTemplateHealthAlerts(db *gorm.DB, syncStarted time.Time) error {
 		changeGroups = append(changeGroups, changes[start:end])
 		start = end
 	}
-	changeErr := sendTemplateTeamsCards(webhook, changeGroups, buildTemplateChangeCard)
-	if changeErr != nil {
-		changeErr = fmt.Errorf("post WhatsApp template change card: %w", changeErr)
+	if err := sendTemplateTeamsCards(webhook, changeGroups, buildTemplateChangeCard); err != nil {
+		return fmt.Errorf("post WhatsApp template change card: %w", err)
 	}
-
-	templateService := apiServices.TemplateService{ReadDB: db}
-	summary, err := templateService.GetWhatsappTemplateHealthSummary(categorySyncClient, "", "")
-	if err != nil {
-		return errors.Join(changeErr, fmt.Errorf("read WhatsApp template inventory for Teams: %w", err))
-	}
-	var inventory []templateInventoryRow
-	for _, process := range summary {
-		for _, vendor := range process.Vendors {
-			inventory = append(inventory, templateInventoryRow{process: process.Process, WhatsappTemplateHealthVendorSummary: vendor})
-		}
-	}
-	if err := sendTemplateTeamsCards(webhook, inventory, buildTemplateSummaryCard); err != nil {
-		return errors.Join(changeErr, fmt.Errorf("post WhatsApp template inventory card: %w", err))
-	}
-	return changeErr
+	return nil
 }
 
 func buildTemplateChangeCard(groups [][]apiModels.WhatsappTemplateHealthItem) templateTeamsCard {
@@ -640,14 +654,18 @@ func buildTemplateChangeCard(groups [][]apiModels.WhatsappTemplateHealthItem) te
 		visible := min(4, len(group))
 		rows := make([][]teamsTableCell, 0, visible)
 		for _, change := range group[:visible] {
+			reason := "UTILITY → MARKETING"
+			if change.Error == missingFromListingError {
+				reason = missingFromListingError
+			}
 			rows = append(rows, []teamsTableCell{
 				{text: change.TemplateName},
-				{text: "UTILITY → MARKETING", color: "accent", bold: true},
+				{text: reason, color: "accent", bold: true},
 				{text: "Active → Inactive", color: "attention", bold: true},
 			})
 		}
 		body = append(body, teamsGridTable([]int{5, 3, 3}, []teamsTableCell{
-			{text: "Template"}, {text: "Category"}, {text: "Active status"},
+			{text: "Template"}, {text: "Reason"}, {text: "Active status"},
 		}, rows))
 		if omitted := len(group) - visible; omitted > 0 {
 			body = append(body, map[string]interface{}{"type": "TextBlock", "isSubtle": true, "wrap": true, "text": fmt.Sprintf("See the dashboard for the rest (%d).", omitted)})
@@ -661,9 +679,15 @@ type templateInventoryRow struct {
 	apiModels.WhatsappTemplateHealthVendorSummary
 }
 
-func buildTemplateSummaryCard(summary []templateInventoryRow) templateTeamsCard {
+func buildTemplateSummaryCard(summary []templateInventoryRow, syncStarted time.Time, syncFailed bool) templateTeamsCard {
+	ist := time.FixedZone("IST", 5*60*60+30*60)
+	run := "Sync started " + syncStarted.In(ist).Format("02 Jan 2006 15:04 MST")
+	if syncFailed {
+		run += " · Finished with errors"
+	}
 	body := []map[string]interface{}{
 		{"type": "TextBlock", "size": "Large", "weight": "Bolder", "wrap": true, "text": "WhatsApp template inventory — WeCredit"},
+		{"type": "TextBlock", "wrap": true, "text": run},
 	}
 	if len(summary) == 0 {
 		body = append(body, map[string]interface{}{"type": "TextBlock", "wrap": true, "text": "No WhatsApp templates are configured."})
