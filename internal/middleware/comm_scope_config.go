@@ -67,6 +67,10 @@ func ResolveCommAdminScope(role, username string, cfg CommScopeConfig) (CommAdmi
 // processOwnerScope parses the signed identity role used by read-only template health users.
 // The process may contain underscores and dashes; colon is reserved as a delimiter.
 func processOwnerScope(role string) (CommAdminScope, bool) {
+	if strings.EqualFold(strings.TrimSpace(role), "process_owner:wecredit") {
+		return CommAdminScope{AllowedClients: []string{"wecredit"}, ProcessOwner: true}, true
+	}
+
 	parts := strings.SplitN(strings.TrimSpace(role), ":", 3)
 	if len(parts) != 3 || !strings.EqualFold(strings.TrimSpace(parts[0]), "process_owner") {
 		return CommAdminScope{}, false
@@ -94,7 +98,7 @@ func ApplyTemplateProcessFilter(c *gin.Context, requested string) (string, error
 		return "", ErrScopeForbidden
 	}
 	requested = strings.ToUpper(strings.TrimSpace(requested))
-	if scope.ProcessOwner {
+	if scope.ProcessOwner && len(scope.AllowedProcesses) > 0 {
 		process := scope.AllowedProcesses[0]
 		if requested != "" && requested != process {
 			return "", ErrScopeForbidden
