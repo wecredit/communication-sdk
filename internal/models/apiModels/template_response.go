@@ -71,6 +71,42 @@ type TemplateListResult struct {
 	TotalItems int64
 }
 
+type WhatsappTemplateHealthSummary struct {
+	Client  string `json:"client"`
+	Process string `json:"process"`
+	WhatsappTemplateHealthCounts
+	Vendors []WhatsappTemplateHealthVendorSummary `json:"vendors"`
+}
+
+type WhatsappTemplateHealthVendorSummary struct {
+	Vendor string `gorm:"column:Vendor" json:"vendor"`
+	WhatsappTemplateHealthCounts
+}
+
+type WhatsappTemplateHealthCounts struct {
+	ActiveTemplates   int64 `gorm:"column:ActiveTemplates" json:"activeTemplates"`
+	InactiveTemplates int64 `gorm:"column:InactiveTemplates" json:"inactiveTemplates"`
+	TotalTemplates    int64 `gorm:"column:TotalTemplates" json:"totalTemplates"`
+}
+
+type WhatsappTemplateHealthItem struct {
+	Id                        int        `gorm:"column:Id" json:"id"`
+	Client                    string     `gorm:"column:Client" json:"client"`
+	Process                   string     `gorm:"column:Process" json:"process"`
+	Vendor                    string     `gorm:"column:Vendor" json:"vendor"`
+	TemplateName              string     `gorm:"column:TemplateName" json:"templateName"`
+	ProviderTemplateCategory  string     `gorm:"column:ProviderTemplateCategory" json:"providerTemplateCategory,omitempty"`
+	Error                     string     `gorm:"column:Error" json:"providerStatus,omitempty"`
+	IsActive                  bool       `gorm:"column:IsActive" json:"isActive"`
+	CategorySyncDeactivatedOn *time.Time `gorm:"column:CategorySyncDeactivatedOn" json:"categorySyncDeactivatedOn"`
+	CategoryUpdatedOn         *time.Time `gorm:"column:CategoryUpdatedOn" json:"categoryUpdatedOn,omitempty"`
+}
+
+type WhatsappTemplateHealthResult struct {
+	Items      []WhatsappTemplateHealthItem
+	TotalItems int64
+}
+
 // TemplateDetailsResponse keeps the complete template payload while exposing
 // Stage as a canonical decimal string so JSON does not collapse 2.10 to 2.1.
 type TemplateDetailsResponse struct {

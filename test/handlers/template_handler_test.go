@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/wecredit/communication-sdk/config"
 	"github.com/wecredit/communication-sdk/internal/handlers"
 	"github.com/wecredit/communication-sdk/internal/middleware"
 	"github.com/wecredit/communication-sdk/internal/models/apiModels"
@@ -36,6 +37,31 @@ func TestGetTemplatesRejectsInvalidPagination(t *testing.T) {
 			handler.GetTemplates(context)
 
 			assertTemplateError(t, recorder, http.StatusBadRequest, "INVALID_PAGINATION")
+		})
+	}
+}
+
+func TestWhatsappTemplateHealthRejectsInvalidPagination(t *testing.T) {
+	previous := config.Configs.WhatsappTemplateHealthEnabled
+	config.Configs.WhatsappTemplateHealthEnabled = "true"
+	t.Cleanup(func() { config.Configs.WhatsappTemplateHealthEnabled = previous })
+
+	handler := handlers.NewTemplateHandler(nil)
+	endpoints := []struct {
+		path   string
+		handle gin.HandlerFunc
+	}{
+		{"/templates/health/summary", handler.GetWhatsappTemplateHealthSummary},
+		{"/templates/health/templates", handler.ListWhatsappTemplateHealthTemplates},
+		{"/templates/health/changes", handler.ListWhatsappTemplateHealthChanges},
+	}
+	for _, endpoint := range endpoints {
+		t.Run(endpoint.path, func(t *testing.T) {
+			for _, query := range []string{"?page=0", "?pageSize=101"} {
+				context, recorder := newTemplateContext(endpoint.path + query)
+				endpoint.handle(context)
+				assertTemplateError(t, recorder, http.StatusBadRequest, "INVALID_PAGINATION")
+			}
 		})
 	}
 }
