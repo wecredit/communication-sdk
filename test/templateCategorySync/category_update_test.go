@@ -48,6 +48,25 @@ func TestCategoryUpdatesMapNeverReactivates(t *testing.T) {
 	}
 }
 
+func TestCanRestoreUtility(t *testing.T) {
+	for _, tc := range []struct {
+		category string
+		status   string
+		want     bool
+	}{
+		{category: " utility ", status: " approved ", want: true},
+		{category: "UTILITY", status: "PENDING"},
+		{category: "UTILITY", status: "PAUSED"},
+		{category: "MARKETING", status: "APPROVED"},
+		{category: "AUTHENTICATION", status: "APPROVED"},
+	} {
+		computed := templateCategorySync.ComputeCategoryUpdate("template_v1", tc.category, tc.status)
+		if got := computed.CanRestoreUtility(); got != tc.want {
+			t.Errorf("category %q with status %q: CanRestoreUtility() = %v, want %v", tc.category, tc.status, got, tc.want)
+		}
+	}
+}
+
 func TestCategoryChangedPredicate(t *testing.T) {
 	cases := []struct {
 		name     string
