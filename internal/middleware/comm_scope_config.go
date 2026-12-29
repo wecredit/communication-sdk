@@ -12,6 +12,7 @@ var ErrScopeForbidden = errors.New("access denied for this client")
 
 const defaultSuperAdminRoles = "marketing"
 const defaultClientRolePrefix = "marketing_"
+const weCreditProcessOwnerRole = "marketing_wecredit_process"
 
 type CommAdminScope struct {
 	Username         string
@@ -69,7 +70,7 @@ func ResolveCommAdminScope(role, username string, cfg CommScopeConfig) (CommAdmi
 func processOwnerScope(role string) (CommAdminScope, bool) {
 	// Resolve the read-only role before the general marketing_ client prefix.
 	switch strings.ToLower(strings.TrimSpace(role)) {
-	case "marketing_wecredit_process", "process_owner:wecredit":
+	case weCreditProcessOwnerRole:
 		return CommAdminScope{AllowedClients: []string{"wecredit"}, ProcessOwner: true}, true
 	}
 
@@ -158,6 +159,9 @@ func scopeFromUsername(username string, cfg CommScopeConfig) (CommAdminScope, bo
 		return CommAdminScope{}, false
 	}
 
+	if localPart == weCreditProcessOwnerRole {
+		return processOwnerScope(localPart)
+	}
 	return scopeFromRole(localPart, cfg)
 }
 
