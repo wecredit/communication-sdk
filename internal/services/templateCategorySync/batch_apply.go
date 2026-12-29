@@ -181,6 +181,9 @@ func CategoryUpdatesMap(computed ApplyCategoryUpdateResult, categoryUpdatedOn *t
 
 	if !computed.IsActive {
 		updates["IsActive"] = false
+		if templateHealthEnabled() && strings.EqualFold(computed.ProviderCategory, "UTILITY") {
+			markSyncDeactivation(updates)
+		}
 	}
 
 	if computed.TouchCategoryOn {
@@ -190,6 +193,11 @@ func CategoryUpdatesMap(computed ApplyCategoryUpdateResult, categoryUpdatedOn *t
 	}
 
 	return updates
+}
+
+func markSyncDeactivation(updates map[string]interface{}) {
+	// GORM sorts assignments by column, so MySQL evaluates this before setting IsActive to 0.
+	updates["CategorySyncDeactivatedOn"] = gorm.Expr("CASE WHEN IsActive = 1 THEN ? ELSE CategorySyncDeactivatedOn END", time.Now().UTC().Truncate(time.Millisecond))
 }
 
 // CategoryChangedPredicate limits the UPDATE to rows whose synced values differ,

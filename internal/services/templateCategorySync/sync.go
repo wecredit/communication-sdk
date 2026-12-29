@@ -33,6 +33,7 @@ const (
 	AppConfigKeyWhatsappVendorBaseURLs = "WHATSAPP_VENDOR_BASE_URLS"
 	defaultTimesTemplateListTimeoutSec = 60
 	missingFromListingError            = "Template not returned by provider listing"
+	utilityNotApprovedError            = "Utility template is not approved"
 )
 
 // vendorPanel is one Times/Pinnacle entry from AppConfig WHATSAPP_VENDOR_BASE_URLS.
@@ -498,6 +499,8 @@ func ComputeCategoryUpdate(templateName, apiCategory, apiStatus string) ApplyCat
 		errMsg = fmt.Sprintf("Template changes Utility to %s category", category)
 		touch = true
 		isActive = false
+	} else if !isActive && strings.EqualFold(category, "UTILITY") {
+		errMsg = utilityNotApprovedError
 	}
 
 	return ApplyCategoryUpdateResult{
@@ -527,8 +530,7 @@ func deactivateMissingTemplates(db *gorm.DB, vendor, appID string, local map[str
 		"IsActive": false, "Error": missingFromListingError, "UpdatedOn": time.Now(), "UpdatedBy": categorySyncUpdatedBy,
 	}
 	if templateHealthEnabled() {
-		// GORM sorts map assignments by column, so MySQL reads IsActive before the UPDATE clears it.
-		updates["CategorySyncDeactivatedOn"] = gorm.Expr("CASE WHEN IsActive = 1 THEN ? ELSE CategorySyncDeactivatedOn END", time.Now().UTC().Truncate(time.Millisecond))
+		markSyncDeactivation(updates)
 	}
 	result := templateAccountQuery(db, vendor, appID, names).
 		Where("(IsActive <> 0 OR NOT (Error <=> ?))", missingFromListingError).
@@ -655,8 +657,11 @@ func buildTemplateChangeCard(changes []apiModels.WhatsappTemplateHealthItem) tem
 		rows := make([][]teamsTableCell, 0, end-start)
 		for _, change := range changes[start:end] {
 			reason := "UTILITY → MARKETING"
-			if change.Error == missingFromListingError {
+			switch change.Error {
+			case missingFromListingError:
 				reason = "Missing from provider list"
+			case utilityNotApprovedError:
+				reason = utilityNotApprovedError
 			}
 			rows = append(rows, []teamsTableCell{
 				{text: change.TemplateName},

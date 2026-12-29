@@ -4,7 +4,9 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/wecredit/communication-sdk/config"
 	"github.com/wecredit/communication-sdk/internal/services/templateCategorySync"
+	"gorm.io/gorm/clause"
 )
 
 func TestComputeCategoryUpdate(t *testing.T) {
@@ -64,6 +66,26 @@ func TestCanRestoreUtility(t *testing.T) {
 		if got := computed.CanRestoreUtility(); got != tc.want {
 			t.Errorf("category %q with status %q: CanRestoreUtility() = %v, want %v", tc.category, tc.status, got, tc.want)
 		}
+	}
+}
+
+func TestUnapprovedUtilityUpdatesSyncDeactivationMarker(t *testing.T) {
+	previous := config.Configs.WhatsappTemplateHealthEnabled
+	t.Cleanup(func() { config.Configs.WhatsappTemplateHealthEnabled = previous })
+	config.Configs.WhatsappTemplateHealthEnabled = "true"
+	computed := templateCategorySync.ComputeCategoryUpdate("foo_utility_v1", "UTILITY", "PAUSED")
+	updates := templateCategorySync.CategoryUpdatesMap(computed, nil)
+	marker, ok := updates["CategorySyncDeactivatedOn"].(clause.Expr)
+	if !ok || marker.SQL != "CASE WHEN IsActive = 1 THEN ? ELSE CategorySyncDeactivatedOn END" || len(marker.Vars) != 1 {
+		t.Fatalf("expected marker to be set only when the sync turns an active template off: %#v", marker)
+	}
+	if updates["IsActive"] != false || updates["Error"] != "Utility template is not approved" {
+		t.Fatalf("expected a deactivation with its provider reason: %#v", updates)
+	}
+
+	config.Configs.WhatsappTemplateHealthEnabled = "false"
+	if _, ok := templateCategorySync.CategoryUpdatesMap(computed, nil)["CategorySyncDeactivatedOn"]; ok {
+		t.Fatal("expected no marker with template health disabled")
 	}
 }
 
