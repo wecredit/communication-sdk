@@ -278,6 +278,7 @@ func (h *CsvFallbackHandler) ListLanes(c *gin.Context) {
 		}
 		out = append(out, gin.H{
 			"id":           lane.ID,
+			"enabled":      lane.QueueURL() != "",
 			"client":       lane.Client,
 			"channel":      lane.Channel,
 			"schema":       lane.Schema,

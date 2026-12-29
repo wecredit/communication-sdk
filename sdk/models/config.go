@@ -88,8 +88,9 @@ type Config struct {
 	AwsWeCreditCsvWhatsappQueueUrl string `envconfig:"AWS_WECREDIT_CSV_WHATSAPP_QUEUE_URL"`
 	// WeCredit SMS CSV fallback lane (Marketing bypass). Blank disables publish + consumer poll.
 	AwsWeCreditCsvSmsQueueUrl string `envconfig:"AWS_WECREDIT_CSV_SMS_QUEUE_URL"`
-	// Trustfin WhatsApp CSV fallback lane. Blank disables publish + consumer poll.
+	// Trustfin WhatsApp and SMS CSV fallback lanes. Blank disables publish + consumer poll.
 	AwsTrustfinCsvWhatsappQueueUrl string `envconfig:"AWS_TRUSTFIN_CSV_WHATSAPP_QUEUE_URL"`
+	AwsTrustfinCsvSmsQueueUrl      string `envconfig:"AWS_TRUSTFIN_CSV_SMS_QUEUE_URL"`
 	// ZapCash CSV fallback lanes (Tech audit only; no Core/CommAudit). Blank disables that lane's publish + consumer poll.
 	AwsZapCashCsvWhatsappQueueUrl string `envconfig:"AWS_ZAPCASH_CSV_WHATSAPP_QUEUE_URL"`
 	AwsZapCashCsvRcsQueueUrl      string `envconfig:"AWS_ZAPCASH_CSV_RCS_QUEUE_URL"`
@@ -161,6 +162,7 @@ type Config struct {
 	CsvWhatsappFallbackAuditTable         string `envconfig:"CSV_WHATSAPP_FALLBACK_AUDIT_TABLE" default:"CsvWhatsappFallbackAudit"`
 	CsvSmsFallbackAuditTable              string `envconfig:"CSV_SMS_FALLBACK_AUDIT_TABLE" default:"CsvSmsFallbackAudit"`
 	CsvTrustfinWhatsappFallbackAuditTable string `envconfig:"CSV_TRUSTFIN_WHATSAPP_FALLBACK_AUDIT_TABLE" default:"CsvTrustfinWhatsappFallbackAudit"`
+	CsvTrustfinSmsFallbackAuditTable      string `envconfig:"CSV_TRUSTFIN_SMS_FALLBACK_AUDIT_TABLE" default:"CsvTrustfinSmsFallbackAudit"`
 	CsvZapCashFallbackAuditTable          string `envconfig:"CSV_ZAPCASH_FALLBACK_AUDIT_TABLE" default:"CsvZapcashFallbackAudit"`
 	// CsvWhatsappFallbackUploadDir is where multipart CSV uploads are stored on the SDK task.
 	CsvWhatsappFallbackUploadDir string `envconfig:"CSV_WHATSAPP_FALLBACK_UPLOAD_DIR" default:"/tmp/csv-whatsapp-fallback"`

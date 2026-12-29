@@ -96,6 +96,11 @@ func TestCsvFallbackForceAckOnlySealedClaimNearDLQ(t *testing.T) {
 	data := zapCashCsvRow("RCS")
 	csvField := channelHelper.GenerateRedisKeyForRequest(data)
 
+	stub.hset(config.Configs.CommIdempotentKey, csvField, `{"errorMessage":"csv_provider_attempted"}`)
+	if services.CsvFallbackForceAckForTest(csvfallback.LaneZapCashRCS, data, receivedMessage("5"), 5) {
+		t.Fatal("ambiguous provider attempt must stay on SQS for DLQ reconciliation")
+	}
+
 	stub.hset(config.Configs.CommIdempotentKey, csvField, "")
 	if services.CsvFallbackForceAckForTest(csvfallback.LaneZapCashRCS, data, receivedMessage("4"), 5) {
 		t.Fatal("blank in-flight claim must not be force-acked")
@@ -107,5 +112,41 @@ func TestCsvFallbackForceAckOnlySealedClaimNearDLQ(t *testing.T) {
 	}
 	if !services.CsvFallbackForceAckForTest(csvfallback.LaneZapCashRCS, data, receivedMessage("4"), 5) {
 		t.Fatal("sealed claim at maxReceiveCount-1 must be force-acked instead of DLQ'd")
+	}
+}
+
+func TestTrustfinCsvSMSQueueRejectsOtherChannelAndUnidentifiedRows(t *testing.T) {
+	previous := config.Configs.AwsTrustfinCsvSmsQueueUrl
+	t.Cleanup(func() { config.Configs.AwsTrustfinCsvSmsQueueUrl = previous })
+	const queueURL = "https://sqs.example/trustfin-csv-sms"
+	config.Configs.AwsTrustfinCsvSmsQueueUrl = queueURL
+
+	data := zapCashCsvRow("SMS")
+	data.Client = "trustfin"
+	if services.QueueLaneRejectsCsvFallbackPayload(queueURL, data) {
+		t.Fatal("Trustfin SMS CSV must be accepted on its configured lane")
+	}
+	if !services.QueueLaneRejectsCsvFallbackPayload("https://sqs.example/normal", data) {
+		t.Fatal("CSV payload must be rejected on another queue")
+	}
+	data.Channel = "WHATSAPP"
+	if !services.QueueLaneRejectsCsvFallbackPayload(queueURL, data) {
+		t.Fatal("same-client channel mismatch must be rejected")
+	}
+	data.Channel, data.SourceRowId = "SMS", 0
+	if !services.QueueLaneRejectsCsvFallbackPayload(queueURL, data) {
+		t.Fatal("payload without a CSV line must be rejected")
+	}
+}
+
+func TestZapCashCsvFirstSlotChecksLegacyMorning(t *testing.T) {
+	stub := useCsvClaimRedis(t)
+	data := zapCashCsvRow("IVR")
+	legacy := data
+	legacy.CollectionSlot = "morning"
+	stub.hset(config.Configs.CommIdempotentKey, channelHelper.ZapCashNurtureEventID(legacy), `{"transactionId":"legacy-txn"}`)
+	skip, reason, err := services.GateZapCashCsvOnNurtureForTest(data)
+	if err != nil || !skip || reason != channelHelper.ZapCashNurtureDuplicateMessage {
+		t.Fatalf("legacy duplicate skip=%v reason=%q err=%v", skip, reason, err)
 	}
 }

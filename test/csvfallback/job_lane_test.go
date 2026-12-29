@@ -10,6 +10,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go/service/sqs"
+	"github.com/wecredit/communication-sdk/config"
+	"github.com/wecredit/communication-sdk/sdk/queue"
 
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/wecredit/communication-sdk/internal/csvfallback"
@@ -97,6 +102,79 @@ func TestParallelJobsTakeIndependentRunLocks(t *testing.T) {
 	}
 }
 
+func TestStartJobIsolatesDryRunAndResetsReplacement(t *testing.T) {
+	client, stub := newJobLaneRedis(t)
+	ctx := context.Background()
+	prevRDB, prevSQS, prevConfig := internalredis.RDB, queue.SQSClient, config.Configs
+	internalredis.RDB = client
+	queue.SQSClient = &sqs.SQS{} // The replacement has no sendable rows.
+	config.Configs.AwsTrustfinCsvSmsQueueUrl = "https://sqs.example/trustfin-csv-sms"
+	t.Cleanup(func() {
+		internalredis.RDB, queue.SQSClient, config.Configs = prevRDB, prevSQS, prevConfig
+	})
+
+	const name = "trustfin-sms-test"
+	const bucket = "test-bucket"
+	const oldKey = "csvfallback/trustfin-sms/trustfin-sms-test/old.csv"
+	const newKey = "csvfallback/trustfin-sms/trustfin-sms-test/new.csv"
+	hash, _ := csvfallback.JobRedisKeys(name)
+	for field, value := range map[string]string{
+		"s3Key": oldKey, "bucket": bucket, "lane": csvfallback.LaneTrustfinSMS, "status": "PAUSED",
+		"runId": "live-run", "lastLineNo": "25", "publishedCount": "24", "skippedCount": "1",
+	} {
+		stub.hset(hash, field, value)
+	}
+	store := &fakeObjectStore{objects: map[string][]byte{
+		bucket + "|" + oldKey: []byte("Process,Phone,Vendor,TemplateReference\ndemo,9876543210,PINNACLE,1234\n"),
+		bucket + "|" + newKey: []byte("Process,Phone,Vendor,TemplateReference\ndemo,invalid,PINNACLE,1234\n"),
+	}}
+
+	dry, err := csvfallback.StartJob(ctx, csvfallback.StartRequest{JobName: name, DryRun: true, ObjectStore: store})
+	if err != nil || dry.JobName == name {
+		t.Fatalf("dry run = %+v, err=%v", dry, err)
+	}
+	waitForJobUnlock(t, client, dry.JobName)
+	dry, err = csvfallback.GetJob(ctx, client, dry.JobName, csvfallback.LaneTrustfinSMS)
+	if err != nil || dry.Status != csvfallback.JobStatusDone || dry.PublishedCount != 1 || dry.LastLineNo != 1 {
+		t.Fatalf("completed dry run = %+v, err=%v", dry, err)
+	}
+	live, err := csvfallback.GetJob(ctx, client, name, csvfallback.LaneTrustfinSMS)
+	if err != nil || live.Status != "PAUSED" || live.RunID != "live-run" || live.LastLineNo != 25 {
+		t.Fatalf("live state after dry run = %+v, err=%v", live, err)
+	}
+
+	replacement, err := csvfallback.StartJob(ctx, csvfallback.StartRequest{
+		JobName: name, S3Key: newKey, Bucket: bucket, ObjectStore: store,
+	})
+	if err != nil || replacement.RunID == live.RunID || replacement.LastLineNo != 0 || replacement.PublishedCount != 0 {
+		t.Fatalf("replacement start = %+v, err=%v", replacement, err)
+	}
+	waitForJobUnlock(t, client, name)
+	replacement, err = csvfallback.GetJob(ctx, client, name, csvfallback.LaneTrustfinSMS)
+	if err != nil || replacement.S3Key != newKey || replacement.RunID == live.RunID || replacement.PublishedCount != 0 {
+		t.Fatalf("replacement result = %+v, err=%v", replacement, err)
+	}
+}
+
+func waitForJobUnlock(t *testing.T, client *goredis.Client, jobName string) {
+	t.Helper()
+	_, lock := csvfallback.JobRedisKeys(jobName)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		exists, err := client.Exists(context.Background(), lock).Result()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exists == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("job %s did not finish", jobName)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 type jobLaneRedis struct {
 	mu      sync.Mutex
 	strings map[string]string
@@ -158,6 +236,37 @@ func (s *jobLaneRedis) serve(conn net.Conn) {
 			_, _ = fmt.Fprintf(writer, "*%d\r\n", len(fields)*2)
 			for field, value := range fields {
 				_, _ = fmt.Fprintf(writer, "$%d\r\n%s\r\n$%d\r\n%s\r\n", len(field), field, len(value), value)
+			}
+		case "EXISTS":
+			if _, exists := s.strings[args[1]]; exists {
+				_, _ = writer.WriteString(":1\r\n")
+			} else {
+				_, _ = writer.WriteString(":0\r\n")
+			}
+		case "HGET":
+			if value, exists := s.hashes[args[1]][args[2]]; exists {
+				_, _ = fmt.Fprintf(writer, "$%d\r\n%s\r\n", len(value), value)
+			} else {
+				_, _ = writer.WriteString("$-1\r\n")
+			}
+		case "EVALSHA":
+			_, _ = writer.WriteString("-NOSCRIPT No matching script\r\n")
+		case "EVAL":
+			if args[2] == "2" && s.strings[args[3]] == args[5] {
+				if s.hashes[args[4]] == nil {
+					s.hashes[args[4]] = map[string]string{}
+				}
+				for i := 6; i < len(args)-1; i += 2 {
+					s.hashes[args[4]][args[i]] = args[i+1]
+				}
+				_, _ = writer.WriteString(":1\r\n")
+			} else if args[2] == "1" && s.strings[args[3]] == args[4] {
+				if strings.Contains(args[1], "DEL") {
+					delete(s.strings, args[3])
+				}
+				_, _ = writer.WriteString(":1\r\n")
+			} else {
+				_, _ = writer.WriteString(":0\r\n")
 			}
 		case "SET":
 			nx := false

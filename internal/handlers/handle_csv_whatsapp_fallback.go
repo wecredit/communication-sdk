@@ -48,6 +48,9 @@ func writeCsvFallbackError(c *gin.Context, status int, code, message string) {
 }
 
 func jobStateResponse(state csvfallback.JobState, jobName string) gin.H {
+	if state.JobName != "" {
+		jobName = state.JobName
+	}
 	return gin.H{
 		"jobName":        csvfallback.SanitizeJobName(jobName),
 		"filePath":       state.FilePath,

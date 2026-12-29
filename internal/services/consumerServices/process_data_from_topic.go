@@ -17,6 +17,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/sqs"
+	goredis "github.com/redis/go-redis/v9"
 	"github.com/wecredit/communication-sdk/config"
 	"golang.org/x/sync/errgroup"
 
@@ -283,7 +284,7 @@ func ConsumerQueueURLs() []string {
 	add(config.Configs.AwsTrustfinWhatsappQueueUrl)
 	// TrustFin marketing SMS (Pinnacle; TrustFin_Marketing tracking).
 	add(config.Configs.AwsTrustfinSmsQueueUrl)
-	// CSV Marketing-bypass lanes (WeCredit WA/SMS, Trustfin WA, ZapCash WA/RCS/PUSH/IVR).
+	// CSV Marketing-bypass lanes have their own queues.
 	for _, lane := range csvfallback.AllLanes() {
 		add(lane.QueueURL())
 	}
@@ -917,6 +918,18 @@ func QueueLaneRejectsCsvFallbackSource(queueURL, source string) bool {
 	return !strings.EqualFold(strings.TrimSpace(source), "csvfallback")
 }
 
+// QueueLaneRejectsCsvFallbackPayload enforces the dedicated queue and row identity.
+func QueueLaneRejectsCsvFallbackPayload(queueURL string, data sdkModels.CommApiRequestBody) bool {
+	lane, dedicated := csvfallback.LaneFromQueueURL(queueURL)
+	isCSV := strings.EqualFold(strings.TrimSpace(data.Source), csvfallback.Source)
+	if !dedicated {
+		return isCSV
+	}
+	return QueueLaneRejectsCsvFallbackSource(queueURL, data.Source) ||
+		!strings.EqualFold(strings.TrimSpace(data.Channel), lane.Channel) ||
+		data.SourceRowId <= 0 || !channelHelper.IsCsvFallbackCampaignRequest(data)
+}
+
 // QueueLaneRejectsTrustfinSMSPayload is true when the TrustFin SMS queue receives
 // anything other than nurture marketing SMS (Source=marketing, Channel=SMS).
 func QueueLaneRejectsTrustfinSMSPayload(queueURL, source, channel string) bool {
@@ -963,11 +976,11 @@ func refuseQueueClientMismatch(ctx context.Context, sqsClient *sqs.SQS, queueURL
 	return true, deleted
 }
 
-// refuseQueueCsvFallbackSourceMismatch deletes a non-csvfallback body on the CSV WA queue
+// refuseQueueCsvFallbackSourceMismatch deletes a message with the wrong CSV queue contract
 // without marketing / SdkWhatsapp writes (lane isolation).
 func refuseQueueCsvFallbackSourceMismatch(ctx context.Context, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, data sdkModels.CommApiRequestBody) (bool, bool) {
 	utils.Error(fmt.Errorf(
-		"[Client:%s CommId:%s EventId:%s] csv whatsapp queue requires Source=csvfallback but got %q; refusing send",
+		"[Client:%s CommId:%s EventId:%s] invalid CSV fallback queue payload with source %q; refusing send",
 		data.Client, data.CommId, data.EventId, data.Source,
 	))
 	deleted, err := deleteMessage(ctx, sqsClient, queueURL, msg, data)
@@ -1503,7 +1516,7 @@ func processMessage(ctx context.Context, sqsClient *sqs.SQS, queueURL string, ms
 	if QueueLaneRejectsClient(queueURL, data.Client) {
 		return refuseQueueClientMismatch(ctx, sqsClient, queueURL, msg, data)
 	}
-	if QueueLaneRejectsCsvFallbackSource(queueURL, data.Source) {
+	if QueueLaneRejectsCsvFallbackPayload(queueURL, data) {
 		return refuseQueueCsvFallbackSourceMismatch(ctx, sqsClient, queueURL, msg, data)
 	}
 	if QueueLaneRejectsTrustfinSMSPayload(queueURL, data.Source, data.Channel) {
@@ -2307,11 +2320,7 @@ func handleCsvFallbackWhatsapp(ctx context.Context, data sdkModels.CommApiReques
 	return HandleMarketingWhatsappWithDependencies(data, dbMappedData, msg, redriveMaxReceiveCount, deps)
 }
 
-// handleCsvFallbackSMS sends WeCredit SMS from a CSV Marketing-bypass lane.
-// Like marketing and api-engine SMS, ACK follows result.AckSQS: a terminal
-// outcome is recorded and deleted even when send returned an error (for example
-// a failed Redis seal after the provider hit), and a non-terminal outcome or a
-// pre-send error keeps the message for retry without sealing a failure.
+// handleCsvFallbackSMS sends promotional SMS from a CSV Marketing-bypass lane.
 func handleCsvFallbackSMS(ctx context.Context, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redriveMaxReceiveCount int) (bool, bool) {
 	lane, ok := resolveCsvFallbackLane(data, queueURL, variables.SMS)
 	if !ok {
@@ -2324,7 +2333,7 @@ func handleCsvFallbackSMS(ctx context.Context, data sdkModels.CommApiRequestBody
 		return false, false
 	}
 	if skipSend {
-		if marketingRedisClaimBlank(redisTxn, redisErr) {
+		if csvFallbackClaimInFlight(redisTxn, redisErr) {
 			return false, false
 		}
 		replay := sms.TerminalReplayResult(data, redisTxn, redisErr)
@@ -2334,37 +2343,37 @@ func handleCsvFallbackSMS(ctx context.Context, data sdkModels.CommApiRequestBody
 		return rejectCsvFallback(ctx, lane, data, campaignDuplicateError(data), sqsClient, queueURL, msg, redriveMaxReceiveCount)
 	}
 
-	result, err := sms.SendSmsByProcessWithContext(ctx, data)
+	if lane.ID == csvfallback.LaneTrustfinSMS && !AssignVendor(&data) {
+		return rejectCsvFallback(ctx, lane, data, csvFallbackInactiveVendor, sqsClient, queueURL, msg, redriveMaxReceiveCount)
+	}
+
+	attempted := false
+	result, err := sms.SendSmsWithAttemptGuard(ctx, data, func() error {
+		attempted = true
+		return stampCsvFallbackAttempt(data)
+	})
 	if err != nil {
 		utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback SMS send error: %v", data.Client, data.EventId, err))
 	}
-	if result.Held || !result.AckSQS {
-		// Held, pre-send failures (template cache not warm) and non-terminal
-		// provider outcomes stay on SQS; nothing terminal was sealed.
-		utils.Info(fmt.Sprintf("[Client:%s EventId:%s] retaining SQS for non-terminal csvfallback SMS", data.Client, data.EventId))
-		releaseMarketingDispatchClaims(data)
+	if !result.AckSQS {
+		switch {
+		case !attempted:
+			releaseMarketingDispatchClaims(data)
+		case result.Outcome == smsoutcome.FailedRetryable:
+			releaseRetryableCsvFallbackAttempt(data)
+		}
 		return false, false
 	}
-	switch {
-	case isWeCreditSMSComplianceFailure(result):
-		// The 20:00 / CampaignDate block returns before any provider hit, so
-		// nothing sealed the claim yet.
-		if sealErr := channelHelper.UpdateRedisErrorMessage(data, complianceFailureMessage(result)); sealErr != nil {
-			utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback SMS failed to seal compliance block: %v", data.Client, data.EventId, sealErr))
-			releaseMarketingDispatchClaims(data)
-			return false, false
-		}
-	case err != nil:
-		// The provider was hit but the terminal seal failed. Seal again with the
-		// provider result; never release a claim that may have been sent.
-		sealOutcome, sealMessage := smsoutcome.FailedFinal, complianceFailureMessage(result)
+
+	if err != nil || !attempted {
+		// Some validation and compliance outcomes return before the provider guard.
+		reason := complianceFailureMessage(result)
 		if result.Accepted {
-			sealOutcome, sealMessage = smsoutcome.Submitted, ""
+			reason = ""
 		}
-		if sealErr := channelHelper.SealRedisTerminalResult(data, result.TransactionID, result.TransactionID, sealOutcome, sealMessage, time.Now()); sealErr != nil {
-			// Still record and ACK when the audit write succeeds: retrying with a
-			// blank claim would send the SMS again.
-			utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback SMS terminal re-seal failed: %v", data.Client, data.EventId, sealErr))
+		if sealErr := channelHelper.SealRedisTerminalResult(data, result.TransactionID, result.TransactionID, result.Outcome, reason, time.Now()); sealErr != nil {
+			utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback SMS terminal seal failed: %v", data.Client, data.EventId, sealErr))
+			return false, false
 		}
 	}
 	return finishCsvFallback(ctx, lane, data, result.DBData, sqsClient, queueURL, msg, redriveMaxReceiveCount)
@@ -3831,7 +3840,6 @@ func claimOrSkipMarketingDispatch(data sdkModels.CommApiRequestBody) (skipSend, 
 		return false, false, "", "", nil
 	}
 
-	eventID := strings.TrimSpace(data.EventId)
 	if channelHelper.SkipsWeCreditWhatsappMobileDayCap(data) {
 		_, err := channelHelper.ClaimFlaggedWeCreditWhatsapp(redis.RDB, data)
 		if err != nil {
@@ -3846,22 +3854,28 @@ func claimOrSkipMarketingDispatch(data sdkModels.CommApiRequestBody) (skipSend, 
 		return false, false, "", "", nil
 	}
 
-	campaignKey := channelHelper.GenerateMarketingCampaignDedupKey(data)
-	claimed, claimErr := redis.ClaimMarketingCampaignDedupKey(redis.RDB, campaignKey, eventID)
+	owned, claimErr := claimCampaignSend(data)
 	if claimErr != nil {
 		_ = redis.ReleaseMobileChannelHashField(redis.RDB, config.Configs.CommIdempotentKey, redisKey)
 		return false, false, "", "", claimErr
 	}
-	if claimed {
-		return false, false, "", "", nil
+	return false, !owned, "", "", nil
+}
+
+// An EventId retains its campaign slot across redelivery; another EventId cannot take it.
+func claimCampaignSend(data sdkModels.CommApiRequestBody) (bool, error) {
+	key := channelHelper.GenerateMarketingCampaignDedupKey(data)
+	eventID := strings.TrimSpace(data.EventId)
+	claimed, err := redis.ClaimMarketingCampaignDedupKey(redis.RDB, key, eventID)
+	if err != nil || claimed {
+		return claimed, err
 	}
-	if redis.RDB != nil {
-		existing, getErr := redis.RDB.Get(context.Background(), campaignKey).Result()
-		if getErr == nil && strings.TrimSpace(existing) == eventID {
-			return false, false, "", "", nil
-		}
+	owner, err := redis.RDB.Get(context.Background(), key).Result()
+	if errors.Is(err, goredis.Nil) {
+		// The previous owner released between SET NX and GET. Retry via SQS.
+		return false, fmt.Errorf("campaign claim disappeared")
 	}
-	return false, true, "", "", nil
+	return owner == eventID, err
 }
 
 func releaseMarketingDispatchClaims(data sdkModels.CommApiRequestBody) {
@@ -3872,7 +3886,7 @@ func releaseMarketingDispatchClaims(data sdkModels.CommApiRequestBody) {
 		return
 	}
 	if channelHelper.IsCampaignDayCapRequest(data) {
-		_ = redis.ReleaseMarketingCampaignDedupKey(redis.RDB, channelHelper.GenerateMarketingCampaignDedupKey(data))
+		_ = redis.ReleaseMarketingCampaignDedupKeyIfValue(redis.RDB, channelHelper.GenerateMarketingCampaignDedupKey(data), strings.TrimSpace(data.EventId))
 	}
 }
 

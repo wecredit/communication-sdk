@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wecredit/communication-sdk/config"
+	"github.com/wecredit/communication-sdk/internal/csvfallback"
 	"github.com/wecredit/communication-sdk/internal/models/redisModels"
 	"github.com/wecredit/communication-sdk/internal/persistence"
 	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
@@ -99,5 +101,20 @@ func TestCsvFallbackAuditRowsRejectsUnapprovedTable(t *testing.T) {
 	_, err := persistence.CsvFallbackAuditRows([]persistence.Record{record})
 	if err == nil || !strings.Contains(err.Error(), "audit table") {
 		t.Fatalf("err = %v, want unapproved audit table rejection", err)
+	}
+}
+
+func TestTrustfinCsvSMSRegistersItsOwnAsyncAuditLane(t *testing.T) {
+	lane := csvfallback.MustLane(csvfallback.LaneTrustfinSMS)
+	token := csvfallback.AsyncClient + ":" + lane.AsyncChannel
+	mapper, ok := persistence.SupportedChannelMapperForTest(token)
+	if !ok || mapper != persistence.MapperCsvFallback {
+		t.Fatalf("%s mapper = %q, registered=%v", token, mapper, ok)
+	}
+	if err := config.ValidateCommWriteWorkerOverrides(token + ":2"); err != nil {
+		t.Fatal(err)
+	}
+	if lane.AuditTable() != "CsvTrustfinSmsFallbackAudit" || !csvfallback.IsAuditTable(lane.AuditTable()) {
+		t.Fatalf("unexpected Trustfin SMS audit table %q", lane.AuditTable())
 	}
 }

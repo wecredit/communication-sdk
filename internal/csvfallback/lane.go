@@ -14,6 +14,7 @@ const (
 	LaneWeCreditWhatsapp = "wecredit-whatsapp"
 	LaneWeCreditSMS      = "wecredit-sms"
 	LaneTrustfinWhatsapp = "trustfin-whatsapp"
+	LaneTrustfinSMS      = "trustfin-sms"
 	LaneZapCashWhatsapp  = "zapcash-whatsapp"
 	LaneZapCashRCS       = "zapcash-rcs"
 	LaneZapCashPush      = "zapcash-push"
@@ -56,6 +57,10 @@ var lanes = map[string]Lane{
 		ID: LaneTrustfinWhatsapp, Client: variables.TrustFin, Channel: variables.WhatsApp,
 		Schema: SchemaMarketingWA, CutoffHour: 20, AsyncChannel: LaneTrustfinWhatsapp,
 	},
+	LaneTrustfinSMS: {
+		ID: LaneTrustfinSMS, Client: variables.TrustFin, Channel: variables.SMS,
+		Schema: SchemaMarketingSMS, CutoffHour: 20, AsyncChannel: LaneTrustfinSMS,
+	},
 	LaneZapCashWhatsapp: {
 		ID: LaneZapCashWhatsapp, Client: variables.ZapCash, Channel: variables.WhatsApp,
 		Schema: SchemaZapCash, CutoffHour: 21, AsyncChannel: LaneZapCashWhatsapp,
@@ -75,7 +80,7 @@ var lanes = map[string]Lane{
 }
 
 var laneOrder = []string{
-	LaneWeCreditWhatsapp, LaneWeCreditSMS, LaneTrustfinWhatsapp,
+	LaneWeCreditWhatsapp, LaneWeCreditSMS, LaneTrustfinWhatsapp, LaneTrustfinSMS,
 	LaneZapCashWhatsapp, LaneZapCashRCS, LaneZapCashPush, LaneZapCashIVR,
 }
 
@@ -163,6 +168,8 @@ func (l Lane) QueueURL() string {
 		return strings.TrimSpace(config.Configs.AwsWeCreditCsvSmsQueueUrl)
 	case LaneTrustfinWhatsapp:
 		return strings.TrimSpace(config.Configs.AwsTrustfinCsvWhatsappQueueUrl)
+	case LaneTrustfinSMS:
+		return strings.TrimSpace(config.Configs.AwsTrustfinCsvSmsQueueUrl)
 	case LaneZapCashWhatsapp:
 		return strings.TrimSpace(config.Configs.AwsZapCashCsvWhatsappQueueUrl)
 	case LaneZapCashRCS:
@@ -185,6 +192,8 @@ func (l Lane) QueueURLEnvName() string {
 		return "AWS_WECREDIT_CSV_SMS_QUEUE_URL"
 	case LaneTrustfinWhatsapp:
 		return "AWS_TRUSTFIN_CSV_WHATSAPP_QUEUE_URL"
+	case LaneTrustfinSMS:
+		return "AWS_TRUSTFIN_CSV_SMS_QUEUE_URL"
 	case LaneZapCashWhatsapp:
 		return "AWS_ZAPCASH_CSV_WHATSAPP_QUEUE_URL"
 	case LaneZapCashRCS:
@@ -223,6 +232,12 @@ func (l Lane) AuditTable() string {
 		name := strings.TrimSpace(config.Configs.CsvTrustfinWhatsappFallbackAuditTable)
 		if name == "" {
 			return "CsvTrustfinWhatsappFallbackAudit"
+		}
+		return name
+	case LaneTrustfinSMS:
+		name := strings.TrimSpace(config.Configs.CsvTrustfinSmsFallbackAuditTable)
+		if name == "" {
+			return "CsvTrustfinSmsFallbackAudit"
 		}
 		return name
 	case LaneZapCashWhatsapp, LaneZapCashRCS, LaneZapCashPush, LaneZapCashIVR:

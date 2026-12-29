@@ -374,7 +374,7 @@ return redis.call('HDEL', KEYS[1], ARGV[1])
 	return false, nil
 }
 
-const stampIvrClaimIfBlankScript = `
+const stampClaimIfBlankScript = `
 local val = redis.call('HGET', KEYS[1], ARGV[1])
 if val == false then
   return -1
@@ -392,7 +392,7 @@ if not blank then
 end
 local marker = ARGV[2]
 if string.match(marker, '[^%w_]') then
-  return redis.error_reply('ivr stamp marker rejected')
+  return redis.error_reply('stamp marker rejected')
 end
 redis.call('HSET', KEYS[1], ARGV[1], '{"errorMessage":"' .. marker .. '"}')
 return 1
@@ -430,17 +430,38 @@ return 1
 // 1 means the stamp landed, 0 means the field is already marked, -1 means absent.
 // A Redis error is ambiguous and is not a successful stamp.
 func StampIvrClaimIfBlank(RDB *redis.Client, commIdempotentKey, redisKey, marker string) (int, error) {
+	return StampClaimIfBlank(RDB, commIdempotentKey, redisKey, marker)
+}
+
+// StampClaimIfBlank marks the provider attempt before a request can leave the SDK.
+func StampClaimIfBlank(RDB *redis.Client, commIdempotentKey, redisKey, marker string) (int, error) {
 	if RDB == nil {
 		return 0, fmt.Errorf("redis client is nil")
 	}
 
 	ctx := context.Background()
-	result, err := RDB.Eval(ctx, stampIvrClaimIfBlankScript, []string{commIdempotentKey}, redisKey, marker).Int()
+	result, err := RDB.Eval(ctx, stampClaimIfBlankScript, []string{commIdempotentKey}, redisKey, marker).Int()
 	if err != nil {
-		return 0, fmt.Errorf("ivr stamp failed: %w", err)
+		return 0, fmt.Errorf("claim stamp failed: %w", err)
 	}
 
 	return result, nil
+}
+
+// ReleaseStampedClaim deletes the field only while it still contains this marker.
+func ReleaseStampedClaim(rdb *redis.Client, hash, field, marker string) (bool, error) {
+	const script = `
+if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then
+  return redis.call('HDEL', KEYS[1], ARGV[1])
+end
+return 0
+`
+	raw, err := json.Marshal(map[string]string{"errorMessage": marker})
+	if err != nil {
+		return false, err
+	}
+	released, err := rdb.Eval(context.Background(), script, []string{hash}, field, raw).Int()
+	return released == 1, err
 }
 
 // SetIvrClaimOutcome updates a field only while errorMessage is still

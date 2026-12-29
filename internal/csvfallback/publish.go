@@ -141,7 +141,10 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	if opts.Redis == nil && !opts.DryRun {
+	if opts.DryRun && !strings.HasPrefix(opts.JobName, dryRunJobPrefix) {
+		// Direct dry runs return a summary and cannot update a live job.
+		opts.Redis = nil
+	} else if opts.Redis == nil && !opts.DryRun {
 		opts.Redis = internalredis.RDB
 	}
 
@@ -311,10 +314,10 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 
 	// Pause is cooperative at batch boundaries (lane IST cutoff or API pauseRequested).
 	shouldPause := func() bool {
-		if pastLaneCutoff(opts.Lane, opts.Now()) {
+		if pastLaneCutoff(opts.Lane, opts.Now()) && !opts.DryRun {
 			return true
 		}
-		if opts.DryRun {
+		if opts.Redis == nil {
 			return false
 		}
 		pause, pauseErr := IsPauseRequested(ctx, opts.Redis, opts.JobName)
@@ -326,7 +329,7 @@ func RunPublish(ctx context.Context, opts PublishOptions) (PublishResult, error)
 	}
 
 	refreshLock := func() error {
-		if opts.DryRun || opts.RunLockToken == "" {
+		if opts.Redis == nil || opts.RunLockToken == "" {
 			return nil
 		}
 		return RefreshRunLock(ctx, opts.Redis, opts.JobName, opts.RunLockToken)
@@ -556,6 +559,10 @@ func buildMarketingSMSPayload(opts PublishOptions, row Row) (sdkModels.CommApiRe
 	if client == "" {
 		client = opts.Lane.Client
 	}
+	vendor := strings.ToUpper(row.Vendor)
+	if opts.Lane.ID == LaneTrustfinSMS && vendor != variables.PINNACLE {
+		return sdkModels.CommApiRequestBody{}, fmt.Errorf("Trustfin SMS requires PINNACLE vendor")
+	}
 	payload := sdkModels.CommApiRequestBody{
 		Client:                 client,
 		Channel:                variables.SMS,
@@ -565,7 +572,7 @@ func buildMarketingSMSPayload(opts PublishOptions, row Row) (sdkModels.CommApiRe
 		SourceRowId:            row.LineNo,
 		EventId:                EventID(opts.JobName, opts.RunID, row.LineNo),
 		IsPriority:             true,
-		Vendor:                 strings.ToUpper(row.Vendor),
+		Vendor:                 vendor,
 		TemplateReference:      row.TemplateReference,
 		TemplateVariableValues: row.VariablesValue,
 		PaymentLink:            firstNonEmpty(row.Link, row.PaymentLink),

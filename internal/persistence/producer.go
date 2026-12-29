@@ -368,6 +368,7 @@ var supportedChannels = map[string]string{
 	"csvfallback:wecredit-whatsapp": MapperCsvFallback,
 	"csvfallback:wecredit-sms":      MapperCsvFallback,
 	"csvfallback:trustfin-whatsapp": MapperCsvFallback,
+	"csvfallback:trustfin-sms":      MapperCsvFallback,
 	"csvfallback:zapcash-whatsapp":  MapperCsvFallback,
 	"csvfallback:zapcash-rcs":       MapperCsvFallback,
 	"csvfallback:zapcash-push":      MapperCsvFallback,

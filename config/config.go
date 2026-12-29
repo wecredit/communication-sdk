@@ -530,6 +530,7 @@ var supportedCommWriteWorkerLanes = map[string]struct{}{
 	"csvfallback:wecredit-whatsapp": {},
 	"csvfallback:wecredit-sms":      {},
 	"csvfallback:trustfin-whatsapp": {},
+	"csvfallback:trustfin-sms":      {},
 	"csvfallback:zapcash-whatsapp":  {},
 	"csvfallback:zapcash-rcs":       {},
 	"csvfallback:zapcash-push":      {},
