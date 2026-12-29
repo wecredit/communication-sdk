@@ -70,6 +70,15 @@ func StartConsumer(port string) {
 	admin := r.Group("")
 	admin.Use(adminBasicAuth)
 	admin.Use(commAdminScope)
+	admin.Use(middleware.EnforceProcessOwnerReadOnly)
+
+	healthAdmin := r.Group("")
+	healthAdmin.Use(adminBasicAuth)
+	healthAdmin.Use(commAdminScope)
+	templateHandler := handlers.NewTemplateHandler(apiServices.NewTemplateService(database.DBtechRead, database.DBtechWrite))
+	healthAdmin.GET("/templates/health/summary", templateHandler.GetWhatsappTemplateHealthSummary)
+	healthAdmin.GET("/templates/health/templates", templateHandler.ListWhatsappTemplateHealthTemplates)
+	healthAdmin.GET("/templates/health/changes", templateHandler.ListWhatsappTemplateHealthChanges)
 
 	vendorHandler := handlers.NewVendorHandler(apiServices.NewVendorService(database.DBtechRead)) // Create handler for vendors passing them database object
 	vendors := r.Group("/vendors")
@@ -92,7 +101,6 @@ func StartConsumer(port string) {
 		clients.POST("/validate-client", clientHandler.ValidateClient)
 	}
 
-	templateHandler := handlers.NewTemplateHandler(apiServices.NewTemplateService(database.DBtechRead, database.DBtechWrite))
 	templates := admin.Group("/templates")
 	{
 		templates.GET("/", templateHandler.GetTemplates)

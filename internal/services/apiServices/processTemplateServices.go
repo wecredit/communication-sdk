@@ -306,6 +306,12 @@ func (s *TemplateService) UpdateTemplateById(id int, updates apiModels.TemplateU
 			if result.RowsAffected != 1 {
 				return ErrTemplateStale
 			}
+			if !wasActive && saved.IsActive && (current.CategorySyncDeactivatedOn != nil || strings.EqualFold(strings.TrimSpace(config.Configs.WhatsappTemplateHealthEnabled), "true")) {
+				if err := tx.Session(&gorm.Session{NewDB: true}).Table(config.Configs.TemplateDetailsTable).
+					Where("Id = ?", id).Update("CategorySyncDeactivatedOn", nil).Error; err != nil {
+					return fmt.Errorf("update template %d clear category sync deactivation: %w", id, err)
+				}
+			}
 
 			if !wasActive && !saved.IsActive {
 				return nil
@@ -371,14 +377,22 @@ func (s *TemplateService) SetTemplatesActive(ids []int, active bool, actorUserna
 				return nil
 			}
 
-			update := tx.Session(&gorm.Session{NewDB: true}).Table(config.Configs.TemplateDetailsTable).Where("Id IN ?", ids)
-			if !unrestricted {
-				update = update.Where("Client IN ?", allowedClients)
-			}
-			
-			result := update.Updates(map[string]interface{}{"IsActive": active, "UpdatedOn": now, "UpdatedBy": actorUsername})
-			if result.Error != nil {
-				return fmt.Errorf("update template active state: %w", result.Error)
+			for _, row := range rows {
+				if row.IsActive == active {
+					continue
+				}
+				update := tx.Session(&gorm.Session{NewDB: true}).Table(config.Configs.TemplateDetailsTable).Where("Id = ?", row.Id)
+				if !unrestricted {
+					update = update.Where("Client IN ?", allowedClients)
+				}
+				values := map[string]interface{}{"IsActive": active, "UpdatedOn": now, "UpdatedBy": actorUsername}
+				if active && (row.CategorySyncDeactivatedOn != nil || strings.EqualFold(strings.TrimSpace(config.Configs.WhatsappTemplateHealthEnabled), "true")) {
+					values["CategorySyncDeactivatedOn"] = nil
+				}
+				result := update.Updates(values)
+				if result.Error != nil {
+					return fmt.Errorf("update template %d active state: %w", row.Id, result.Error)
+				}
 			}
 
 			invalidationVersion, err = configurationcache.IncrementTemplateVersion(tx, config.Configs.ConfigurationVersionTable)
@@ -491,4 +505,80 @@ func publishTemplateInvalidation(templateVersion int64) {
 		"template cache invalidation published (environment=%s templateVersion=%d)",
 		config.Configs.Environment, templateVersion,
 	))
+}
+
+func (s *TemplateService) GetWhatsappTemplateHealthSummary(client, process, vendor string) ([]apiModels.WhatsappTemplateHealthSummary, error) {
+	var vendorRows []struct {
+		Client  string `gorm:"column:Client"`
+		Process string `gorm:"column:Process"`
+		apiModels.WhatsappTemplateHealthVendorSummary
+	}
+	query := s.ReadDB.Table(config.Configs.TemplateDetailsTable).
+		Select("Client, Process, COALESCE(Vendor, '') AS Vendor, SUM(CASE WHEN IsActive = 1 THEN 1 ELSE 0 END) AS ActiveTemplates, SUM(CASE WHEN IsActive = 0 THEN 1 ELSE 0 END) AS InactiveTemplates, COUNT(*) AS TotalTemplates").
+		Where("Channel = ?", "WHATSAPP")
+	if client != "" {
+		query = query.Where("Client = ?", client)
+	}
+	if process != "" {
+		query = query.Where("Process = ?", process)
+	}
+	if vendor != "" {
+		query = query.Where("Vendor = ?", strings.ToUpper(vendor))
+	}
+	if err := query.Group("Client, Process, COALESCE(Vendor, '')").
+		Order("Client ASC, Process ASC, Vendor ASC").Scan(&vendorRows).Error; err != nil {
+		return nil, fmt.Errorf("list WhatsApp template health summary: %w", err)
+	}
+	rows := make([]apiModels.WhatsappTemplateHealthSummary, 0)
+	for _, vendorRow := range vendorRows {
+		if len(rows) == 0 || rows[len(rows)-1].Client != vendorRow.Client || rows[len(rows)-1].Process != vendorRow.Process {
+			rows = append(rows, apiModels.WhatsappTemplateHealthSummary{Client: vendorRow.Client, Process: vendorRow.Process})
+		}
+		row := &rows[len(rows)-1]
+		row.ActiveTemplates += vendorRow.ActiveTemplates
+		row.InactiveTemplates += vendorRow.InactiveTemplates
+		row.TotalTemplates += vendorRow.TotalTemplates
+		row.Vendors = append(row.Vendors, vendorRow.WhatsappTemplateHealthVendorSummary)
+	}
+	return rows, nil
+}
+
+func (s *TemplateService) ListWhatsappTemplateHealthTemplates(client, process, search, status, vendor string, page, pageSize int, categorySyncDeactivatedOnly bool) (*apiModels.WhatsappTemplateHealthResult, error) {
+	query := s.ReadDB.Table(config.Configs.TemplateDetailsTable).
+		Where("Channel = ?", "WHATSAPP")
+	if client != "" {
+		query = query.Where("Client = ?", client)
+	}
+	if process != "" {
+		query = query.Where("Process = ?", process)
+	}
+	if vendor != "" {
+		query = query.Where("Vendor = ?", strings.ToUpper(vendor))
+	}
+	if status == "active" {
+		query = query.Where("IsActive = 1")
+	} else if status == "inactive" {
+		query = query.Where("IsActive = 0")
+	}
+	if search = strings.TrimSpace(search); search != "" {
+		pattern := "%" + EscapeLikePattern(search) + "%"
+		query = query.Where("(TemplateName LIKE ? ESCAPE '!' OR Process LIKE ? ESCAPE '!' OR Vendor LIKE ? ESCAPE '!' OR ProviderTemplateCategory LIKE ? ESCAPE '!')", pattern, pattern, pattern, pattern)
+	}
+	order := "Client ASC, Process ASC, TemplateName ASC, Vendor ASC, Id DESC"
+	if categorySyncDeactivatedOnly {
+		query = query.Where("IsActive = 0 AND CategorySyncDeactivatedOn IS NOT NULL")
+		order = "CategorySyncDeactivatedOn DESC, Id DESC"
+	}
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		return nil, fmt.Errorf("count WhatsApp template health rows: %w", err)
+	}
+	var items []apiModels.WhatsappTemplateHealthItem
+	err := query.Select("Id, Client, Process, Vendor, TemplateName, ProviderTemplateCategory, Error, IsActive, CategorySyncDeactivatedOn, CategoryUpdatedOn").
+		Order(order).
+		Offset((page - 1) * pageSize).Limit(pageSize).Scan(&items).Error
+	if err != nil {
+		return nil, fmt.Errorf("list WhatsApp template health rows: %w", err)
+	}
+	return &apiModels.WhatsappTemplateHealthResult{Items: items, TotalItems: total}, nil
 }

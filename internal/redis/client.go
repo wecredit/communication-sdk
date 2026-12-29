@@ -14,6 +14,11 @@ var (
 	RDB *redis.Client
 )
 
+// redisPoolSize leaves room for concurrent send work and the async persistence
+// reader/processor without tying connection capacity to GOMAXPROCS. Each SDK
+// task has its own client and pool.
+const redisPoolSize = 64
+
 // RedisClient initializes the Redis connection
 func RedisClient(address, password string) error {
 	if address == "" {
@@ -22,9 +27,11 @@ func RedisClient(address, password string) error {
 
 	// Initialize Redis client
 	RDB = redis.NewClient(&redis.Options{
-		Addr:      address,
-		DB:        0,                                     // Default database
-		TLSConfig: &tls.Config{InsecureSkipVerify: true}, // Set false in production with valid certs
+		Addr:           address,
+		DB:             0,                                     // Default database
+		TLSConfig:      &tls.Config{InsecureSkipVerify: true}, // Set false in production with valid certs
+		PoolSize:       redisPoolSize,
+		MaxActiveConns: redisPoolSize,
 	})
 
 	// Test the Redis connection
@@ -59,9 +66,11 @@ func GetSdkRedisClient(address string) (*redis.Client, error) {
 
 	// Initialize Redis client
 	rdb := redis.NewClient(&redis.Options{
-		Addr:      address,
-		DB:        0,
-		TLSConfig: &tls.Config{InsecureSkipVerify: true},
+		Addr:           address,
+		DB:             0,
+		TLSConfig:      &tls.Config{InsecureSkipVerify: true},
+		PoolSize:       redisPoolSize,
+		MaxActiveConns: redisPoolSize,
 	})
 
 	// Test the Redis connection

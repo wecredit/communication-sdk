@@ -139,6 +139,9 @@ type Config struct {
 	CommSuperAdminRoles             string `envconfig:"COMM_SUPER_ADMIN_ROLES" default:"marketing"`
 	CommClientRolePrefix            string `envconfig:"COMM_CLIENT_ROLE_PREFIX" default:"marketing_"`
 	CommIdentitySecret              string `envconfig:"COMM_IDENTITY_SECRET"`
+	TeamsWeCreditWebhookUrl         string `envconfig:"TEAMS_WECREDIT_WEBHOOK_URL"`
+	TeamsTrustfinWebhookUrl         string `envconfig:"TEAMS_TRUSTFIN_WEBHOOK_URL"`
+	TeamsZapCashWebhookUrl          string `envconfig:"TEAMS_ZAPCASH_WEBHOOK_URL"`
 	TemplateBulkImportMaxRows       string `envconfig:"TEMPLATE_BULK_IMPORT_MAX_ROWS" default:"2000"`
 	TemplateBulkImportMaxBytes      string `envconfig:"TEMPLATE_BULK_IMPORT_MAX_BYTES" default:"5242880"`
 	// The gateway has a fixed 50-second timeout. Keep this lower so a timed-out
@@ -214,6 +217,8 @@ type Config struct {
 	SinchRcsApiUrl             string `envconfig:"SINCH_RCS_API_URL"`
 	// WhatsappTemplateSyncEnabled gates SDK Times/Pinnacle category sync cron body.
 	WhatsappTemplateSyncEnabled string `envconfig:"WHATSAPP_TEMPLATE_SYNC_ENABLED" default:"false"`
+	// WhatsappTemplateHealthEnabled gates the health API, category-sync flags, and Teams alerts. Enable after the health DDL is applied.
+	WhatsappTemplateHealthEnabled string `envconfig:"WHATSAPP_TEMPLATE_HEALTH_ENABLED" default:"false"`
 	// WhatsappTemplateSyncAllowSingleHostFallback UAT-only: if true and AppConfig
 	// WHATSAPP_VENDOR_BASE_URLS is empty/missing, fall back to single env host +
 	// TemplateDetails AppIds. Must be unset/false in prod.

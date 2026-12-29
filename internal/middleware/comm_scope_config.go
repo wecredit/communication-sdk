@@ -2,7 +2,10 @@ package middleware
 
 import (
 	"errors"
+	"net/http"
 	"strings"
+
+	"github.com/gin-gonic/gin"
 )
 
 var ErrScopeForbidden = errors.New("access denied for this client")
@@ -11,9 +14,11 @@ const defaultSuperAdminRoles = "marketing"
 const defaultClientRolePrefix = "marketing_"
 
 type CommAdminScope struct {
-	Username       string
-	AllowedClients []string
-	Unrestricted   bool
+	Username         string
+	AllowedClients   []string
+	AllowedProcesses []string
+	ProcessOwner     bool
+	Unrestricted     bool
 }
 
 type CommScopeConfig struct {
@@ -39,8 +44,12 @@ func NewCommScopeConfig(superAdminRolesCSV, clientRolePrefix string) CommScopeCo
 }
 
 func ResolveCommAdminScope(role, username string, cfg CommScopeConfig) (CommAdminScope, error) {
-	role = strings.ToLower(strings.TrimSpace(role))
+	role = strings.TrimSpace(role)
 	username = strings.TrimSpace(username)
+	if scope, ok := processOwnerScope(role); ok {
+		return scope, nil
+	}
+	role = strings.ToLower(role)
 
 	if scope, ok := scopeFromRole(role, cfg); ok {
 		return scope, nil
@@ -53,6 +62,67 @@ func ResolveCommAdminScope(role, username string, cfg CommScopeConfig) (CommAdmi
 	}
 
 	return CommAdminScope{}, ErrScopeForbidden
+}
+
+// processOwnerScope parses the signed identity role used by read-only template health users.
+// The process may contain underscores and dashes; colon is reserved as a delimiter.
+func processOwnerScope(role string) (CommAdminScope, bool) {
+	// Resolve the read-only role before the general marketing_ client prefix.
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "marketing_wecredit_process", "process_owner:wecredit":
+		return CommAdminScope{AllowedClients: []string{"wecredit"}, ProcessOwner: true}, true
+	}
+
+	parts := strings.SplitN(strings.TrimSpace(role), ":", 3)
+	if len(parts) != 3 || !strings.EqualFold(strings.TrimSpace(parts[0]), "process_owner") {
+		return CommAdminScope{}, false
+	}
+	client := strings.ToLower(strings.TrimSpace(parts[1]))
+	process := strings.ToUpper(strings.TrimSpace(parts[2]))
+	if client == "" || process == "" {
+		return CommAdminScope{}, false
+	}
+	return CommAdminScope{AllowedClients: []string{client}, AllowedProcesses: []string{process}, ProcessOwner: true}, true
+}
+
+func EnforceProcessOwnerReadOnly(c *gin.Context) {
+	scope, ok := GetCommAdminScope(c)
+	if ok && scope.ProcessOwner {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"success": false, "error": gin.H{"code": "FORBIDDEN", "message": "process owner access is read-only"}})
+		return
+	}
+	c.Next()
+}
+
+func ApplyTemplateProcessFilter(c *gin.Context, requested string) (string, error) {
+	scope, ok := GetCommAdminScope(c)
+	if !ok {
+		return "", ErrScopeForbidden
+	}
+	requested = strings.ToUpper(strings.TrimSpace(requested))
+	if scope.ProcessOwner && len(scope.AllowedProcesses) > 0 {
+		process := scope.AllowedProcesses[0]
+		if requested != "" && requested != process {
+			return "", ErrScopeForbidden
+		}
+		return process, nil
+	}
+	return requested, nil
+}
+
+func EnforceTemplateHealthAccess(c *gin.Context, client, process string) error {
+	if err := EnforceClientAccess(c, client); err != nil {
+		return err
+	}
+	scope, ok := GetCommAdminScope(c)
+	if !ok {
+		return ErrScopeForbidden
+	}
+	if !scope.ProcessOwner {
+		return nil
+	}
+	_, err := ApplyTemplateProcessFilter(c, process)
+	return err
 }
 
 func scopeFromRole(role string, cfg CommScopeConfig) (CommAdminScope, bool) {
@@ -94,7 +164,7 @@ func scopeFromUsername(username string, cfg CommScopeConfig) (CommAdminScope, bo
 func parseCommaSeparated(raw string) []string {
 	parts := strings.Split(raw, ",")
 	values := make([]string, 0, len(parts))
-	
+
 	for _, part := range parts {
 		value := strings.ToLower(strings.TrimSpace(part))
 		if value != "" {

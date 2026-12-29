@@ -109,6 +109,31 @@ func TestApplyClientListFilter(t *testing.T) {
 	}
 }
 
+func TestWeCreditProcessOwnerCanReadAllWeCreditProcesses(t *testing.T) {
+	scope, err := middleware.ResolveCommAdminScope("marketing_wecredit_process", "", middleware.NewCommScopeConfig("", ""))
+	if err != nil || !scope.ProcessOwner || scope.Unrestricted {
+		t.Fatalf("expected restricted process-owner scope, got %+v, %v", scope, err)
+	}
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	middleware.SetCommAdminScope(context, scope)
+	if client, err := middleware.ApplyClientListFilter(context, ""); err != nil || client != "wecredit" {
+		t.Fatalf("expected WeCredit client, got %q, %v", client, err)
+	}
+	for _, process := range []string{"", "BRANCH", "TRUSTPAISA"} {
+		if filtered, err := middleware.ApplyTemplateProcessFilter(context, process); err != nil || filtered != process {
+			t.Errorf("process %q resolved to %q, %v", process, filtered, err)
+		}
+	}
+	if err := middleware.EnforceTemplateHealthAccess(context, "zapcash", "BRANCH"); err == nil {
+		t.Fatal("expected ZapCash access to be denied")
+	}
+	middleware.EnforceProcessOwnerReadOnly(context)
+	if recorder.Code != http.StatusForbidden || !context.IsAborted() {
+		t.Fatalf("expected regular admin operations to be blocked, got %d", recorder.Code)
+	}
+}
+
 func TestEnforceClientAccess(t *testing.T) {
 	cfg := middleware.NewCommScopeConfig("marketing", "marketing_")
 	scope, err := middleware.ResolveCommAdminScope("marketing_zapcash", "zapcash@wecredit.co.in", cfg)

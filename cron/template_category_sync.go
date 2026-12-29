@@ -17,7 +17,7 @@ import (
 var templateCategorySyncRunning atomic.Bool
 
 // StartWhatsappTemplateCategorySyncCron ports hermis Times/Pinnacle category checkers
-// onto TemplateDetails (every 30m during 09:00–20:59 IST).
+// onto TemplateDetails (every 30m during 08:00–21:30 IST).
 func StartWhatsappTemplateCategorySyncCron() {
 	ist, err := time.LoadLocation("Asia/Kolkata")
 	if err != nil {
@@ -26,7 +26,7 @@ func StartWhatsappTemplateCategorySyncCron() {
 	}
 
 	c := cron.New(cron.WithLocation(ist))
-	_, err = c.AddFunc("*/30 9-20 * * *", func() {
+	_, err = c.AddFunc("*/30 8-21 * * *", func() {
 		if !templateCategorySyncRunning.CompareAndSwap(false, true) {
 			utils.Info("WhatsApp template category sync skipped: previous run still in progress")
 			return
@@ -48,5 +48,5 @@ func StartWhatsappTemplateCategorySyncCron() {
 	}
 
 	c.Start()
-	utils.Info("WhatsApp template category sync cron scheduled (*/30 9-20 IST)")
+	utils.Info("WhatsApp template category sync cron scheduled (*/30 8-21 IST)")
 }

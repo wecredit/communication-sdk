@@ -67,6 +67,36 @@ func TestTemplateDetailsResponsePreservesCanonicalStagePrecision(t *testing.T) {
 	}
 }
 
+func TestWhatsappTemplateHealthSummaryIncludesVendorCounts(t *testing.T) {
+	summary := apiModels.WhatsappTemplateHealthSummary{
+		Client:  "wecredit",
+		Process: "BRANCH",
+		WhatsappTemplateHealthCounts: apiModels.WhatsappTemplateHealthCounts{
+			ActiveTemplates: 8, InactiveTemplates: 2, TotalTemplates: 10,
+		},
+		Vendors: []apiModels.WhatsappTemplateHealthVendorSummary{
+			{Vendor: "PINNACLE", WhatsappTemplateHealthCounts: apiModels.WhatsappTemplateHealthCounts{
+				ActiveTemplates: 3, InactiveTemplates: 1, TotalTemplates: 4,
+			}},
+			{Vendor: "TIMES", WhatsappTemplateHealthCounts: apiModels.WhatsappTemplateHealthCounts{
+				ActiveTemplates: 5, InactiveTemplates: 1, TotalTemplates: 6,
+			}},
+		},
+	}
+	encoded, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatalf("marshal WhatsApp template health summary: %v", err)
+	}
+	for _, want := range []string{
+		`"activeTemplates":8,"inactiveTemplates":2,"totalTemplates":10`,
+		`"vendors":[{"vendor":"PINNACLE","activeTemplates":3,"inactiveTemplates":1,"totalTemplates":4},{"vendor":"TIMES","activeTemplates":5,"inactiveTemplates":1,"totalTemplates":6}]`,
+	} {
+		if !strings.Contains(string(encoded), want) {
+			t.Errorf("summary missing %s in %s", want, encoded)
+		}
+	}
+}
+
 func TestTemplateListItemAlwaysIncludesUpdatedOn(t *testing.T) {
 	encoded, err := json.Marshal(apiModels.TemplateListItem{
 		Id:        14,

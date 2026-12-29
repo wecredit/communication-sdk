@@ -14,7 +14,7 @@ type Vendor struct {
 	Name       string     `gorm:"column:Name" json:"name" binding:"required"`
 	Channel    string     `gorm:"column:Channel" json:"channel" binding:"required"`
 	Client     string     `gorm:"column:Client" json:"client" binding:"required"`
-	Status     int        `gorm:"column:Status" json:"status"` // 1 = active, 0 = inactive
+	Status     int        `gorm:"column:Status" json:"status"`         // 1 = active, 0 = inactive
 	PauseHit   int        `gorm:"column:PauseHit" json:"pauseHit"`     // WEC-132
 	PauseDrain int        `gorm:"column:PauseDrain" json:"pauseDrain"` // with PauseHit: hold SQS
 	IsHealthy  int        `gorm:"column:IsHealthy" json:"isHealthy" binding:"required"`
@@ -78,4 +78,6 @@ type Templatedetails struct {
 	WabaNumber               string     `gorm:"column:WabaNumber" json:"wabaNumber,omitempty"`
 	Error                    string     `gorm:"column:Error" json:"error,omitempty"`
 	CategoryUpdatedOn        *time.Time `gorm:"column:CategoryUpdatedOn" json:"categoryUpdatedOn,omitempty"`
+
+	CategorySyncDeactivatedOn *time.Time `gorm:"column:CategorySyncDeactivatedOn;->" json:"-"`
 }
