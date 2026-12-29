@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -531,6 +532,9 @@ func (h *TemplateHandler) GetWhatsappTemplateHealthSummary(c *gin.Context) {
 		writeTemplateServiceError(c, err)
 		return
 	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		return rows[i].ActiveTemplates < rows[j].ActiveTemplates
+	})
 	start := min((page-1)*pageSize, len(rows))
 	end := min(page*pageSize, len(rows))
 	writeTemplateSuccess(c, http.StatusOK, gin.H{"processes": rows[start:end]}, "WhatsApp template health summary retrieved successfully", templatePaginationMeta(page, pageSize, int64(len(rows))))
