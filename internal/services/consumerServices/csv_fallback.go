@@ -16,6 +16,7 @@ import (
 	"github.com/wecredit/communication-sdk/internal/database"
 	"github.com/wecredit/communication-sdk/internal/metrics"
 	"github.com/wecredit/communication-sdk/internal/models/redisModels"
+	"github.com/wecredit/communication-sdk/internal/persistence"
 	"github.com/wecredit/communication-sdk/internal/redis"
 	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
 	sdkServices "github.com/wecredit/communication-sdk/sdk/services"
@@ -195,12 +196,20 @@ func finishCsvFallbackWithoutSeal(ctx context.Context, lane csvfallback.Lane, da
 	return deleteCsvFallback(ctx, lane, data, sqsClient, queueURL, msg)
 }
 
-// A successful SQL write can outlive a failed SQS delete or Redis seal.
+// A durable append or SQL write can outlive a failed SQS delete or Redis seal.
 func csvFallbackAuditRecorded(ctx context.Context, lane csvfallback.Lane, data sdkModels.CommApiRequestBody) (bool, error) {
-	if database.DBtechWrite == nil {
-		return false, nil
+	queued, queueErr := persistence.CsvFallbackAuditQueued(ctx, lane.AsyncChannel, data.EventId)
+	if queued {
+		return true, nil
 	}
-	return database.CsvFallbackAuditExists(database.DBtechWrite.WithContext(ctx), lane.AuditTable(), data.EventId)
+	if database.DBtechWrite == nil {
+		return false, queueErr
+	}
+	recorded, err := database.CsvFallbackAuditExists(database.DBtechWrite.WithContext(ctx), lane.AuditTable(), data.EventId)
+	if recorded || err != nil {
+		return recorded, err
+	}
+	return false, queueErr
 }
 
 func replayStampedCsvFallback(ctx context.Context, lane csvfallback.Lane, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {

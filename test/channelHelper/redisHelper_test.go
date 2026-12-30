@@ -245,6 +245,12 @@ func TestGenerateMarketingCampaignDedupKeyZapCashPerLoan(t *testing.T) {
 	if got := channelHelper.GenerateMarketingCampaignDedupKey(noLoan); got != "zapcash_rcs_phone:7014850582_12.30_2026-12-18_slot-1" {
 		t.Fatalf("phone fallback got %q", got)
 	}
+	for _, slot := range []string{"", " ", " Morning "} {
+		loan.CollectionSlot = slot
+		if got := channelHelper.GenerateMarketingCampaignDedupKey(loan); got != "zapcash_rcs_APP-1_12.30_2026-12-18_morning" {
+			t.Fatalf("slot %q generated key %q", slot, got)
+		}
+	}
 }
 
 // Hashes pin nurture GenerateZapCashEventID("zapcash|customer|stage|CHANNEL|date|slot").

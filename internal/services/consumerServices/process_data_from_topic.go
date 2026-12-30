@@ -2226,6 +2226,7 @@ func csvFallbackAsyncActive(lane csvfallback.Lane) bool {
 }
 
 func enqueueCsvFallbackAudit(ctx context.Context, lane csvfallback.Lane, data sdkModels.CommApiRequestBody, output map[string]interface{}, terminal *redisModels.MobileChannelRedisData) error {
+	unsealed := terminal != nil
 	if terminal == nil {
 		stored, err := channelHelper.GetRedisTerminalResult(data)
 		if err != nil {
@@ -2244,6 +2245,10 @@ func enqueueCsvFallbackAudit(ctx context.Context, lane csvfallback.Lane, data sd
 	}
 	record, err := persistence.CsvFallbackRecord(csvfallback.AsyncClient, lane.AsyncChannel, lane.AuditTable(), data, output, *terminal)
 	if err != nil {
+		return err
+	}
+	if unsealed {
+		_, err = persistence.EnqueueCsvFallbackWithoutSeal(ctx, record)
 		return err
 	}
 	_, err = persistence.EnqueueDurably(ctx, record)

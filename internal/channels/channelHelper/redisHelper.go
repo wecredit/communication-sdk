@@ -70,7 +70,7 @@ func GenerateMarketingCampaignDedupKey(data sdkModels.CommApiRequestBody) string
 		}
 		return fmt.Sprintf("zapcash_%s_%s_%.2f_%s_%s",
 			strings.ToLower(channel), subject, data.Stage,
-			strings.TrimSpace(data.CampaignDate), strings.ToLower(strings.TrimSpace(data.CollectionSlot)))
+			strings.TrimSpace(data.CampaignDate), zapCashDedupSlot(data.CollectionSlot))
 	}
 
 	campaign := strings.ToLower(strings.TrimSpace(data.ProcessName))
@@ -96,16 +96,20 @@ func ZapCashNurtureEventID(data sdkModels.CommApiRequestBody) string {
 	if customer == "" {
 		customer = "phone:" + strings.TrimSpace(data.Mobile)
 	}
-	slot := strings.ToLower(strings.TrimSpace(data.CollectionSlot))
-	if slot == "" {
-		slot = "morning"
-	}
 	identity := strings.Join([]string{
 		"zapcash", customer, fmt.Sprintf("%.2f", data.Stage),
-		strings.ToUpper(strings.TrimSpace(data.Channel)), strings.TrimSpace(data.CampaignDate), slot,
+		strings.ToUpper(strings.TrimSpace(data.Channel)), strings.TrimSpace(data.CampaignDate), zapCashDedupSlot(data.CollectionSlot),
 	}, "|")
 	sum := sha256.Sum256([]byte(identity))
 	return hex.EncodeToString(sum[:])
+}
+
+func zapCashDedupSlot(slot string) string {
+	slot = strings.ToLower(strings.TrimSpace(slot))
+	if slot == "" {
+		return "morning"
+	}
+	return slot
 }
 
 // GenerateWhatsappProcessDedupKey is the flagged marketing WhatsApp key
