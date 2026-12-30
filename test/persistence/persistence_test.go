@@ -17,11 +17,13 @@ import (
 )
 
 type fakeProducerRedis struct {
-	mu      sync.Mutex
-	length  int64
-	xaddID  string
-	xaddErr error
-	xadds   int
+	mu       sync.Mutex
+	length   int64
+	xaddID   string
+	xaddErr  error
+	xadds    int
+	xaddKeys []string
+	xaddArgs []interface{}
 }
 
 type fakeRedisSafetyClient struct {
@@ -79,9 +81,10 @@ func (f *fakeProducerRedis) XLen(context.Context, string) *redislib.IntCmd {
 	return redislib.NewIntResult(f.length, nil)
 }
 
-func (f *fakeProducerRedis) Eval(_ context.Context, _ string, _ []string, args ...interface{}) *redislib.Cmd {
+func (f *fakeProducerRedis) Eval(_ context.Context, _ string, keys []string, args ...interface{}) *redislib.Cmd {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.xaddKeys, f.xaddArgs = keys, args
 	limit, _ := args[0].(int64)
 	if f.length >= limit {
 		return redislib.NewCmdResult(nil, redislib.Nil)
@@ -276,6 +279,23 @@ func TestProducerReturnsXAddFailure(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected XADD failure")
+	}
+}
+
+func TestUnsealedCsvAuditAppendsWithSameSlotReceipt(t *testing.T) {
+	old := config.Configs
+	t.Cleanup(func() { config.Configs = old })
+	config.Configs.CommWriteStreamBudgetOverrides = "csvfallback:zapcash-rcs:100"
+	fake := &fakeProducerRedis{xaddID: "1-0"}
+	t.Cleanup(persistence.SetProducerForTest(persistence.NewProducer(fake)))
+	record := persistence.Record{Client: "csvfallback", Channel: "zapcash-rcs", EventID: "csvfallback/job/run/2"}
+	id, err := persistence.EnqueueCsvFallbackWithoutSeal(context.Background(), record)
+	if err != nil || id != "1-0" {
+		t.Fatalf("enqueue id=%q err=%v", id, err)
+	}
+	if len(fake.xaddKeys) != 2 || fake.xaddKeys[0] != "commwrite:{csvfallback:zapcash-rcs}:write" ||
+		fake.xaddKeys[1] != "commwrite:{csvfallback:zapcash-rcs}:audit-queued:csvfallback/job/run/2" || fake.xaddArgs[1] != int64(86400) {
+		t.Fatalf("append keys=%v args=%v", fake.xaddKeys, fake.xaddArgs)
 	}
 }
 
@@ -598,9 +618,9 @@ func TestStampZapCashCoreCreatedOnUsesHitAt(t *testing.T) {
 
 func TestShouldEmitCommWriteStreamMetricsSkipsIdleLane(t *testing.T) {
 	cases := []struct {
-		name            string
+		name                    string
 		length, pending, poison int64
-		want            bool
+		want                    bool
 	}{
 		{name: "fully drained", want: false},
 		{name: "stream backlog", length: 1, want: true},

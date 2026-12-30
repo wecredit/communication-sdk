@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	redislib "github.com/redis/go-redis/v9"
 	"github.com/wecredit/communication-sdk/config"
+	"github.com/wecredit/communication-sdk/internal/csvfallback"
 	"github.com/wecredit/communication-sdk/internal/database"
 	"github.com/wecredit/communication-sdk/internal/metrics"
 	commredis "github.com/wecredit/communication-sdk/internal/redis"
@@ -39,6 +40,9 @@ var writerSQLRetryBase = time.Second
 var writeRecordsAttempt = func(ctx context.Context, records []Record) error {
 	if len(records) > 0 && IsZapCashCoreMapper(records[0].Mapper) {
 		return writeRecords(ctx, database.DBZapCashV1, records)
+	}
+	if len(records) > 0 && IsCsvFallbackMapper(records[0].Mapper) {
+		return writeRecords(ctx, database.DBtechWrite, records)
 	}
 
 	if len(records) == 0 {
@@ -129,22 +133,28 @@ var defaultRuntime = &Runtime{
 	ownedClientCounts: make(map[string]int),
 }
 
-// writeAffinityFamily groups lease contention families. WeCredit, Trustfin, and
-// api-engine SMS share Marketing SQL Server writers; ZapCash Core stays opposite.
-func writeAffinityFamily(client string) string {
-	switch strings.ToLower(strings.TrimSpace(client)) {
+// writeAffinityFamily groups writer leases by business client. CSV lane keys
+// carry that client in the registered channel rather than the client field.
+func writeAffinityFamily(lane string) string {
+	client, channel, _ := strings.Cut(strings.ToLower(strings.TrimSpace(lane)), ":")
+	if client == csvfallback.AsyncClient && channel != "" {
+		if csvLane, err := csvfallback.ResolveLane(channel); err == nil {
+			client = strings.ToLower(csvLane.Client)
+		}
+	}
+	switch client {
 	case "wecredit", "trustfin", "api-engine-wecredit", "api-engine-trustfin":
 		return "wecredit"
 	case "zapcash":
 		return "zapcash"
 	default:
-		return strings.ToLower(strings.TrimSpace(client))
+		return client
 	}
 }
 
 // WriteAffinityFamilyForTest exposes Marketing vs ZapCash lease grouping.
-func WriteAffinityFamilyForTest(client string) string {
-	return writeAffinityFamily(client)
+func WriteAffinityFamilyForTest(lane string) string {
+	return writeAffinityFamily(lane)
 }
 
 // preferredWriteClientAffinity picks a stable client preference from hostname so
@@ -187,7 +197,7 @@ func Start(ctx context.Context) error {
 	if runtime.redis == nil {
 		return fmt.Errorf("async persistence configured but Redis is unavailable")
 	}
-	needsMarketing, needsTrustfinMarketing, needsCore := asyncLaneDatabaseNeeds()
+	needsMarketing, needsTrustfinMarketing, needsCore, needsTech := asyncLaneDatabaseNeeds()
 	if needsMarketing && database.DBMarketing == nil {
 		return fmt.Errorf("async persistence configured but Marketing database is unavailable")
 	}
@@ -196,6 +206,9 @@ func Start(ctx context.Context) error {
 	}
 	if needsCore && database.DBZapCashV1 == nil {
 		return fmt.Errorf("async persistence configured but ZapCash Core database is unavailable")
+	}
+	if needsTech && database.DBtechWrite == nil {
+		return fmt.Errorf("async persistence configured but communication Tech database is unavailable")
 	}
 	if err := VerifyRedisSafety(ctx, runtime.redis, config.Configs.RedisAddress); err != nil {
 		return err
@@ -297,7 +310,7 @@ func (r *Runtime) runLeaseContender(stream, lane, mapper string) {
 	ticker := time.NewTicker(writerLeaseRetry)
 	defer ticker.Stop()
 	preferClient := preferredWriteClientAffinity()
-	laneClient := writeAffinityFamily(strings.SplitN(lane, ":", 2)[0])
+	laneClient := writeAffinityFamily(lane)
 	nextCrossClientTry := time.Time{}
 
 	for {
@@ -830,7 +843,7 @@ func businessIdentity(record Record) string {
 	if IsZapCashCoreMapper(record.Mapper) {
 		return record.Mapper + "\x00" + strings.TrimSpace(record.CommID)
 	}
-	if IsApiEngineSMSMapper(record.Mapper) {
+	if IsApiEngineSMSMapper(record.Mapper) || IsCsvFallbackMapper(record.Mapper) {
 		return record.Mapper + "\x00" + strings.TrimSpace(record.EventID)
 	}
 	canonical := strings.ToLower(strings.TrimSpace(record.Source)) + "\x00" +
@@ -840,13 +853,17 @@ func businessIdentity(record Record) string {
 }
 
 // asyncLaneDatabaseNeeds reports which SQL pools enabled async lanes require.
-func asyncLaneDatabaseNeeds() (needsMarketing, needsTrustfinMarketing, needsCore bool) {
+func asyncLaneDatabaseNeeds() (needsMarketing, needsTrustfinMarketing, needsCore, needsTech bool) {
 	for key := range supportedChannels {
 		parts := strings.SplitN(key, ":", 2)
 		if len(parts) != 2 || !AsyncEnabled(parts[0], parts[1]) {
 			continue
 		}
 
+		if strings.EqualFold(parts[0], "csvfallback") {
+			needsTech = true
+			continue
+		}
 		if strings.EqualFold(parts[0], "zapcash") {
 			needsCore = true
 			continue
@@ -858,7 +875,7 @@ func asyncLaneDatabaseNeeds() (needsMarketing, needsTrustfinMarketing, needsCore
 		needsMarketing = true
 	}
 
-	return needsMarketing, needsTrustfinMarketing, needsCore
+	return needsMarketing, needsTrustfinMarketing, needsCore, needsTech
 }
 
 func businessLockKey(lane string, record Record) string {

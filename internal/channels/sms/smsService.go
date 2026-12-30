@@ -42,6 +42,7 @@ type SendSmsResult struct {
 	Processed         bool
 	AckSQS            bool
 	Accepted          bool
+	Outcome           string
 	Held              bool // COMM_SEND_PAUSE hold: no vendor hit and caller must not ACK SQS
 	ResolvedVendor    string
 	ResolvedTemplate  string
@@ -62,6 +63,11 @@ func SendSmsByProcess(msg sdkModels.CommApiRequestBody) (SendSmsResult, error) {
 }
 
 func SendSmsByProcessWithContext(ctx context.Context, msg sdkModels.CommApiRequestBody) (SendSmsResult, error) {
+	return SendSmsWithAttemptGuard(ctx, msg, nil)
+}
+
+// SendSmsWithAttemptGuard runs the guard after validation and before the provider request.
+func SendSmsWithAttemptGuard(ctx context.Context, msg sdkModels.CommApiRequestBody, beforeAttempt func() error) (SendSmsResult, error) {
 	req := smsRequestFromMessage(msg)
 	if decision := smspolicy.Evaluate(msg.Source, msg.SourceRowId, msg.Channel, msg.CampaignDate, smspolicy.Now()); !decision.Allowed() {
 		return complianceBlockedResult(msg, req, decision)
@@ -182,6 +188,12 @@ func SendSmsByProcessWithContext(ctx context.Context, msg sdkModels.CommApiReque
 	// WaitFor inside vendor APIs can still cross the boundary (same rare gap as WeCredit SMS policy).
 	if decision := channelHelper.EvaluateZapCashSendCutoff(msg.Client); !decision.Allowed() {
 		return zapCashSendCutoffBlockedResult(msg, req, decision)
+	}
+
+	if beforeAttempt != nil {
+		if err := beforeAttempt(); err != nil {
+			return SendSmsResult{}, err
+		}
 	}
 
 	hitAt := time.Now()
@@ -372,6 +384,7 @@ func buildSmsResult(msg sdkModels.CommApiRequestBody, req extapimodels.SmsReques
 		Processed:         true,
 		AckSQS:            outcome.IsTerminal(response.Outcome),
 		Accepted:          response.Outcome == outcome.Submitted,
+		Outcome:           response.Outcome,
 		ResolvedVendor:    msg.Vendor,
 		ResolvedTemplate:  strconv.FormatInt(req.DltTemplateId, 10),
 		TemplateVariables: req.TemplateVariables,

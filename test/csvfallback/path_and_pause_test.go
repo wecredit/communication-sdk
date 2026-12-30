@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go/service/sqs"
 	"github.com/wecredit/communication-sdk/config"
 	"github.com/wecredit/communication-sdk/internal/csvfallback"
 	"github.com/wecredit/communication-sdk/sdk/models"
@@ -127,13 +128,20 @@ func TestRunPublishPausesFinalPartialBatchAtCutoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checks := 0
 	result, err := csvfallback.RunPublish(context.Background(), csvfallback.PublishOptions{
 		CSVPath:   path,
 		JobName:   "cutoff-job",
-		DryRun:    true,
-		Resume:    false,
+		QueueURL:  "https://sqs.example/cutoff",
+		SQS:       &sqs.SQS{}, // The publisher must pause without attempting a send.
 		BatchSize: 100,
-		Now:       func() time.Time { return time.Date(2026, 12, 12, 20, 5, 0, 0, loc) },
+		Now: func() time.Time {
+			checks++
+			if checks == 1 {
+				return time.Date(2026, 12, 12, 19, 59, 59, 0, loc)
+			}
+			return time.Date(2026, 12, 12, 20, 0, 0, 0, loc)
+		},
 	})
 	if err != nil {
 		t.Fatal(err)

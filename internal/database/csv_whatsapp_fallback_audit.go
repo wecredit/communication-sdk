@@ -1,9 +1,7 @@
 package database
 
 import (
-	"fmt"
 	"strings"
-	"time"
 
 	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
 	"gorm.io/gorm"
@@ -33,20 +31,7 @@ func CsvWhatsappFallbackAuditTable() string {
 
 // CsvWhatsappFallbackAuditExists reports whether EventId already has an audit row.
 func CsvWhatsappFallbackAuditExists(db *gorm.DB, eventID string) (bool, error) {
-	if db == nil {
-		return false, fmt.Errorf("communication database unavailable")
-	}
-	eventID = strings.TrimSpace(eventID)
-	if eventID == "" {
-		return false, fmt.Errorf("eventId is required")
-	}
-	table := CsvWhatsappFallbackAuditTable()
-	var count int64
-	err := db.Table(table).Where("EventId = ?", eventID).Count(&count).Error
-	if err != nil {
-		return false, fmt.Errorf("csvfallback audit exists: %w", err)
-	}
-	return count > 0, nil
+	return CsvFallbackAuditExists(db, CsvWhatsappFallbackAuditTable(), eventID)
 }
 
 // IsMySQLTooManyConnections reports MySQL 1040 from driver or wrapped text.
@@ -79,74 +64,7 @@ const csvFallbackAuditInsertAttempts = 3
 // MySQL 1040 / transient connection errors retry briefly so a multi-lakh drain
 // does not immediately hold-ACK every message under pool pressure.
 func InsertCsvWhatsappFallbackAudit(db *gorm.DB, data sdkModels.CommApiRequestBody, output map[string]interface{}) error {
-	if db == nil {
-		return fmt.Errorf("communication database unavailable for csvfallback audit")
-	}
-
-	jobName, lineNo := csvFallbackJobLine(data)
-
-	status := "FAILED"
-	if csvFallbackMapBool(output, "IsSent") {
-		status = "SENT"
-	}
-
-	row := map[string]interface{}{
-		"JobName":        jobName,
-		"LineNo":         lineNo,
-		"EventId":        strings.TrimSpace(data.EventId),
-		"CommId":         strings.TrimSpace(data.CommId),
-		"Process":        strings.TrimSpace(data.ProcessName),
-		"Phone":          strings.TrimSpace(data.Mobile),
-		"Vendor":         strings.TrimSpace(data.Vendor),
-		"TemplateName":   strings.TrimSpace(data.TemplateReference),
-		"AppId":          strings.TrimSpace(data.AppId),
-		"VariablesValue": strings.TrimSpace(data.TemplateVariableValues),
-		"Link":           strings.TrimSpace(data.PaymentLink),
-		"Tag1":           strings.TrimSpace(data.Tag1),
-		"Tag2":           strings.TrimSpace(data.Tag2),
-		"DynamicMobile":  strings.TrimSpace(data.DynamicMobile),
-		"BatchId":        strings.TrimSpace(data.BatchId),
-		"UploadedBy":     strings.TrimSpace(data.UploadedBy),
-		"Status":         status,
-	}
-	if output != nil {
-		if v := csvFallbackMapString(output, "TransactionId"); v != "" {
-			row["ProviderMessageId"] = v
-		}
-		if v := csvFallbackMapString(output, "ResponseMessage"); v != "" {
-			msg := v
-			if len(msg) > 500 {
-				msg = msg[:500]
-			}
-			row["ErrorMessage"] = msg
-			if status == "FAILED" {
-				code := msg
-				if len(code) > 64 {
-					code = code[:64]
-				}
-				row["ErrorCode"] = code
-			}
-		}
-		if v := csvFallbackMapString(output, "AppId"); v != "" {
-			row["AppId"] = v
-		}
-	}
-
-	var last error
-	for attempt := 1; attempt <= csvFallbackAuditInsertAttempts; attempt++ {
-		last = InsertData(CsvWhatsappFallbackAuditTable(), db, row)
-		if last == nil {
-			return nil
-		}
-		if strings.Contains(strings.ToLower(last.Error()), "duplicate") {
-			return nil
-		}
-		if !isMySQLTransientConn(last) || attempt == csvFallbackAuditInsertAttempts {
-			return last
-		}
-		time.Sleep(time.Duration(50*attempt) * time.Millisecond)
-	}
-	return last
+	return InsertCsvFallbackAudit(db, CsvWhatsappFallbackAuditTable(), data, output)
 }
 
 // csvFallbackJobLine prefers SourceRowId for LineNo; JobName comes from EventId when shaped

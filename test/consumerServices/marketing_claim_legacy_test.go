@@ -144,6 +144,18 @@ func (s *marketingClaimRedis) serve(conn net.Conn) {
 			} else {
 				_, _ = fmt.Fprintf(writer, "$%d\r\n%s\r\n", len(value), value)
 			}
+		case "HSET":
+			if s.hashes[args[1]] == nil {
+				s.hashes[args[1]] = map[string]string{}
+			}
+			added := 0
+			for i := 2; i+1 < len(args); i += 2 {
+				if _, ok := s.hashes[args[1]][args[i]]; !ok {
+					added++
+				}
+				s.hashes[args[1]][args[i]] = args[i+1]
+			}
+			_, _ = fmt.Fprintf(writer, ":%d\r\n", added)
 		case "HSETNX":
 			if s.hashes[args[1]] == nil {
 				s.hashes[args[1]] = map[string]string{}

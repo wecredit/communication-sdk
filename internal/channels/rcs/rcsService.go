@@ -50,6 +50,11 @@ func ApplyRcsResponseDefaults(response *extapimodels.RcsResponse, msg sdkModels.
 }
 
 func SendRcsByProcess(msg sdkModels.CommApiRequestBody) (SendRcsResult, error) {
+	return SendRcsWithAttemptGuard(msg, nil)
+}
+
+// SendRcsWithAttemptGuard runs the guard after validation and before the provider request.
+func SendRcsWithAttemptGuard(msg sdkModels.CommApiRequestBody, beforeAttempt func() error) (SendRcsResult, error) {
 	templateDetails, found := cache.GetCache().GetMappedData(cache.TemplateDetailsData)
 	if !found {
 		return SendRcsResult{}, errors.New("template data not found in cache")
@@ -130,6 +135,11 @@ func SendRcsByProcess(msg sdkModels.CommApiRequestBody) (SendRcsResult, error) {
 		}
 	}
 	if shouldHitVendor {
+		if beforeAttempt != nil {
+			if err := beforeAttempt(); err != nil {
+				return SendRcsResult{}, err
+			}
+		}
 		switch msg.Vendor {
 		case variables.TIMES:
 			response = timesRcs.HitTimesRcsApi(req)

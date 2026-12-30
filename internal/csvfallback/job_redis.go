@@ -29,9 +29,11 @@ const (
 
 // JobState is the Redis hash for a CSV publish job.
 type JobState struct {
+	JobName        string // Response name for a newly started job, including isolated dry runs.
 	FilePath       string
 	S3Key          string
 	Bucket         string
+	Lane           string
 	Status         string
 	RunID          string
 	LastLineNo     int64
@@ -108,6 +110,7 @@ func LoadJobState(ctx context.Context, rdb *goredis.Client, jobName string) (Job
 	state.FilePath = vals["filePath"]
 	state.S3Key = vals["s3Key"]
 	state.Bucket = vals["bucket"]
+	state.Lane = vals["lane"]
 	state.Status = vals["status"]
 	state.RunID = vals["runId"]
 	state.UpdatedOn = vals["updatedOn"]
@@ -127,6 +130,7 @@ func saveJobFields(state JobState) map[string]interface{} {
 		"filePath":       state.FilePath,
 		"s3Key":          state.S3Key,
 		"bucket":         state.Bucket,
+		"lane":           state.Lane,
 		"status":         state.Status,
 		"runId":          state.RunID,
 		"lastLineNo":     strconv.FormatInt(state.LastLineNo, 10),
@@ -178,13 +182,22 @@ var saveJobIfOwnerScript = goredis.NewScript(saveJobIfOwnerLua)
 // Returns ErrRunLockNotOwned when the lock was lost/stolen (no write). Blank token
 // falls back to SaveJobState (dry-run / tests without a lock).
 func SaveJobStateIfOwner(ctx context.Context, rdb *goredis.Client, jobName, token string, state JobState) error {
-	if rdb == nil {
-		return fmt.Errorf("redis client not initialized")
-	}
 	if strings.TrimSpace(token) == "" {
 		return SaveJobState(ctx, rdb, jobName, state)
 	}
+	return saveJobStateWithLock(ctx, rdb, jobName, token, saveJobFields(state))
+}
+
+func saveStartedJob(ctx context.Context, rdb *goredis.Client, jobName, token string, state JobState) error {
 	fields := saveJobFields(state)
+	fields["pauseRequested"] = "0"
+	return saveJobStateWithLock(ctx, rdb, jobName, token, fields)
+}
+
+func saveJobStateWithLock(ctx context.Context, rdb *goredis.Client, jobName, token string, fields map[string]interface{}) error {
+	if rdb == nil {
+		return fmt.Errorf("redis client not initialized")
+	}
 	// ARGV: token, field1, val1, field2, val2, ..., pexpire_ms
 	argv := make([]interface{}, 0, 2+len(fields)*2)
 	argv = append(argv, token)

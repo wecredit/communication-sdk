@@ -17,6 +17,7 @@ type Row struct {
 	Vendor            string
 	TemplateName      string
 	AppId             string
+	TemplateReference string // SMS DLT / template ref
 	VariablesValue    string
 	Link              string
 	Tag1              string
@@ -27,14 +28,41 @@ type Row struct {
 	Base              string
 	BatchId           string
 	UploadedBy        string
-	SkipReason        string
-}
 
-var requiredHeaders = []string{"Process", "Phone"}
+	// ZapCash collection fields (WhatsApp, RCS, PUSH, IVR lanes)
+	Stage              float64
+	ApplicationNumber  string
+	CustomerName       string
+	CampaignDate       string
+	CollectionSlot     string
+	EmiAmount          string
+	DueDate            string
+	PaymentLink        string
+	TotalPayableAmount string
+	TodayPayableAmount string
+	SavingAmount       string
+	BounceCharge       string
+	ProcessName        string
+
+	// ZapCash PUSH fields; DeviceTokens is pipe- or semicolon-separated.
+	DeviceTokens      []string
+	UserId            string
+	NotificationEvent string
+	DeepLink          string
+	Description       string
+
+	SkipReason string
+}
 
 // StreamRows yields data rows from a CSV reader starting after afterLineNo.
 // lineNo is 1-based among data rows (header is not counted).
+// schema defaults to SchemaMarketingWA when blank.
 func StreamRows(r io.Reader, afterLineNo int64, visit func(Row) error) error {
+	return StreamRowsForSchema(r, afterLineNo, SchemaMarketingWA, visit)
+}
+
+// StreamRowsForSchema is StreamRows with an explicit schema kind.
+func StreamRowsForSchema(r io.Reader, afterLineNo int64, schema string, visit func(Row) error) error {
 	cr := csv.NewReader(r)
 	// Allow missing trailing optional columns; col() already treats absent fields as "".
 	cr.FieldsPerRecord = -1
@@ -45,7 +73,7 @@ func StreamRows(r io.Reader, afterLineNo int64, visit func(Row) error) error {
 	if err != nil {
 		return fmt.Errorf("read csv header: %w", err)
 	}
-	idx, err := mapHeaders(header)
+	idx, err := mapHeaders(header, schema)
 	if err != nil {
 		return err
 	}
@@ -63,14 +91,25 @@ func StreamRows(r io.Reader, afterLineNo int64, visit func(Row) error) error {
 		if lineNo <= afterLineNo {
 			continue
 		}
-		row := parseRow(lineNo, rec, idx)
+		row := parseRow(lineNo, rec, idx, schema)
 		if err := visit(row); err != nil {
 			return err
 		}
 	}
 }
 
-func mapHeaders(header []string) (map[string]int, error) {
+func requiredHeadersForSchema(schema string) []string {
+	switch strings.TrimSpace(schema) {
+	case SchemaMarketingSMS:
+		return []string{"Process", "Phone"}
+	case SchemaZapCash:
+		return []string{"Phone", "Stage"}
+	default:
+		return []string{"Process", "Phone"}
+	}
+}
+
+func mapHeaders(header []string, schema string) (map[string]int, error) {
 	idx := make(map[string]int, len(header))
 	for i, h := range header {
 		name := strings.TrimSpace(h)
@@ -81,7 +120,7 @@ func mapHeaders(header []string) (map[string]int, error) {
 		}
 		idx[strings.ToLower(name)] = i
 	}
-	for _, req := range requiredHeaders {
+	for _, req := range requiredHeadersForSchema(schema) {
 		if _, ok := idx[strings.ToLower(req)]; !ok {
 			return nil, fmt.Errorf("csv missing required column %s", req)
 		}
@@ -97,32 +136,87 @@ func col(rec []string, idx map[string]int, name string) string {
 	return strings.TrimSpace(rec[i])
 }
 
-func parseRow(lineNo int64, rec []string, idx map[string]int) Row {
+func parseRow(lineNo int64, rec []string, idx map[string]int, schema string) Row {
 	row := Row{
-		LineNo:         lineNo,
-		Process:        col(rec, idx, "Process"),
-		Phone:          normalizePhone(col(rec, idx, "Phone")),
-		Vendor:         col(rec, idx, "Vendor"),
-		TemplateName:   col(rec, idx, "TemplateName"),
-		AppId:          col(rec, idx, "AppId"),
-		VariablesValue: col(rec, idx, "VariablesValue"),
-		Link:           col(rec, idx, "Link"),
-		Tag1:           col(rec, idx, "Tag1"),
-		Tag2:           col(rec, idx, "Tag2"),
-		DynamicMobile:  col(rec, idx, "DynamicMobile"),
-		Base:           col(rec, idx, "Base"),
-		BatchId:        col(rec, idx, "BatchId"),
-		UploadedBy:     col(rec, idx, "UploadedBy"),
+		LineNo:             lineNo,
+		Process:            col(rec, idx, "Process"),
+		Phone:              normalizePhone(col(rec, idx, "Phone")),
+		Vendor:             col(rec, idx, "Vendor"),
+		TemplateName:       col(rec, idx, "TemplateName"),
+		AppId:              col(rec, idx, "AppId"),
+		TemplateReference:  firstNonEmpty(col(rec, idx, "TemplateReference"), col(rec, idx, "DltTemplateId")),
+		VariablesValue:     col(rec, idx, "VariablesValue"),
+		Link:               firstNonEmpty(col(rec, idx, "Link"), col(rec, idx, "PaymentLink")),
+		Tag1:               col(rec, idx, "Tag1"),
+		Tag2:               col(rec, idx, "Tag2"),
+		DynamicMobile:      col(rec, idx, "DynamicMobile"),
+		Base:               col(rec, idx, "Base"),
+		BatchId:            col(rec, idx, "BatchId"),
+		UploadedBy:         col(rec, idx, "UploadedBy"),
+		ApplicationNumber:  firstNonEmpty(col(rec, idx, "ApplicationNumber"), col(rec, idx, "LoanId")),
+		CustomerName:       col(rec, idx, "CustomerName"),
+		CampaignDate:       col(rec, idx, "CampaignDate"),
+		CollectionSlot:     col(rec, idx, "CollectionSlot"),
+		EmiAmount:          col(rec, idx, "EmiAmount"),
+		DueDate:            col(rec, idx, "DueDate"),
+		PaymentLink:        firstNonEmpty(col(rec, idx, "PaymentLink"), col(rec, idx, "Link")),
+		TotalPayableAmount: col(rec, idx, "TotalPayableAmount"),
+		TodayPayableAmount: col(rec, idx, "TodayPayableAmount"),
+		SavingAmount:       col(rec, idx, "SavingAmount"),
+		BounceCharge:       col(rec, idx, "BounceCharge"),
+		ProcessName:        col(rec, idx, "ProcessName"),
+		DeviceTokens:       splitDeviceTokens(col(rec, idx, "DeviceTokens")),
+		UserId:             col(rec, idx, "UserId"),
+		NotificationEvent:  col(rec, idx, "NotificationEvent"),
+		DeepLink:           col(rec, idx, "DeepLink"),
+		Description:        col(rec, idx, "Description"),
 	}
-	if row.Process == "" {
-		row.SkipReason = "blank process"
-		return row
-	}
+
 	// Digits-only after normalizePhone; require Indian mobile length + leading 6–9.
 	if len(row.Phone) != 10 || row.Phone[0] < '6' || row.Phone[0] > '9' {
 		row.SkipReason = "invalid phone"
 		return row
 	}
+
+	switch strings.TrimSpace(schema) {
+	case SchemaZapCash:
+		stageRaw := col(rec, idx, "Stage")
+		if stageRaw == "" {
+			row.SkipReason = "blank stage"
+			return row
+		}
+		stage, err := strconv.ParseFloat(stageRaw, 64)
+		if err != nil || stage <= 0 {
+			row.SkipReason = "invalid stage"
+			return row
+		}
+		row.Stage = stage
+		if row.CollectionSlot == "" {
+			row.CollectionSlot = "slot-1"
+		}
+		if row.ProcessName == "" {
+			row.ProcessName = "zapcash"
+		}
+	case SchemaMarketingSMS:
+		if row.Process == "" {
+			row.SkipReason = "blank process"
+			return row
+		}
+		if strings.TrimSpace(row.Vendor) == "" {
+			row.SkipReason = "blank vendor"
+			return row
+		}
+		if strings.TrimSpace(row.TemplateReference) == "" {
+			row.SkipReason = "blank templateReference"
+			return row
+		}
+	default:
+		if row.Process == "" {
+			row.SkipReason = "blank process"
+			return row
+		}
+	}
+
 	if v := col(rec, idx, "isFollowUpMessage"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			row.IsFollowUpMessage = n
@@ -136,6 +230,29 @@ func parseRow(lineNo int64, rec []string, idx map[string]int) Row {
 		}
 	}
 	return row
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func splitDeviceTokens(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.FieldsFunc(raw, func(r rune) bool { return r == '|' || r == ';' })
+	tokens := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if token := strings.TrimSpace(part); token != "" {
+			tokens = append(tokens, token)
+		}
+	}
+	return tokens
 }
 
 func normalizePhone(raw string) string {

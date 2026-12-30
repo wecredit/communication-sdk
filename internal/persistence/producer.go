@@ -37,11 +37,20 @@ type producerRedis interface {
 }
 
 const cappedXAddScript = `
+local receipt = KEYS[2]
+if receipt then
+  local id = redis.call("GET", receipt)
+  if id then return id end
+end
 if redis.call("XLEN", KEYS[1]) >= tonumber(ARGV[1]) then
   return false
 end
-return redis.call("XADD", KEYS[1], "*", unpack(ARGV, 2))
+local id = redis.call("XADD", KEYS[1], "*", unpack(ARGV, receipt and 3 or 2))
+if receipt then redis.call("SET", receipt, id, "EX", ARGV[2]) end
+return id
 `
+
+const csvAuditReceiptTTL = 24 * time.Hour
 
 var admissionVerifyEvery = 5 * time.Second
 
@@ -156,13 +165,22 @@ func (p *Producer) WaitForCapacity(ctx context.Context, client, channel string) 
 	}
 }
 
-// EnqueueDurably retries only the persistence append. The caller must seal the
-// provider terminal before entering this method, so no retry can re-hit a
-// provider. It returns only after XADD succeeds or the caller shuts down.
+// EnqueueDurably retries only the persistence append. The caller must already
+// have guarded the provider attempt against redelivery.
 func EnqueueDurably(ctx context.Context, record Record) (string, error) {
+	return enqueueDurably(ctx, record, "")
+}
+
+// EnqueueCsvFallbackWithoutSeal appends the known outcome and records proof of
+// enqueue for redelivery in the same Redis operation.
+func EnqueueCsvFallbackWithoutSeal(ctx context.Context, record Record) (string, error) {
+	return enqueueDurably(ctx, record, csvAuditReceiptKey(record.Channel, record.EventID))
+}
+
+func enqueueDurably(ctx context.Context, record Record, receipt string) (string, error) {
 	backoff := time.Second
 	for {
-		id, err := Enqueue(ctx, record)
+		id, err := defaultProducer.enqueue(ctx, record, receipt)
 		if err == nil {
 			return id, nil
 		}
@@ -213,6 +231,10 @@ func (p *Producer) CanAccept(ctx context.Context, client, channel string) error 
 }
 
 func (p *Producer) Enqueue(ctx context.Context, record Record) (string, error) {
+	return p.enqueue(ctx, record, "")
+}
+
+func (p *Producer) enqueue(ctx context.Context, record Record, receipt string) (string, error) {
 	if p == nil || p.redis == nil {
 		metrics.CountByReason("CommWriteXAddFailure", channelKey(record.Client, record.Channel), "redis_unavailable", 1)
 		return "", fmt.Errorf("commwrite Redis is unavailable")
@@ -236,13 +258,18 @@ func (p *Producer) Enqueue(ctx context.Context, record Record) (string, error) {
 
 	limit := (budget*80 + 99) / 100
 	values := record.streamValues()
-	args := make([]interface{}, 1, 1+len(values)*2)
-	args[0] = limit
+	keys := []string{stream}
+	args := make([]interface{}, 0, 2+len(values)*2)
+	args = append(args, limit)
+	if receipt != "" {
+		keys = append(keys, receipt)
+		args = append(args, int64(csvAuditReceiptTTL/time.Second))
+	}
 	for key, value := range values {
 		args = append(args, key, value)
 	}
 
-	id, err := p.redis.Eval(ctx, cappedXAddScript, []string{stream}, args...).Text()
+	id, err := p.redis.Eval(ctx, cappedXAddScript, keys, args...).Text()
 	if err == redis.Nil {
 		_ = p.applyHighWater(record.Client, record.Channel, stream, limit, budget)
 		return "", ErrStreamHighWater
@@ -253,6 +280,19 @@ func (p *Producer) Enqueue(ctx context.Context, record Record) (string, error) {
 	}
 
 	return id, nil
+}
+
+// CsvFallbackAuditQueued reports whether the unsealed result reached the stream.
+func CsvFallbackAuditQueued(ctx context.Context, channel, eventID string) (bool, error) {
+	if commredis.RDB == nil {
+		return false, fmt.Errorf("commwrite Redis is unavailable")
+	}
+	found, err := commredis.RDB.Exists(ctx, csvAuditReceiptKey(channel, eventID)).Result()
+	return found > 0, err
+}
+
+func csvAuditReceiptKey(channel, eventID string) string {
+	return streamPrefix(channelKey("csvfallback", channel)) + ":audit-queued:" + strings.TrimSpace(eventID)
 }
 
 func (p *Producer) applyHighWater(client, channel, stream string, length, budget int64) error {
@@ -355,16 +395,24 @@ func streamBudget(client, channel string) int64 {
 }
 
 var supportedChannels = map[string]string{
-	"wecredit:sms":            MapperMarketingSMS,
-	"wecredit:whatsapp":       MapperMarketingWhatsapp,
-	"trustfin:whatsapp":       MapperMarketingWhatsapp,
-	"trustfin:sms":            MapperMarketingSMS,
-	"api-engine-wecredit:sms": MapperApiEngineSMS,
-	"api-engine-trustfin:sms": MapperApiEngineSMS,
-	"zapcash:rcs":             MapperZapCashRcsCore,
-	"zapcash:whatsapp":        MapperZapCashWhatsappCore,
-	"zapcash:ivr":             MapperZapCashIvrCore,
-	"zapcash:push":            MapperZapCashPushCore,
+	"wecredit:sms":                  MapperMarketingSMS,
+	"wecredit:whatsapp":             MapperMarketingWhatsapp,
+	"trustfin:whatsapp":             MapperMarketingWhatsapp,
+	"trustfin:sms":                  MapperMarketingSMS,
+	"api-engine-wecredit:sms":       MapperApiEngineSMS,
+	"api-engine-trustfin:sms":       MapperApiEngineSMS,
+	"zapcash:rcs":                   MapperZapCashRcsCore,
+	"zapcash:whatsapp":              MapperZapCashWhatsappCore,
+	"zapcash:ivr":                   MapperZapCashIvrCore,
+	"zapcash:push":                  MapperZapCashPushCore,
+	"csvfallback:wecredit-whatsapp": MapperCsvFallback,
+	"csvfallback:wecredit-sms":      MapperCsvFallback,
+	"csvfallback:trustfin-whatsapp": MapperCsvFallback,
+	"csvfallback:trustfin-sms":      MapperCsvFallback,
+	"csvfallback:zapcash-whatsapp":  MapperCsvFallback,
+	"csvfallback:zapcash-rcs":       MapperCsvFallback,
+	"csvfallback:zapcash-push":      MapperCsvFallback,
+	"csvfallback:zapcash-ivr":       MapperCsvFallback,
 }
 
 // SupportedChannelMapperForTest exposes async lane registration for unit tests.

@@ -45,6 +45,18 @@ func TestWeCreditSMSCampaignDateAndCutoff(t *testing.T) {
 	}
 }
 
+func TestCsvFallbackSMSFollowsWeCreditCutoff(t *testing.T) {
+	if got := smspolicy.Evaluate("csvfallback", 7, "SMS", "2026-08-23", istTime(t, "2026-08-23 20:00:00")); got.Code != smspolicy.DecisionCutoff {
+		t.Fatalf("csvfallback at 20:00 decision = %s, want cutoff", got.Code)
+	}
+	if got := smspolicy.Evaluate("csvfallback", 7, "SMS", "2026-08-22", istTime(t, "2026-08-23 09:00:00")); got.Code != smspolicy.DecisionExpired {
+		t.Fatalf("csvfallback stale CampaignDate decision = %s, want expired", got.Code)
+	}
+	if got := smspolicy.Evaluate("csvfallback", 7, "WHATSAPP", "", istTime(t, "2026-08-23 21:00:00")); !got.Allowed() {
+		t.Fatalf("csvfallback WhatsApp decision = %s, want allowed", got.Code)
+	}
+}
+
 func TestNonMarketingSMSIsUnaffected(t *testing.T) {
 	got := smspolicy.Evaluate("", 0, "SMS", "", istTime(t, "2026-08-23 21:00:00"))
 	if !got.Allowed() {

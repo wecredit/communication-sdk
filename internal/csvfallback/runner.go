@@ -7,11 +7,9 @@ import (
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
-	"github.com/wecredit/communication-sdk/config"
 	internalredis "github.com/wecredit/communication-sdk/internal/redis"
 	"github.com/wecredit/communication-sdk/sdk/queue"
 	"github.com/wecredit/communication-sdk/sdk/utils"
-	"github.com/wecredit/communication-sdk/sdk/variables"
 )
 
 // StartRequest is the admin/API payload to begin or resume a publish job.
@@ -22,11 +20,13 @@ type StartRequest struct {
 	Bucket  string `json:"bucket"`
 	DryRun  bool   `json:"dryRun"`
 	// Resume defaults to true when nil (continue from Redis lastLineNo).
-	Resume *bool `json:"resume"`
-	Batch  int   `json:"batch"`
+	Resume *bool  `json:"resume"`
+	Batch  int    `json:"batch"`
 	Client string `json:"client"`
+	// Lane selects client/channel/schema/queue (default wecredit-whatsapp).
+	Lane string `json:"lane"`
 	// ReplaceUpload is set by multipart when a new CSV was just written for this jobName.
-	// When true and Redis status is DONE, resume defaults to false so the new file is published.
+	// A replacement starts from line zero even when resume=true.
 	ReplaceUpload bool `json:"-"`
 	// ObjectStore optional override (tests); production uses queue.S3Client.
 	ObjectStore ObjectStore `json:"-"`
@@ -39,6 +39,8 @@ func (r StartRequest) resumeOrDefault() bool {
 	return *r.Resume
 }
 
+const dryRunJobPrefix = "dry-run-"
+
 // StartJob validates inputs, acquires the run lock, and runs RunPublish in a background goroutine.
 // Row source priority: s3Key → multipart/local csvPath → Redis s3Key → Redis filePath.
 func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
@@ -48,16 +50,43 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		return state, err
 	}
 	req.JobName = jobName
+	if strings.HasPrefix(jobName, dryRunJobPrefix) {
+		return state, fmt.Errorf("job names starting with %s are reserved for dry-run results", dryRunJobPrefix)
+	}
 
 	rdb := internalredis.RDB
 	if rdb == nil {
 		return state, fmt.Errorf("redis client not initialized")
 	}
 
-	existing, err := LoadJobState(ctx, rdb, req.JobName)
+	stateName := jobName
+	if req.DryRun {
+		stateName = dryRunJobPrefix + NewRunID()
+	}
+	lockToken, acquired, err := TryAcquireRunLock(ctx, rdb, stateName)
 	if err != nil {
 		return state, err
 	}
+	if !acquired {
+		return state, fmt.Errorf("job %s is already running", jobName)
+	}
+	started := false
+	defer func() {
+		if !started {
+			_ = ReleaseRunLock(context.Background(), rdb, stateName, lockToken)
+		}
+	}()
+
+	existing, err := LoadJobState(ctx, rdb, jobName)
+	if err != nil {
+		return state, err
+	}
+
+	lane, err := ResolveStartLane(req.Lane, StoredJobLane(existing))
+	if err != nil {
+		return state, err
+	}
+	req.Lane = lane.ID
 
 	s3Key := strings.TrimSpace(req.S3Key)
 	bucket := strings.TrimSpace(req.Bucket)
@@ -65,14 +94,17 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 
 	switch {
 	case s3Key != "":
-		if err := ValidateAllowedS3Key(req.JobName, s3Key); err != nil {
+		if bucket == "" && s3Key == existing.S3Key {
+			bucket = existing.Bucket
+		}
+		if err := ValidateAllowedS3Key(lane, req.JobName, s3Key); err != nil {
 			return state, err
 		}
 		if bucket == "" {
 			bucket = FallbackS3Bucket()
 		}
 		if bucket == "" {
-			return state, fmt.Errorf("CSV_WHATSAPP_FALLBACK_S3_BUCKET is required for s3Key")
+			return state, fmt.Errorf("%s is required for s3Key", S3BucketEnvName)
 		}
 	case csvPath != "":
 		resolvedPath, resolveErr := ResolveAllowedCSVPath(csvPath)
@@ -86,11 +118,11 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		if bucket == "" {
 			bucket = FallbackS3Bucket()
 		}
-		if err := ValidateAllowedS3Key(req.JobName, s3Key); err != nil {
+		if err := ValidateAllowedS3Key(lane, req.JobName, s3Key); err != nil {
 			return state, err
 		}
 		if bucket == "" {
-			return state, fmt.Errorf("CSV_WHATSAPP_FALLBACK_S3_BUCKET is required for s3Key")
+			return state, fmt.Errorf("%s is required for s3Key", S3BucketEnvName)
 		}
 	case strings.TrimSpace(existing.FilePath) != "":
 		resolvedPath, resolveErr := ResolveAllowedCSVPath(existing.FilePath)
@@ -104,16 +136,18 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 
 	client := strings.TrimSpace(req.Client)
 	if client == "" {
-		client = variables.WeCredit
+		client = lane.Client
 	}
-	if !strings.EqualFold(client, variables.WeCredit) {
-		return state, fmt.Errorf("only client=wecredit is supported for csv whatsapp fallback")
+	if !strings.EqualFold(client, lane.Client) {
+		return state, fmt.Errorf("lane %s requires client=%s", lane.ID, lane.Client)
 	}
 
-	resume := req.resumeOrDefault()
-	if req.ReplaceUpload && req.Resume == nil && strings.EqualFold(existing.Status, JobStatusDone) {
-		resume = false
-	}
+	// Compare the source while the stored state still points at the previous file.
+	replaced := StoredJobLane(existing) != "" && (req.ReplaceUpload ||
+		(s3Key != "" && (s3Key != existing.S3Key ||
+			(existing.Bucket != "" && bucket != existing.Bucket))) ||
+		(csvPath != "" && (existing.S3Key != "" || !SameCSVFile(existing.FilePath, csvPath))))
+	resume := req.resumeOrDefault() && !replaced && !req.DryRun
 	if RefuseDoneRestart(existing.Status, resume) {
 		return existing, fmt.Errorf(
 			"job %s is DONE; set resume=false to restart from line 0 (or re-upload), or use a new jobName",
@@ -121,41 +155,28 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		)
 	}
 
-	lockToken, acquired, err := TryAcquireRunLock(ctx, rdb, req.JobName)
-	if err != nil {
-		return state, err
-	}
-	if !acquired {
-		return state, fmt.Errorf("job %s is already running", req.JobName)
-	}
-
-	queueURL := config.Configs.AwsWeCreditCsvWhatsappQueueUrl
+	queueURL := lane.QueueURL()
 	if !req.DryRun && strings.TrimSpace(queueURL) == "" {
-		_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
-		return state, fmt.Errorf("AWS_WECREDIT_CSV_WHATSAPP_QUEUE_URL is required")
+		return state, fmt.Errorf("%s is required", lane.QueueURLEnvName())
 	}
 	if !req.DryRun && queue.SQSClient == nil {
-		_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
 		return state, fmt.Errorf("SQS client is not initialized")
 	}
 
 	store := req.ObjectStore
 	if store == nil && s3Key != "" {
 		if queue.S3Client == nil {
-			_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
 			return state, fmt.Errorf("s3 client not initialized")
 		}
 		store = S3ObjectStore{Client: queue.S3Client}
 	}
 
 	state = existing
-	if csvPath != "" {
-		state.FilePath = StoreableCSVPath(csvPath)
-	}
-	if s3Key != "" {
-		state.S3Key = s3Key
-		state.Bucket = bucket
-	}
+	state.JobName = stateName
+	state.FilePath = StoreableCSVPath(csvPath)
+	state.S3Key = s3Key
+	state.Bucket = bucket
+	state.Lane = lane.ID
 	state.Status = JobStatusRunning
 	state.UpdatedOn = time.Now().Format(time.RFC3339)
 	if !resume {
@@ -166,12 +187,7 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 	} else if strings.TrimSpace(state.RunID) == "" {
 		state.RunID = NewRunID()
 	}
-	if err := SaveJobState(ctx, rdb, req.JobName, state); err != nil {
-		_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
-		return state, err
-	}
-	if err := ClearPauseRequested(ctx, rdb, req.JobName); err != nil {
-		_ = ReleaseRunLock(ctx, rdb, req.JobName, lockToken)
+	if err := saveStartedJob(ctx, rdb, stateName, lockToken, state); err != nil {
 		return state, err
 	}
 	state.PauseRequested = false
@@ -180,12 +196,13 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		CSVPath:      csvPath,
 		S3Bucket:     bucket,
 		S3Key:        s3Key,
-		JobName:      req.JobName,
+		JobName:      stateName,
 		QueueURL:     queueURL,
 		DryRun:       req.DryRun,
 		Resume:       resume,
 		BatchSize:    ClampBatchSize(req.Batch),
 		Client:       client,
+		Lane:         lane,
 		SQS:          queue.SQSClient,
 		Redis:        rdb,
 		RunLockToken: lockToken,
@@ -193,13 +210,14 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 		ObjectStore:  store,
 	}
 
+	started = true
 	go func() {
 		defer func() {
-			_ = ReleaseRunLock(context.Background(), rdb, req.JobName, lockToken)
+			_ = ReleaseRunLock(context.Background(), rdb, stateName, lockToken)
 		}()
 		result, runErr := RunPublish(context.Background(), opts)
 		if runErr != nil {
-			utils.Error(fmt.Errorf("csvfallback job=%s failed: %w", req.JobName, runErr))
+			utils.Error(fmt.Errorf("csvfallback job=%s failed: %w", stateName, runErr))
 			return
 		}
 		utils.Info(fmt.Sprintf(
@@ -212,9 +230,17 @@ func StartJob(ctx context.Context, req StartRequest) (JobState, error) {
 }
 
 // PauseJob requests a cooperative pause; the publisher stops after the current batch.
-func PauseJob(ctx context.Context, rdb *goredis.Client, jobName string) (JobState, error) {
+// A job recorded under another lane is refused before the pause flag is written.
+func PauseJob(ctx context.Context, rdb *goredis.Client, jobName, laneID string) (JobState, error) {
 	jobName, err := ValidateJobName(jobName)
 	if err != nil {
+		return JobState{}, err
+	}
+	existing, err := LoadJobState(ctx, rdb, jobName)
+	if err != nil {
+		return JobState{}, err
+	}
+	if err := EnsureJobLane(existing, laneID); err != nil {
 		return JobState{}, err
 	}
 	if err := RequestPause(ctx, rdb, jobName); err != nil {
@@ -223,11 +249,19 @@ func PauseJob(ctx context.Context, rdb *goredis.Client, jobName string) (JobStat
 	return LoadJobState(ctx, rdb, jobName)
 }
 
-// GetJob returns Redis job state (zero values if never started).
-func GetJob(ctx context.Context, rdb *goredis.Client, jobName string) (JobState, error) {
+// GetJob returns Redis job state (zero values if never started). A job
+// recorded under another lane is refused.
+func GetJob(ctx context.Context, rdb *goredis.Client, jobName, laneID string) (JobState, error) {
 	jobName, err := ValidateJobName(jobName)
 	if err != nil {
 		return JobState{}, err
 	}
-	return LoadJobState(ctx, rdb, jobName)
+	state, err := LoadJobState(ctx, rdb, jobName)
+	if err != nil {
+		return JobState{}, err
+	}
+	if err := EnsureJobLane(state, laneID); err != nil {
+		return JobState{}, err
+	}
+	return state, nil
 }
