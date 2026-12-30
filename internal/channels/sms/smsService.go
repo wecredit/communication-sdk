@@ -26,16 +26,9 @@ import (
 	"github.com/wecredit/communication-sdk/sdk/variables"
 )
 
-// TrustfinVendorAccountMissingMessage is the terminal error when TrustFin
-// marketing SMS has no active VendorAccountsConfig row.
-const TrustfinVendorAccountMissingMessage = "[VENDOR_ACCOUNT_MISSING] No active VendorAccountsConfig row for trustfin SMS; send refused without ENV credential fallback."
-
-// TrustfinMarketingSMSRequiresVendorAccount is true for TrustFin marketing SMS,
-// which must never fall back to WeCredit ENV credentials or sender.
-func TrustfinMarketingSMSRequiresVendorAccount(client, source string) bool {
-	return strings.EqualFold(strings.TrimSpace(client), variables.TrustFin) &&
-		!channelHelper.IsApiEngineSource(source)
-}
+// TrustfinVendorAccountMissingMessage is persisted when the selected TrustFin
+// inventory has no active account for the requested vendor.
+const TrustfinVendorAccountMissingMessage = "[VENDOR_ACCOUNT_MISSING] No active SMS vendor account for the selected TrustFin client and vendor."
 
 // SendSmsResult is the consumer-facing result of an SMS provider attempt.
 type SendSmsResult struct {
@@ -70,6 +63,9 @@ func SendSmsByProcessWithContext(ctx context.Context, msg sdkModels.CommApiReque
 		return zapCashSendCutoffBlockedResult(msg, req, decision)
 	}
 
+	if channelHelper.IsTrustfinFamily(msg.Client) && (strings.TrimSpace(msg.Vendor) == "" || strings.EqualFold(strings.TrimSpace(msg.Vendor), "UNKNOWN")) {
+		return rejectTrustfinSMSAccount(msg, req)
+	}
 	templateDetails, found := cache.GetCache().GetMappedData(cache.TemplateDetailsData)
 	if !found {
 		return SendSmsResult{}, errors.New("template data not found in cache")
@@ -106,16 +102,8 @@ func SendSmsByProcessWithContext(ctx context.Context, msg sdkModels.CommApiReque
 	if acct, ok := channelHelper.ResolveSmsVendorAccount(msg.Client, msg.Source, msg.Channel, msg.Vendor, &req); ok {
 		utils.Debug(fmt.Sprintf("SMS VendorAccount resolved inventory=%s vendor=%s account=%s commId=%s",
 			channelHelper.InventoryClient(msg.Client, msg.Source), msg.Vendor, acct.AccountName, msg.CommId))
-	} else if TrustfinMarketingSMSRequiresVendorAccount(msg.Client, msg.Source) {
-		utils.Error(fmt.Errorf("TrustFin SMS VendorAccount missing vendor=%s commId=%s; refusing ENV credential fallback", msg.Vendor, msg.CommId))
-		sealErr := channelHelper.SealRedisTerminalResult(msg, "", "", outcome.FailedFinal, TrustfinVendorAccountMissingMessage, time.Now())
-		response := extapimodels.SmsResponse{Outcome: outcome.FailedFinal, ResponseMessage: TrustfinVendorAccountMissingMessage}
-		result, err := buildSmsResult(msg, req, response)
-		if sealErr != nil {
-			utils.Error(fmt.Errorf("failed to seal Redis TrustFin SMS vendor-account-missing result: %v", sealErr))
-			return result, fmt.Errorf("seal SMS terminal result: %w", sealErr)
-		}
-		return result, err
+	} else if channelHelper.IsTrustfinFamily(msg.Client) {
+		return rejectTrustfinSMSAccount(msg, req)
 	}
 
 	format, _, _, formatErr := templatevars.ClassifyTemplateFormat(req.TemplateText)
@@ -383,17 +371,28 @@ func buildSmsResult(msg sdkModels.CommApiRequestBody, req extapimodels.SmsReques
 	}, nil
 }
 
+func rejectTrustfinSMSAccount(msg sdkModels.CommApiRequestBody, req extapimodels.SmsRequestBody) (SendSmsResult, error) {
+	utils.Error(fmt.Errorf("SMS vendor account missing client=%s vendor=%s commId=%s", channelHelper.InventoryClient(msg.Client, msg.Source), msg.Vendor, msg.CommId))
+	sealErr := channelHelper.SealRedisTerminalResult(msg, "", "", outcome.FailedFinal, TrustfinVendorAccountMissingMessage, time.Now())
+	response := extapimodels.SmsResponse{Outcome: outcome.FailedFinal, ResponseMessage: TrustfinVendorAccountMissingMessage}
+	result, err := buildSmsResult(msg, req, response)
+	if sealErr != nil {
+		return result, fmt.Errorf("seal SMS terminal result: %w", sealErr)
+	}
+	return result, err
+}
+
 // smsAuditSender mirrors Times/Sinch/Pinnacle sender selection for api-engine output rows.
 func smsAuditSender(req extapimodels.SmsRequestBody, vendor, client string) string {
 	if s := channelHelper.FirstNonEmpty(req.TemplateHeader, req.AccountSenderId); s != "" {
 		return s
 	}
-	if req.AccountResolved || TrustfinMarketingSMSRequiresVendorAccount(client, req.Source) {
+	if req.AccountResolved || channelHelper.IsTrustfinFamily(client) {
 		return ""
 	}
 	cfg := config.Configs
 	switch strings.ToUpper(strings.TrimSpace(vendor)) {
-	case variables.TIMES, variables.PINNACLE:
+	case variables.TIMES:
 		return strings.TrimSpace(cfg.TimesSmsApiSender)
 	case variables.SINCH:
 		if strings.EqualFold(strings.TrimSpace(client), variables.CreditSea) {

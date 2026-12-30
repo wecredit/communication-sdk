@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/wecredit/communication-sdk/internal/channels/channelHelper"
 	extapimodels "github.com/wecredit/communication-sdk/internal/models/extApiModels"
 	models "github.com/wecredit/communication-sdk/sdk/models"
 )
@@ -20,7 +21,7 @@ func GetTemplatePayload(data extapimodels.SmsRequestBody, config models.Config) 
 	if sender == "" {
 		sender = strings.TrimSpace(data.AccountSenderId)
 	}
-	if sender == "" && !data.AccountResolved {
+	if sender == "" && !data.AccountResolved && channelHelper.IsWeCreditFamily(data.Client) {
 		sender = strings.TrimSpace(config.TimesSmsApiSender)
 	}
 	if sender == "" {

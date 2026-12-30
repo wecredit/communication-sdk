@@ -72,6 +72,12 @@ func IsWeCreditFamily(client string) bool {
 	return c == variables.WeCredit || c == InventoryAPIEngineWeCredit
 }
 
+// IsTrustfinFamily reports whether a request must use a TrustFin-owned inventory account.
+func IsTrustfinFamily(client string) bool {
+	c := strings.ToLower(strings.TrimSpace(client))
+	return c == variables.TrustFin || c == InventoryAPIEngineTrustfin
+}
+
 // SelectVendorAccount picks one active+healthy inventory row for Client×Channel×Vendor.
 // v1: lowest Priority then lowest Id. No ProcessAllowlist / rotation yet.
 func SelectVendorAccount(inventoryClient, channel, vendor string) (VendorAccount, bool) {

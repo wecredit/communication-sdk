@@ -493,7 +493,7 @@ func IsVendorActive(client, vendor, channel string) bool {
 	keysToTry := []string{
 		fmt.Sprintf("%s|Client:%s", baseKey, clientKey),
 	}
-	if clientKey != "" {
+	if clientKey != "" && !(channelKey == variables.SMS && IsTrustfinFamily(clientKey)) {
 		keysToTry = append(keysToTry, fmt.Sprintf("%s|Client:", baseKey))
 	}
 

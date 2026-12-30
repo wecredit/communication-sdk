@@ -21,7 +21,12 @@ func HitSinchSmsApi(data extapimodels.SmsRequestBody) extapimodels.SmsResponse {
 	sinchSmsResponse.IsSent = false
 	sinchSmsResponse.Outcome = outcome.FailedFinal
 
-	apiUrl := channelHelper.SmsAccountOrEnv(data.AccountApiUrl, config.Configs.SinchSmsApiUrl, data.AccountResolved)
+	apiUrl := channelHelper.SmsAccountOrEnv(data.AccountApiUrl, config.Configs.SinchSmsApiUrl, data.AccountResolved || channelHelper.IsTrustfinFamily(data.Client))
+	if apiUrl == "" || (channelHelper.IsTrustfinFamily(data.Client) && !data.AccountResolved) {
+		sinchSmsResponse.ResponseMessage = fmt.Sprintf("Sinch SMS account or URL is missing for client %s", data.Client)
+		utils.Error(fmt.Errorf("%s", sinchSmsResponse.ResponseMessage))
+		return sinchSmsResponse
+	}
 	apiHeader := map[string]string{
 		"Content-Type": "application/json",
 	}

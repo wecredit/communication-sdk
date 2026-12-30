@@ -41,8 +41,14 @@ func HitPinnacleWhatsappApi(pinnacleApiModel extapimodels.WhatsappRequestBody) e
 
 	apiUrl, apiKey := resolvePinnacleMessageEndpoint(pinnacleApiModel.Client, pinnacleApiModel.AppId)
 	if apiUrl == "" || apiKey == "" {
-		utils.Error(fmt.Errorf("pinnacle WA message URL or API key is not set"))
-		responseBody.ResponseMessage = "pinnacle WA message URL or API key is not set"
+		responseBody.ResponseMessage = fmt.Sprintf("Pinnacle WhatsApp endpoint or API key is missing for client %s", pinnacleApiModel.Client)
+		utils.Error(fmt.Errorf("%s", responseBody.ResponseMessage))
+		return responseBody
+	}
+	if strings.EqualFold(strings.TrimSpace(pinnacleApiModel.Client), variables.WeCredit) &&
+		(strings.TrimSpace(pinnacleApiModel.AppId) == "" || strings.TrimSpace(pinnacleApiModel.WabaNumber) == "") {
+		responseBody.ResponseMessage = "Pinnacle WhatsApp template AppId or WabaNumber is missing for WeCredit"
+		utils.Error(fmt.Errorf("%s", responseBody.ResponseMessage))
 		return responseBody
 	}
 
@@ -54,6 +60,8 @@ func HitPinnacleWhatsappApi(pinnacleApiModel extapimodels.WhatsappRequestBody) e
 	apiPayload, err := GetPinnaclePayload(pinnacleApiModel)
 	if err != nil {
 		utils.Error(fmt.Errorf("error occured while getting WP payload: %v", err))
+		responseBody.ResponseMessage = err.Error()
+		return responseBody
 	}
 
 	if err := ratelimit.WaitFor(context.Background(), ratelimit.KeyWithChannel(variables.PINNACLE, pinnacleApiModel.Client, "whatsapp")); err != nil {
@@ -105,14 +113,14 @@ func HitPinnacleWhatsappApi(pinnacleApiModel extapimodels.WhatsappRequestBody) e
 // Full PINNACLE_WP_MESSAGE_API_URL is the override when base+AppId cannot be built.
 // ZapCash keeps its dedicated full URL + key.
 func resolvePinnacleMessageEndpoint(client, appID string) (apiURL, apiKey string) {
-	if client == variables.ZapCash {
+	switch strings.ToLower(strings.TrimSpace(client)) {
+	case variables.ZapCash:
 		return strings.TrimSpace(config.Configs.PinnacleZapcashWhatsappMessageApiUrl),
 			strings.TrimSpace(config.Configs.PinnacleZapcashWhatsappApiKey)
-	}
-
-	apiKey = strings.TrimSpace(config.Configs.PinnacleWhatsappApiKey)
-	if apiKey == "" {
-		apiKey = strings.TrimSpace(config.Configs.PinnacleZapcashWhatsappApiKey)
+	case variables.WeCredit:
+		apiKey = strings.TrimSpace(config.Configs.PinnacleWhatsappApiKey)
+	default:
+		return "", ""
 	}
 
 	appID = strings.TrimSpace(appID)
@@ -126,10 +134,6 @@ func resolvePinnacleMessageEndpoint(client, appID string) (apiURL, apiKey string
 	}
 
 	apiURL = strings.TrimSpace(config.Configs.PinnacleWhatsappMessageApiUrl)
-	if apiURL == "" {
-		apiURL = strings.TrimSpace(config.Configs.PinnacleZapcashWhatsappMessageApiUrl)
-	}
-
 	return apiURL, apiKey
 }
 

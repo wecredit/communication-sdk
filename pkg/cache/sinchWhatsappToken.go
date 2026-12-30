@@ -221,6 +221,9 @@ func fetchSinchWhatsappTokenLive(client string) (*extapimodels.SinchTokenRespons
 		return nil, fmt.Errorf("SINCH_GENERATE_TOKEN_API_URL is not set")
 	}
 
+	if err := ValidateSinchWhatsappCredentials(client); err != nil {
+		return nil, err
+	}
 	tokenPayload := sinchWhatsappTokenPayload(client)
 	headers := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
 	tokenResponse, err := utils.ApiHit("POST", generateTokenURL, headers, "", "", tokenPayload, variables.ContentTypeFormEncoded)
@@ -258,6 +261,9 @@ func fetchSinchWhatsappTokenLive(client string) (*extapimodels.SinchTokenRespons
 }
 
 func refreshSinchWhatsappToken(client, refreshToken string) (*extapimodels.SinchTokenResponse, error) {
+	if err := ValidateSinchWhatsappCredentials(client); err != nil {
+		return nil, err
+	}
 	generateTokenURL := config.Configs.SinchWhatsappTokenApiUrl
 	if generateTokenURL == "" {
 		return nil, fmt.Errorf("SINCH_GENERATE_TOKEN_API_URL is not set")
@@ -303,12 +309,7 @@ func SinchWhatsappOAuthClientIDForTest(client string) string {
 }
 
 func sinchWhatsappOAuthClientID(client string) string {
-	switch strings.ToLower(strings.TrimSpace(client)) {
-	case variables.TrustFin:
-		return config.Configs.TrustfinSinchWhatsappClientId
-	default:
-		return config.Configs.SinchWhatsappClientId
-	}
+	return sinchWhatsappTokenPayload(client)["client_id"]
 }
 
 func sinchWhatsappTokenPayload(client string) map[string]string {
@@ -328,12 +329,32 @@ func sinchWhatsappTokenPayload(client string) map[string]string {
 			"username":   config.Configs.TrustfinSinchWhatsappUsername,
 			"password":   config.Configs.TrustfinSinchWhatsappPassword,
 		}
-	default:
+	case variables.WeCredit:
 		return map[string]string{
 			"grant_type": config.Configs.SinchWhatsappGrantType,
 			"client_id":  config.Configs.SinchWhatsappClientId,
 			"username":   config.Configs.SinchWhatsappUserName,
 			"password":   config.Configs.SinchWhatsappPassword,
 		}
+	default:
+		return nil
 	}
+}
+
+// ValidateSinchWhatsappCredentials checks that the identified client has a complete OAuth account.
+func ValidateSinchWhatsappCredentials(client string) error {
+	credentials := sinchWhatsappTokenPayload(client)
+	if credentials == nil {
+		return fmt.Errorf("Sinch WhatsApp credentials are not configured for client %q", client)
+	}
+	var missing []string
+	for _, field := range []string{"grant_type", "client_id", "username", "password"} {
+		if strings.TrimSpace(credentials[field]) == "" {
+			missing = append(missing, field)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("Sinch WhatsApp credentials are incomplete for client %q, missing %s", client, strings.Join(missing, ", "))
+	}
+	return nil
 }

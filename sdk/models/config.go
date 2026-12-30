@@ -222,7 +222,7 @@ type Config struct {
 	PinnacleWhatsappTemplateListBaseUrl string `envconfig:"PINNACLE_WP_TEMPLATE_LIST_BASE_URL"`
 	// PinnacleWhatsappBaseUrl optional alias for send URL construction (falls back to list base).
 	PinnacleWhatsappBaseUrl string `envconfig:"PINNACLE_WP_BASE_URL"`
-	// PinnacleWhatsappApiKey used for WeCredit marketing Pinnacle (falls back to ZapCash key).
+	// PinnacleWhatsappApiKey used for WeCredit marketing Pinnacle.
 	PinnacleWhatsappApiKey string `envconfig:"PINNACLE_WP_API_KEY"`
 	// PinnacleWhatsappMessageApiUrl full send URL override when base+AppId path not used.
 	PinnacleWhatsappMessageApiUrl string `envconfig:"PINNACLE_WP_MESSAGE_API_URL"`

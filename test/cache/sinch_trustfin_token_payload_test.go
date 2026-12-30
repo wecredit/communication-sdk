@@ -58,3 +58,24 @@ func TestSinchWhatsappTokenPayloadTrustfinIsolation(t *testing.T) {
 		t.Fatalf("empty trustfin refresh client_id must stay empty, got %q", got)
 	}
 }
+
+func TestSinchWhatsAppTrustfinCredentialsAllowEqualValuesButRequireOwnConfiguration(t *testing.T) {
+	previous := config.Configs
+	t.Cleanup(func() { config.Configs = previous })
+	config.Configs = models.Config{
+		SinchWhatsappGrantType: "password", SinchWhatsappClientId: "shared-client",
+		SinchWhatsappUserName: "shared-user", SinchWhatsappPassword: "shared-pass",
+		TrustfinSinchWhatsappGrantType: "password", TrustfinSinchWhatsappClientId: "shared-client",
+		TrustfinSinchWhatsappUsername: "shared-user", TrustfinSinchWhatsappPassword: "shared-pass",
+	}
+	if err := cache.ValidateSinchWhatsappCredentials("trustfin"); err != nil {
+		t.Fatalf("equal configured credentials are allowed: %v", err)
+	}
+	config.Configs.TrustfinSinchWhatsappPassword = " "
+	if err := cache.ValidateSinchWhatsappCredentials("trustfin"); err == nil {
+		t.Fatal("TrustFin must reject a missing password even when WeCredit's password is configured")
+	}
+	if err := cache.ValidateSinchWhatsappCredentials("api-engine-trustfin"); err == nil {
+		t.Fatal("an unrelated inventory key must not receive WeCredit credentials")
+	}
+}
