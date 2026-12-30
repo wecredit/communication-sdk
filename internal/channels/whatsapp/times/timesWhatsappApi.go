@@ -44,7 +44,9 @@ func HitTimesWhatsappApi(timesApiModel extapimodels.WhatsappRequestBody) extapim
 
 	apiAuthorization := strings.TrimSpace(timesApiModel.AppId)
 	if apiAuthorization == "" {
-		apiAuthorization = config.Configs.TimesWpAPIToken
+		responseBody.ResponseMessage = fmt.Sprintf("Times WhatsApp template AppId is missing for client %s", timesApiModel.Client)
+		utils.Error(fmt.Errorf("%s", responseBody.ResponseMessage))
+		return responseBody
 	}
 
 	apiHeader := map[string]string{

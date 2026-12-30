@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wecredit/communication-sdk/internal/channels/channelHelper"
 	"github.com/wecredit/communication-sdk/internal/channels/sms"
 	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
 	smspolicy "github.com/wecredit/communication-sdk/sdk/policy"
@@ -77,20 +78,13 @@ func TestTerminalReplayResultPreservesTerminalAuditIdentity(t *testing.T) {
 	}
 }
 
-func TestTrustfinMarketingSMSRequiresVendorAccount(t *testing.T) {
-	cases := []struct {
-		client, source string
-		want           bool
-	}{
-		{"trustfin", "marketing", true},
-		{" TrustFin ", "marketing", true},
-		{"trustfin", "apiengine", false},
-		{"wecredit", "marketing", false},
-		{"zapcash", "", false},
-	}
-	for _, tc := range cases {
-		if got := sms.TrustfinMarketingSMSRequiresVendorAccount(tc.client, tc.source); got != tc.want {
-			t.Fatalf("client=%q source=%q got %v, want %v", tc.client, tc.source, got, tc.want)
+func TestIsTrustfinFamily(t *testing.T) {
+	for client, want := range map[string]bool{
+		"trustfin": true, " TrustFin ": true, "api-engine-trustfin": true,
+		"wecredit": false, "api-engine-wecredit": false,
+	} {
+		if got := channelHelper.IsTrustfinFamily(client); got != want {
+			t.Errorf("client=%q got %t, want %t", client, got, want)
 		}
 	}
 }

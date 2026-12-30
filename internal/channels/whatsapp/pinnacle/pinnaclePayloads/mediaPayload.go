@@ -10,6 +10,7 @@ import (
 	whatsappPayload "github.com/wecredit/communication-sdk/internal/channels/whatsapp/whatsappPayload"
 	extapimodels "github.com/wecredit/communication-sdk/internal/models/extApiModels"
 	"github.com/wecredit/communication-sdk/sdk/utils"
+	"github.com/wecredit/communication-sdk/sdk/variables"
 )
 
 func GetPinnacleMediaPayload(pinnacleApiModel extapimodels.WhatsappRequestBody) map[string]interface{} {
@@ -117,8 +118,8 @@ func GetPinnacleMediaPayload(pinnacleApiModel extapimodels.WhatsappRequestBody) 
 	}
 
 	waba := strings.TrimSpace(pinnacleApiModel.WabaNumber)
-	if waba == "" {
-		waba = config.Configs.PinnacleZapcashWabaId
+	if waba == "" && strings.EqualFold(strings.TrimSpace(pinnacleApiModel.Client), variables.ZapCash) {
+		waba = strings.TrimSpace(config.Configs.PinnacleZapcashWabaId)
 	}
 
 	campaignID := strings.TrimSpace(pinnacleApiModel.CampaignId)

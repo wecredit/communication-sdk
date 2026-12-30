@@ -33,6 +33,12 @@ func HitVapioSmsApiWithContext(ctx context.Context, data extapimodels.SmsRequest
 	vapioSmsResponse.IsSent = false
 	vapioSmsResponse.Outcome = outcome.FailedFinal
 
+	if !channelHelper.IsWeCreditFamily(data.Client) {
+		vapioSmsResponse.ResponseMessage = fmt.Sprintf("Vapio SMS route is not configured for client %s", data.Client)
+		utils.Error(fmt.Errorf("%s", vapioSmsResponse.ResponseMessage))
+		return vapioSmsResponse
+	}
+
 	apiURL := ResolveVapioURL(channelHelper.SmsAccountOrEnv(data.AccountApiUrl, config.Configs.WeCreditVapioSmsApiUrl, data.AccountResolved))
 	username := channelHelper.SmsAccountOrEnv(data.AccountUsername, config.Configs.WeCreditVapioSmsUsername, data.AccountResolved)
 	apiKey := channelHelper.SmsAccountOrEnv(data.AccountApiKey, config.Configs.WeCreditVapioSmsApiKey, data.AccountResolved)
@@ -228,4 +234,3 @@ func stringField(apiResponse map[string]interface{}, key string) string {
 		return text
 	}
 }
-

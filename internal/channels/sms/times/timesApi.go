@@ -21,9 +21,15 @@ func HitTimesSmsApi(data extapimodels.SmsRequestBody) extapimodels.SmsResponse {
 	timesSmsResponse.IsSent = false
 	timesSmsResponse.Outcome = outcome.FailedFinal
 
-	apiUrl := channelHelper.SmsAccountOrEnv(data.AccountApiUrl, config.Configs.TimesSmsApiUrl, data.AccountResolved)
-	username := channelHelper.SmsAccountOrEnv(data.AccountUsername, config.Configs.TimesSmsApiUserName, data.AccountResolved)
-	password := channelHelper.SmsAccountOrEnv(data.AccountPassword, config.Configs.TimesSmsApiPassword, data.AccountResolved)
+	useAccountOnly := data.AccountResolved || !channelHelper.IsWeCreditFamily(data.Client)
+	apiUrl := channelHelper.SmsAccountOrEnv(data.AccountApiUrl, config.Configs.TimesSmsApiUrl, useAccountOnly)
+	username := channelHelper.SmsAccountOrEnv(data.AccountUsername, config.Configs.TimesSmsApiUserName, useAccountOnly)
+	password := channelHelper.SmsAccountOrEnv(data.AccountPassword, config.Configs.TimesSmsApiPassword, useAccountOnly)
+	if apiUrl == "" || username == "" || password == "" {
+		timesSmsResponse.ResponseMessage = fmt.Sprintf("Times SMS URL or credentials are incomplete for client %s", data.Client)
+		utils.Error(fmt.Errorf("%s", timesSmsResponse.ResponseMessage))
+		return timesSmsResponse
+	}
 	apiHeader := map[string]string{
 		"Content-Type": "application/json",
 	}

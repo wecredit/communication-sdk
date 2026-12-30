@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	consumerServices "github.com/wecredit/communication-sdk/internal/services/consumerServices"
+	"github.com/wecredit/communication-sdk/pkg/cache"
 	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
 	"github.com/wecredit/communication-sdk/sdk/variables"
 )
@@ -90,5 +91,32 @@ func TestAssignVendorTrustfinSMSRejectsNonPinnacle(t *testing.T) {
 	}
 	if !consumerServices.AcceptAssignedVendorForTest(&apiEngine) {
 		t.Fatal("api-engine Trustfin SMS keeps its own vendor selection")
+	}
+}
+
+func TestTrustfinSMSVendorSelectionUsesOnlyItsOwnSlots(t *testing.T) {
+	old := cache.ChannelVendorSlots
+	t.Cleanup(func() { cache.ChannelVendorSlots = old })
+
+	var wecredit, trustfin [100]string
+	for i := range wecredit {
+		wecredit[i] = variables.TIMES
+		trustfin[i] = variables.PINNACLE
+	}
+	cache.ChannelVendorSlots = map[string]map[string][100]string{
+		variables.SMS: {
+			"": wecredit, "wecredit": wecredit, "api-engine-wecredit": wecredit, "trustfin": trustfin,
+		},
+	}
+	if got := consumerServices.GetVendorByClientAndChannel(variables.SMS, "api-engine-trustfin", "event"); got != "UNKNOWN" {
+		t.Fatalf("api-engine-trustfin chose another client's vendor: %s", got)
+	}
+	delete(cache.ChannelVendorSlots[variables.SMS], "trustfin")
+	cache.ChannelVendorSlots[variables.SMS]["api-engine-trustfin"] = trustfin
+	if got := consumerServices.GetVendorByClientAndChannel(variables.SMS, "trustfin", "event"); got != "UNKNOWN" {
+		t.Fatalf("trustfin chose another client's vendor: %s", got)
+	}
+	if got := consumerServices.GetVendorByClientAndChannel(variables.SMS, "api-engine-trustfin", "event"); got != variables.PINNACLE {
+		t.Fatalf("api-engine-trustfin vendor = %s, want PINNACLE", got)
 	}
 }

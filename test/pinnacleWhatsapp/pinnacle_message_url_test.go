@@ -1,10 +1,13 @@
 package pinnacleWhatsapp_test
 
 import (
+	"strings"
 	"testing"
 
-	pinnacleWhatsapp "github.com/wecredit/communication-sdk/internal/channels/whatsapp/pinnacle"
 	"github.com/wecredit/communication-sdk/config"
+	pinnacleWhatsapp "github.com/wecredit/communication-sdk/internal/channels/whatsapp/pinnacle"
+	extapimodels "github.com/wecredit/communication-sdk/internal/models/extApiModels"
+	"github.com/wecredit/communication-sdk/sdk/models"
 	"github.com/wecredit/communication-sdk/sdk/variables"
 )
 
@@ -49,5 +52,28 @@ func TestResolvePinnacleMessageURLZapCash(t *testing.T) {
 	want := "https://zap.example/v3/Z/messages"
 	if got != want {
 		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
+func TestPinnacleWhatsAppDoesNotBorrowAnotherClientConfiguration(t *testing.T) {
+	previous := config.Configs
+	t.Cleanup(func() { config.Configs = previous })
+	config.Configs = models.Config{
+		PinnacleWhatsappBaseUrl:              "https://wecredit.example",
+		PinnacleZapcashWhatsappApiKey:        "zapcash-key",
+		PinnacleZapcashWhatsappMessageApiUrl: "https://zapcash.example/messages",
+	}
+	if got := pinnacleWhatsapp.ResolvePinnacleMessageURL("trustfin", "app"); got != "" {
+		t.Fatalf("TrustFin received a non-owned URL: %s", got)
+	}
+	response := pinnacleWhatsapp.HitPinnacleWhatsappApi(extapimodels.WhatsappRequestBody{
+		Client: "wecredit", AppId: "app", WabaNumber: "waba",
+	})
+	if response.IsSent || !strings.Contains(response.ResponseMessage, "API key is missing") {
+		t.Fatalf("expected missing WeCredit key before provider call, got %+v", response)
+	}
+	config.Configs.PinnacleWhatsappBaseUrl = ""
+	if got := pinnacleWhatsapp.ResolvePinnacleMessageURL("wecredit", "app"); got != "" {
+		t.Fatalf("WeCredit received ZapCash URL: %s", got)
 	}
 }

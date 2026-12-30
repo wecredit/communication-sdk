@@ -4,7 +4,9 @@ import (
 	"hash/fnv"
 	"strings"
 
+	"github.com/wecredit/communication-sdk/internal/channels/channelHelper"
 	"github.com/wecredit/communication-sdk/pkg/cache"
+	"github.com/wecredit/communication-sdk/sdk/variables"
 )
 
 func GetVendor(idempotencyKey string) string {
@@ -53,6 +55,9 @@ func GetVendorByClientAndChannel(channel, client, idempotencyKey string) string 
 			if vendor := slots[val]; vendor != "" {
 				return vendor
 			}
+		}
+		if channel == variables.SMS && channelHelper.IsTrustfinFamily(client) {
+			return "UNKNOWN"
 		}
 		if slots, ok := channelSlots[""]; ok {
 			if vendor := slots[val]; vendor != "" {

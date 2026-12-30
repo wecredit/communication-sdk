@@ -34,6 +34,7 @@ import (
 	"github.com/wecredit/communication-sdk/internal/redis"
 	dbservices "github.com/wecredit/communication-sdk/internal/services/dbService"
 	"github.com/wecredit/communication-sdk/internal/services/monitoring"
+	"github.com/wecredit/communication-sdk/pkg/cache"
 	"github.com/wecredit/communication-sdk/sdk/models/sdkModels"
 	"github.com/wecredit/communication-sdk/sdk/queue"
 	sdkServices "github.com/wecredit/communication-sdk/sdk/services"
@@ -644,6 +645,33 @@ func logForceAckSealedZapCashNearDLQ(msg *sqs.Message, data sdkModels.CommApiReq
 	metrics.ValueByChannel("ZapCashForceAckNearDLQ", "Count", data.Client, data.Channel, 1)
 }
 
+func warnTrustfinSMSVendorConfiguration() {
+	lanes := []struct {
+		client   string
+		queueURL string
+	}{
+		{variables.TrustFin, config.Configs.AwsTrustfinSmsQueueUrl},
+		{channelHelper.InventoryAPIEngineTrustfin, config.Configs.AwsApiEngineTrustfinSmsQueueUrl},
+	}
+	for _, lane := range lanes {
+		if strings.TrimSpace(lane.queueURL) == "" {
+			continue
+		}
+		if _, configured := cache.ChannelVendorSlots[variables.SMS][lane.client]; !configured {
+			utils.Warn(fmt.Sprintf("no weighted SMS vendor configured for client %s", lane.client))
+		}
+		for _, vendor := range []string{variables.PINNACLE, variables.TIMES, variables.SINCH, variables.VAPIO} {
+			if !channelHelper.IsVendorActive(lane.client, vendor, variables.SMS) {
+				continue
+			}
+			account, found := channelHelper.SelectVendorAccount(lane.client, variables.SMS, vendor)
+			if !found || account.ApiUrl == "" {
+				utils.Warn(fmt.Sprintf("SMS vendor account or URL missing client=%s vendor=%s", lane.client, vendor))
+			}
+		}
+	}
+}
+
 // ConsumerService long-polls every configured SDK work queue and routes into shared
 // per-client worker pools. Each work item carries its originating queue URL so
 // DeleteMessage targets the queue the message was received from.
@@ -661,6 +689,7 @@ func ConsumerService(_ string) {
 		utils.Error(err)
 		return
 	}
+	warnTrustfinSMSVendorConfiguration()
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -3034,6 +3063,11 @@ func acceptAssignedVendor(data *sdkModels.CommApiRequestBody) bool {
 		strings.EqualFold(strings.TrimSpace(data.Channel), variables.WhatsApp) &&
 		!strings.EqualFold(strings.TrimSpace(data.Vendor), variables.SINCH) {
 		utils.Error(fmt.Errorf("trustfin WhatsApp requires SINCH vendor, got %q commId=%s", data.Vendor, data.CommId))
+		return false
+	}
+	if channelHelper.IsTrustfinFamily(data.Client) && strings.EqualFold(strings.TrimSpace(data.Channel), variables.SMS) &&
+		(strings.TrimSpace(data.Vendor) == "" || strings.EqualFold(strings.TrimSpace(data.Vendor), "UNKNOWN")) {
+		utils.Error(fmt.Errorf("no active SMS vendor configured for client %s commId=%s", data.Client, data.CommId))
 		return false
 	}
 	if strings.EqualFold(strings.TrimSpace(data.Client), variables.TrustFin) &&

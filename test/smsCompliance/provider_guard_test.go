@@ -37,6 +37,8 @@ func TestEverySMSProviderBlocksImmediatelyBeforeHTTP(t *testing.T) {
 		SinchSmsApiSender:        "sender",
 		TimesSmsApiUrl:           "http://127.0.0.1:1/times",
 		TimesSmsApiSender:        "sender",
+		TimesSmsApiUserName:      "user",
+		TimesSmsApiPassword:      "password",
 		PinnacleSmsApiUrl:        "http://127.0.0.1:1/pinnacle",
 		PinnacleSmsAccessKey:     "secret",
 		PinnacleSmsDltEntityId:   "entity",
