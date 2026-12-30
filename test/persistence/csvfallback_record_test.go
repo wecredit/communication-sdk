@@ -118,3 +118,34 @@ func TestTrustfinCsvSMSRegistersItsOwnAsyncAuditLane(t *testing.T) {
 		t.Fatalf("unexpected Trustfin SMS audit table %q", lane.AuditTable())
 	}
 }
+
+func TestCsvFallbackWriteAffinityFollowsBusinessClient(t *testing.T) {
+	for _, lane := range csvfallback.AllLanes() {
+		key := csvfallback.AsyncClient + ":" + lane.AsyncChannel
+		want := "wecredit"
+		if lane.Schema == csvfallback.SchemaZapCash {
+			want = "zapcash"
+		}
+		if got := persistence.WriteAffinityFamilyForTest(key); got != want {
+			t.Errorf("%s affinity = %q, want %q", key, got, want)
+		}
+	}
+}
+
+func TestCsvFallbackRecordUsesOutputWhenTerminalSealFails(t *testing.T) {
+	lane := csvfallback.MustLane(csvfallback.LaneZapCashRCS)
+	data := sdkModels.CommApiRequestBody{EventId: "csvfallback/zc/run/1", Client: lane.Client, Channel: lane.Channel}
+	terminal := redisModels.MobileChannelRedisData{HitAt: "2026-12-30T08:00:00Z"}
+	for _, output := range []map[string]interface{}{
+		{"IsSent": true, "TransactionId": "rcs-1", "ResponseMessage": ""},
+		{"IsSent": false, "TransactionId": "", "ResponseMessage": "provider rejected"},
+	} {
+		record, err := persistence.CsvFallbackRecord(csvfallback.AsyncClient, lane.AsyncChannel, lane.AuditTable(), data, output, terminal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if record.IsSent != output["IsSent"] || record.TransactionID != output["TransactionId"] || record.ErrorMessage != output["ResponseMessage"] {
+			t.Fatalf("record status=%v transaction=%q error=%q for output %v", record.IsSent, record.TransactionID, record.ErrorMessage, output)
+		}
+	}
+}

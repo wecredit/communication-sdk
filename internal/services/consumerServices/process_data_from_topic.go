@@ -33,6 +33,7 @@ import (
 	"github.com/wecredit/communication-sdk/internal/database"
 	"github.com/wecredit/communication-sdk/internal/metrics"
 	"github.com/wecredit/communication-sdk/internal/models/awsModels"
+	"github.com/wecredit/communication-sdk/internal/models/redisModels"
 	"github.com/wecredit/communication-sdk/internal/persistence"
 	"github.com/wecredit/communication-sdk/internal/redis"
 	dbservices "github.com/wecredit/communication-sdk/internal/services/dbService"
@@ -2224,34 +2225,34 @@ func csvFallbackAsyncActive(lane csvfallback.Lane) bool {
 		persistence.WriterActive(csvfallback.AsyncClient, lane.AsyncChannel)
 }
 
-func enqueueCsvFallbackAudit(ctx context.Context, lane csvfallback.Lane, data sdkModels.CommApiRequestBody, output map[string]interface{}) error {
-	terminal, err := channelHelper.GetRedisTerminalResult(data)
-	if err != nil {
-		return err
-	}
-	record, err := persistence.CsvFallbackRecord(csvfallback.AsyncClient, lane.AsyncChannel, lane.AuditTable(), data, output, terminal)
-	if err != nil {
-		if errors.Is(err, persistence.ErrMissingHitAt) {
-			_ = channelHelper.SealRedisTerminalResult(data, terminal.TransactionId, terminal.ProviderMessageID, terminal.Outcome, terminal.ErrorMessage, time.Now())
-			terminal, err = channelHelper.GetRedisTerminalResult(data)
-			if err != nil {
-				return err
-			}
-			record, err = persistence.CsvFallbackRecord(csvfallback.AsyncClient, lane.AsyncChannel, lane.AuditTable(), data, output, terminal)
-			if err != nil {
-				return err
-			}
-		} else {
+func enqueueCsvFallbackAudit(ctx context.Context, lane csvfallback.Lane, data sdkModels.CommApiRequestBody, output map[string]interface{}, terminal *redisModels.MobileChannelRedisData) error {
+	if terminal == nil {
+		stored, err := channelHelper.GetRedisTerminalResult(data)
+		if err != nil {
 			return err
 		}
+		if strings.TrimSpace(stored.HitAt) == "" {
+			if err := channelHelper.SealRedisTerminalResult(data, stored.TransactionId, stored.ProviderMessageID, stored.Outcome, stored.ErrorMessage, time.Now()); err != nil {
+				return err
+			}
+			stored, err = channelHelper.GetRedisTerminalResult(data)
+			if err != nil {
+				return err
+			}
+		}
+		terminal = &stored
+	}
+	record, err := persistence.CsvFallbackRecord(csvfallback.AsyncClient, lane.AsyncChannel, lane.AuditTable(), data, output, *terminal)
+	if err != nil {
+		return err
 	}
 	_, err = persistence.EnqueueDurably(ctx, record)
 	return err
 }
 
-func writeCsvFallbackOutput(ctx context.Context, lane csvfallback.Lane, payload sdkModels.CommApiRequestBody, output map[string]interface{}) error {
+func writeCsvFallbackOutput(ctx context.Context, lane csvfallback.Lane, payload sdkModels.CommApiRequestBody, output map[string]interface{}, terminal *redisModels.MobileChannelRedisData) error {
 	if csvFallbackAsyncActive(lane) {
-		return enqueueCsvFallbackAudit(ctx, lane, payload, output)
+		return enqueueCsvFallbackAudit(ctx, lane, payload, output, terminal)
 	}
 	if database.DBtechWrite == nil {
 		return fmt.Errorf("communication MySQL unavailable for csvfallback audit")
@@ -2300,7 +2301,7 @@ func handleCsvFallbackWhatsapp(ctx context.Context, data sdkModels.CommApiReques
 		UpdateError:     channelHelper.UpdateRedisErrorMessage,
 		WriteInputAudit: nil, // deliberately skip SdkWhatsappInputTable
 		WriteOutput: func(payload sdkModels.CommApiRequestBody, output map[string]interface{}) error {
-			err := writeCsvFallbackOutput(ctx, lane, payload, output)
+			err := writeCsvFallbackOutput(ctx, lane, payload, output, nil)
 			if err != nil && csvFallbackForceAck(lane, payload, msg, redriveMaxReceiveCount, "audit_fail") {
 				utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback %s audit failed: %v", payload.Client, payload.EventId, lane.ID, err))
 				return nil

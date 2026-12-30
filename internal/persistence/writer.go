@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	redislib "github.com/redis/go-redis/v9"
 	"github.com/wecredit/communication-sdk/config"
+	"github.com/wecredit/communication-sdk/internal/csvfallback"
 	"github.com/wecredit/communication-sdk/internal/database"
 	"github.com/wecredit/communication-sdk/internal/metrics"
 	commredis "github.com/wecredit/communication-sdk/internal/redis"
@@ -132,22 +133,28 @@ var defaultRuntime = &Runtime{
 	ownedClientCounts: make(map[string]int),
 }
 
-// writeAffinityFamily groups lease contention families. WeCredit, Trustfin, and
-// api-engine SMS share Marketing SQL Server writers; ZapCash Core stays opposite.
-func writeAffinityFamily(client string) string {
-	switch strings.ToLower(strings.TrimSpace(client)) {
+// writeAffinityFamily groups writer leases by business client. CSV lane keys
+// carry that client in the registered channel rather than the client field.
+func writeAffinityFamily(lane string) string {
+	client, channel, _ := strings.Cut(strings.ToLower(strings.TrimSpace(lane)), ":")
+	if client == csvfallback.AsyncClient && channel != "" {
+		if csvLane, err := csvfallback.ResolveLane(channel); err == nil {
+			client = strings.ToLower(csvLane.Client)
+		}
+	}
+	switch client {
 	case "wecredit", "trustfin", "api-engine-wecredit", "api-engine-trustfin":
 		return "wecredit"
 	case "zapcash":
 		return "zapcash"
 	default:
-		return strings.ToLower(strings.TrimSpace(client))
+		return client
 	}
 }
 
 // WriteAffinityFamilyForTest exposes Marketing vs ZapCash lease grouping.
-func WriteAffinityFamilyForTest(client string) string {
-	return writeAffinityFamily(client)
+func WriteAffinityFamilyForTest(lane string) string {
+	return writeAffinityFamily(lane)
 }
 
 // preferredWriteClientAffinity picks a stable client preference from hostname so
@@ -303,7 +310,7 @@ func (r *Runtime) runLeaseContender(stream, lane, mapper string) {
 	ticker := time.NewTicker(writerLeaseRetry)
 	defer ticker.Stop()
 	preferClient := preferredWriteClientAffinity()
-	laneClient := writeAffinityFamily(strings.SplitN(lane, ":", 2)[0])
+	laneClient := writeAffinityFamily(lane)
 	nextCrossClientTry := time.Time{}
 
 	for {
