@@ -6,17 +6,13 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/wecredit/communication-sdk/internal/channels/channelHelper"
 	extapimodels "github.com/wecredit/communication-sdk/internal/models/extApiModels"
 	models "github.com/wecredit/communication-sdk/sdk/models"
 	"github.com/wecredit/communication-sdk/sdk/variables"
 )
 
-const (
-	MessageTypeCLICK = "CLICK"
-	// DefaultSender is used only when TemplateHeader and TimesSmsApiSender are empty.
-	// Production WeCredit Branch templates use WECRLP.
-	DefaultSender = "WECRLP"
-)
+const MessageTypeCLICK = "CLICK"
 
 // ResolveSenderMessageEntity picks header/text/entity with VendorAccountsConfig overlay + ENV fallbacks.
 // When AccountResolved is true, ENV/global sender and DLT entity are not spliced in.
@@ -24,12 +20,6 @@ func ResolveSenderMessageEntity(data extapimodels.SmsRequestBody, cfg models.Con
 	sender = strings.TrimSpace(data.TemplateHeader)
 	if sender == "" {
 		sender = strings.TrimSpace(data.AccountSenderId)
-	}
-	if sender == "" && !data.AccountResolved {
-		sender = strings.TrimSpace(cfg.TimesSmsApiSender)
-	}
-	if sender == "" && !data.AccountResolved {
-		sender = DefaultSender
 	}
 	if sender == "" {
 		return "", "", "", fmt.Errorf("Pinnacle SMS sender is incomplete for client: %s", data.Client)
@@ -47,7 +37,7 @@ func ResolveSenderMessageEntity(data extapimodels.SmsRequestBody, cfg models.Con
 	if entityID == "" {
 		entityID = strings.TrimSpace(data.AccountDltEntityId)
 	}
-	if entityID == "" && !data.AccountResolved {
+	if entityID == "" && !data.AccountResolved && channelHelper.IsWeCreditFamily(data.Client) {
 		entityID = strings.TrimSpace(cfg.PinnacleSmsDltEntityId)
 	}
 	return sender, message, entityID, nil

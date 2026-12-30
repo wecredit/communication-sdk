@@ -3250,6 +3250,11 @@ func acceptAssignedVendor(data *sdkModels.CommApiRequestBody) bool {
 		utils.Error(fmt.Errorf("trustfin WhatsApp requires SINCH vendor, got %q commId=%s", data.Vendor, data.CommId))
 		return false
 	}
+	if channelHelper.IsTrustfinFamily(data.Client) && strings.EqualFold(strings.TrimSpace(data.Channel), variables.SMS) &&
+		(strings.TrimSpace(data.Vendor) == "" || strings.EqualFold(strings.TrimSpace(data.Vendor), "UNKNOWN")) {
+		utils.Error(fmt.Errorf("no active SMS vendor configured for client %s commId=%s", data.Client, data.CommId))
+		return false
+	}
 	if strings.EqualFold(strings.TrimSpace(data.Client), variables.TrustFin) &&
 		strings.EqualFold(strings.TrimSpace(data.Channel), variables.SMS) &&
 		!channelHelper.IsApiEngineSource(data.Source) &&

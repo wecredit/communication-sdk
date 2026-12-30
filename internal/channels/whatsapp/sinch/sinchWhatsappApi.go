@@ -39,6 +39,17 @@ func HitSinchWhatsappApi(sinchApiModel extapimodels.WhatsappRequestBody) extapim
 		return responseBody
 	}
 
+	if err := cache.ValidateSinchWhatsappCredentials(sinchApiModel.Client); err != nil {
+		utils.Error(err)
+		responseBody.ResponseMessage = err.Error()
+		return responseBody
+	}
+	if strings.TrimSpace(config.Configs.SinchWhatsappMessageApiUrl) == "" {
+		responseBody.ResponseMessage = fmt.Sprintf("Sinch WhatsApp send URL is missing for client %s", sinchApiModel.Client)
+		utils.Error(fmt.Errorf("%s", responseBody.ResponseMessage))
+		return responseBody
+	}
+
 	accessToken, err := cache.GetSinchWhatsappAccessToken(sinchApiModel.Client)
 	if err != nil {
 		utils.Error(fmt.Errorf("sinch WA token: %v", err))

@@ -13,6 +13,7 @@ import (
 	"github.com/wecredit/communication-sdk/internal/server"
 	"github.com/wecredit/communication-sdk/pkg/cache"
 	"github.com/wecredit/communication-sdk/sdk/utils"
+	"github.com/wecredit/communication-sdk/sdk/variables"
 )
 
 func init() {
@@ -22,6 +23,11 @@ func init() {
 	}
 
 	cache.LoadConsumerDataIntoCache(config.Configs)
+	if config.Configs.AwsTrustfinWhatsappQueueUrl != "" {
+		if err := cache.ValidateSinchWhatsappCredentials(variables.TrustFin); err != nil {
+			utils.Warn(err.Error())
+		}
+	}
 
 	cacheOptions, err := configurationcache.OptionsFromConfig(config.Configs)
 	if err != nil {

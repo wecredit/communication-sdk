@@ -246,10 +246,7 @@ func syncPinnacle(db *gorm.DB) (int, error) {
 	}
 	apiKey := strings.TrimSpace(config.Configs.PinnacleWhatsappApiKey)
 	if apiKey == "" {
-		apiKey = strings.TrimSpace(config.Configs.PinnacleZapcashWhatsappApiKey)
-	}
-	if apiKey == "" {
-		return 0, errors.New("Pinnacle API key not configured (PINNACLE_WP_API_KEY or PINNACLE_ZAPCASH_WHATSAPP_API_KEY)")
+		return 0, errors.New("WeCredit Pinnacle API key is missing (PINNACLE_WP_API_KEY)")
 	}
 	panels, err := loadVendorPanelsForSource(db, "pinnacle")
 	if err != nil {
@@ -326,6 +323,9 @@ func listVendorTemplates(vendor string, local map[string]map[string]struct{}, pa
 		if base == "" || appID == "" {
 			utils.Error(fmt.Errorf("metric_name=whatsapp_template_sync_panel_failed_total vendor=%s base_url=%s: missing base_url or api_id", vendor, base))
 			failed++
+			continue
+		}
+		if _, owned := local[appID]; !owned {
 			continue
 		}
 		rows, err := fetch(base, appID)
