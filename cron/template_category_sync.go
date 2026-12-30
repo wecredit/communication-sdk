@@ -10,14 +10,11 @@ import (
 	"github.com/wecredit/communication-sdk/sdk/utils"
 )
 
-// templateCategorySyncRunning mirrors hermis cron max_instances=1: skip a tick
-// if the previous sync is still in progress. Hermis also does not take the
-// template mutation lock — category sync and admin updates are last-writer-wins
-// on ProviderTemplateCategory / IsActive / Error / CategoryUpdatedOn.
+// templateCategorySyncRunning skips a tick if the previous sync in this process is still running.
 var templateCategorySyncRunning atomic.Bool
 
 // StartWhatsappTemplateCategorySyncCron ports hermis Times/Pinnacle category checkers
-// onto TemplateDetails (every 30m during 08:00–21:30 IST).
+// onto TemplateDetails (every 15m from 08:00 through 21:30 IST).
 func StartWhatsappTemplateCategorySyncCron() {
 	ist, err := time.LoadLocation("Asia/Kolkata")
 	if err != nil {
@@ -26,7 +23,7 @@ func StartWhatsappTemplateCategorySyncCron() {
 	}
 
 	c := cron.New(cron.WithLocation(ist))
-	_, err = c.AddFunc("*/30 8-21 * * *", func() {
+	runSync := func() {
 		if !templateCategorySyncRunning.CompareAndSwap(false, true) {
 			utils.Info("WhatsApp template category sync skipped: previous run still in progress")
 			return
@@ -40,13 +37,15 @@ func StartWhatsappTemplateCategorySyncCron() {
 			return
 		}
 		utils.Info("WhatsApp template category sync finished")
-	})
+	}
 
-	if err != nil {
-		utils.Error(fmt.Errorf("schedule WhatsApp template category sync: %v", err))
-		return
+	for _, schedule := range []string{"*/15 8-20 * * *", "0,15,30 21 * * *"} {
+		if _, err := c.AddFunc(schedule, runSync); err != nil {
+			utils.Error(fmt.Errorf("schedule WhatsApp template category sync: %v", err))
+			return
+		}
 	}
 
 	c.Start()
-	utils.Info("WhatsApp template category sync cron scheduled (*/30 8-21 IST)")
+	utils.Info("WhatsApp template category sync cron scheduled (every 15 minutes from 08:00 through 21:30 IST)")
 }

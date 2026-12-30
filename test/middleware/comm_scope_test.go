@@ -17,6 +17,7 @@ func TestResolveCommAdminScope(t *testing.T) {
 		role         string
 		username     string
 		unrestricted bool
+		processOwner bool
 		allowed      string
 		wantErr      bool
 	}{
@@ -49,6 +50,11 @@ func TestResolveCommAdminScope(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "retired WeCredit process owner role is rejected",
+			role:    "process_owner:wecredit",
+			wantErr: true,
+		},
+		{
 			name:         "username fallback for marketing",
 			username:     "marketing@wecredit.co.in",
 			unrestricted: true,
@@ -57,6 +63,12 @@ func TestResolveCommAdminScope(t *testing.T) {
 			name:     "username fallback for marketing_wecredit",
 			username: "marketing_wecredit@wecredit.co.in",
 			allowed:  "wecredit",
+		},
+		{
+			name:         "username fallback for read-only WeCredit process owner",
+			username:     "marketing_wecredit_process@wecredit.co.in",
+			allowed:      "wecredit",
+			processOwner: true,
 		},
 	}
 
@@ -74,6 +86,9 @@ func TestResolveCommAdminScope(t *testing.T) {
 			}
 			if scope.Unrestricted != tt.unrestricted {
 				t.Fatalf("unrestricted = %v, want %v", scope.Unrestricted, tt.unrestricted)
+			}
+			if scope.ProcessOwner != tt.processOwner {
+				t.Fatalf("process owner = %v, want %v", scope.ProcessOwner, tt.processOwner)
 			}
 			if tt.allowed != "" {
 				if len(scope.AllowedClients) != 1 || scope.AllowedClients[0] != tt.allowed {

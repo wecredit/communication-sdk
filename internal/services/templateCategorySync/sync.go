@@ -33,6 +33,7 @@ const (
 	AppConfigKeyWhatsappVendorBaseURLs = "WHATSAPP_VENDOR_BASE_URLS"
 	defaultTimesTemplateListTimeoutSec = 60
 	missingFromListingError            = "Template not returned by provider listing"
+	utilityNotApprovedError            = "Utility template is not approved"
 )
 
 // vendorPanel is one Times/Pinnacle entry from AppConfig WHATSAPP_VENDOR_BASE_URLS.
@@ -479,6 +480,11 @@ type ApplyCategoryUpdateResult struct {
 	TouchCategoryOn  bool
 }
 
+// CanRestoreUtility reports whether the provider result permits recovery of a sync-deactivated template.
+func (r ApplyCategoryUpdateResult) CanRestoreUtility() bool {
+	return r.IsActive && strings.EqualFold(r.ProviderCategory, "UTILITY")
+}
+
 // ComputeCategoryUpdate mirrors hermis update_template_utility_status semantics.
 // UTILITY-named templates that Meta reclassifies away from UTILITY stay updated
 // on ProviderTemplateCategory but are forced inactive so they are not dispatched.
@@ -493,6 +499,11 @@ func ComputeCategoryUpdate(templateName, apiCategory, apiStatus string) ApplyCat
 		errMsg = fmt.Sprintf("Template changes Utility to %s category", category)
 		touch = true
 		isActive = false
+	} else if !isActive {
+		errMsg = "Template is not approved by the provider"
+		if strings.EqualFold(category, "UTILITY") {
+			errMsg = utilityNotApprovedError
+		}
 	}
 
 	return ApplyCategoryUpdateResult{
@@ -522,8 +533,7 @@ func deactivateMissingTemplates(db *gorm.DB, vendor, appID string, local map[str
 		"IsActive": false, "Error": missingFromListingError, "UpdatedOn": time.Now(), "UpdatedBy": categorySyncUpdatedBy,
 	}
 	if templateHealthEnabled() {
-		// GORM sorts map assignments by column, so MySQL reads IsActive before the UPDATE clears it.
-		updates["CategorySyncDeactivatedOn"] = gorm.Expr("CASE WHEN IsActive = 1 THEN ? ELSE CategorySyncDeactivatedOn END", time.Now().UTC().Truncate(time.Millisecond))
+		markSyncDeactivation(updates)
 	}
 	result := templateAccountQuery(db, vendor, appID, names).
 		Where("(IsActive <> 0 OR NOT (Error <=> ?))", missingFromListingError).
@@ -566,9 +576,10 @@ func templateHealthEnabled() bool {
 }
 
 const (
-	teamsTemplateAlertTimeout  = 15 * time.Second
-	teamsTemplateAlertMaxBytes = 28 * 1024
-	teamsTemplateAlertAttempts = 3
+	teamsTemplateAlertTimeout    = 15 * time.Second
+	teamsTemplateAlertMaxBytes   = 28 * 1024
+	teamsTemplateAlertAttempts   = 3
+	teamsTemplateHealthDashboard = "[Open template health dashboard](https://admin.wecredit.click/admin/template-management/whatsapp-template-health/)"
 )
 
 var errTemplateTeamsCardTooLarge = errors.New("Teams template card exceeds the payload limit")
@@ -625,51 +636,46 @@ func sendTemplateChangeAlert(db *gorm.DB, webhook string, syncStarted time.Time)
 		return nil
 	}
 
-	var changeGroups [][]apiModels.WhatsappTemplateHealthItem
-	for start := 0; start < len(changes); {
-		process := changes[start].Process
-		vendor := changes[start].Vendor
-		end := start + 1
-		for end < len(changes) && changes[end].Process == process && changes[end].Vendor == vendor {
-			end++
-		}
-		changeGroups = append(changeGroups, changes[start:end])
-		start = end
-	}
-	if err := sendTemplateTeamsCards(webhook, changeGroups, buildTemplateChangeCard); err != nil {
+	if err := sendTemplateTeamsCards(webhook, changes, buildTemplateChangeCard); err != nil {
 		return fmt.Errorf("post WhatsApp template change card: %w", err)
 	}
 	return nil
 }
 
-func buildTemplateChangeCard(groups [][]apiModels.WhatsappTemplateHealthItem) templateTeamsCard {
+func buildTemplateChangeCard(changes []apiModels.WhatsappTemplateHealthItem) templateTeamsCard {
 	body := []map[string]interface{}{
-		{"type": "TextBlock", "size": "Large", "weight": "Bolder", "color": "accent", "wrap": true, "text": "WhatsApp templates deactivated — WeCredit"},
+		{"type": "TextBlock", "size": "Medium", "weight": "Bolder", "color": "accent", "wrap": true, "text": "WhatsApp templates deactivated — WeCredit"},
+		{"type": "TextBlock", "size": "Small", "spacing": "Small", "wrap": true, "text": teamsTemplateHealthDashboard},
 	}
-	for _, group := range groups {
-		first := group[0]
+	// Group within each card so a large process/vendor can span multiple messages.
+	for start := 0; start < len(changes); {
+		first := changes[start]
+		end := start + 1
+		for end < len(changes) && changes[end].Process == first.Process && changes[end].Vendor == first.Vendor {
+			end++
+		}
 		body = append(body, map[string]interface{}{
-			"type": "TextBlock", "text": first.Process + " · " + templateVendorLabel(first.Vendor), "size": "Medium", "weight": "Bolder", "wrap": true, "spacing": "Medium",
+			"type": "TextBlock", "text": first.Process + " · " + templateVendorLabel(first.Vendor), "size": "Small", "weight": "Bolder", "wrap": true, "spacing": "Small",
 		})
-		visible := min(4, len(group))
-		rows := make([][]teamsTableCell, 0, visible)
-		for _, change := range group[:visible] {
-			reason := "UTILITY → MARKETING"
-			if change.Error == missingFromListingError {
-				reason = missingFromListingError
+		rows := make([][]teamsTableCell, 0, end-start)
+		for _, change := range changes[start:end] {
+			reason := change.Error
+			switch change.Error {
+			case "", "Template changes Utility to MARKETING category":
+				reason = "UTILITY → MARKETING"
+			case missingFromListingError:
+				reason = "Missing from provider list"
 			}
 			rows = append(rows, []teamsTableCell{
 				{text: change.TemplateName},
-				{text: reason, color: "accent", bold: true},
-				{text: "Active → Inactive", color: "attention", bold: true},
+				{text: reason},
+				{text: "Active → Inactive", color: "attention"},
 			})
 		}
-		body = append(body, teamsGridTable([]int{5, 3, 3}, []teamsTableCell{
+		body = append(body, teamsGridTable([]int{6, 3, 3}, []teamsTableCell{
 			{text: "Template"}, {text: "Reason"}, {text: "Active status"},
 		}, rows))
-		if omitted := len(group) - visible; omitted > 0 {
-			body = append(body, map[string]interface{}{"type": "TextBlock", "isSubtle": true, "wrap": true, "text": fmt.Sprintf("See the dashboard for the rest (%d).", omitted)})
-		}
+		start = end
 	}
 	return templateTeamsCard{Schema: "http://adaptivecards.io/schemas/adaptive-card.json", Type: "AdaptiveCard", Version: "1.5", FallbackText: "WeCredit WhatsApp template deactivations are available in the template health dashboard.", MSTeams: map[string]string{"width": "Full"}, Body: body}
 }
@@ -688,6 +694,7 @@ func buildTemplateSummaryCard(summary []templateInventoryRow, syncStarted time.T
 	body := []map[string]interface{}{
 		{"type": "TextBlock", "size": "Large", "weight": "Bolder", "wrap": true, "text": "WhatsApp template inventory — WeCredit"},
 		{"type": "TextBlock", "wrap": true, "text": run},
+		{"type": "TextBlock", "size": "Small", "spacing": "Small", "wrap": true, "text": teamsTemplateHealthDashboard},
 	}
 	if len(summary) == 0 {
 		body = append(body, map[string]interface{}{"type": "TextBlock", "wrap": true, "text": "No WhatsApp templates are configured."})
@@ -746,14 +753,14 @@ func teamsGridTable(widths []int, headings []teamsTableCell, data [][]teamsTable
 	}
 	return map[string]interface{}{
 		"type": "Table", "columns": columns, "rows": rows, "firstRowAsHeaders": true,
-		"showGridLines": true, "gridStyle": "emphasis", "verticalCellContentAlignment": "center",
+		"showGridLines": true, "gridStyle": "emphasis", "verticalCellContentAlignment": "center", "spacing": "Small",
 	}
 }
 
 func teamsGridRow(cells []teamsTableCell, header bool) map[string]interface{} {
 	items := make([]map[string]interface{}, 0, len(cells))
 	for _, cell := range cells {
-		block := map[string]interface{}{"type": "TextBlock", "text": cell.text, "wrap": true}
+		block := map[string]interface{}{"type": "TextBlock", "text": cell.text, "size": "Small", "wrap": true}
 		if header || cell.bold {
 			block["weight"] = "Bolder"
 		}

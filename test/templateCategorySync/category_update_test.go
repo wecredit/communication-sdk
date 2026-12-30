@@ -4,7 +4,9 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/wecredit/communication-sdk/config"
 	"github.com/wecredit/communication-sdk/internal/services/templateCategorySync"
+	"gorm.io/gorm/clause"
 )
 
 func TestComputeCategoryUpdate(t *testing.T) {
@@ -45,6 +47,55 @@ func TestCategoryUpdatesMapNeverReactivates(t *testing.T) {
 		if got, ok := updates["IsActive"]; !ok || got != false {
 			t.Fatalf("inactive provider result must write IsActive=false: %#v", updates)
 		}
+	}
+}
+
+func TestCanRestoreUtility(t *testing.T) {
+	for _, tc := range []struct {
+		category string
+		status   string
+		want     bool
+	}{
+		{category: " utility ", status: " approved ", want: true},
+		{category: "UTILITY", status: "PENDING"},
+		{category: "UTILITY", status: "PAUSED"},
+		{category: "MARKETING", status: "APPROVED"},
+		{category: "AUTHENTICATION", status: "APPROVED"},
+	} {
+		computed := templateCategorySync.ComputeCategoryUpdate("template_v1", tc.category, tc.status)
+		if got := computed.CanRestoreUtility(); got != tc.want {
+			t.Errorf("category %q with status %q: CanRestoreUtility() = %v, want %v", tc.category, tc.status, got, tc.want)
+		}
+	}
+}
+
+func TestUnapprovedTemplatesUpdateSyncDeactivationMarker(t *testing.T) {
+	previous := config.Configs.WhatsappTemplateHealthEnabled
+	t.Cleanup(func() { config.Configs.WhatsappTemplateHealthEnabled = previous })
+	config.Configs.WhatsappTemplateHealthEnabled = "true"
+	for _, tc := range []struct {
+		category string
+		reason   string
+	}{
+		{category: "UTILITY", reason: "Utility template is not approved"},
+		{category: "MARKETING", reason: "Template is not approved by the provider"},
+		{category: "AUTHENTICATION", reason: "Template is not approved by the provider"},
+	} {
+		computed := templateCategorySync.ComputeCategoryUpdate("template_v1", tc.category, "PAUSED")
+		updates := templateCategorySync.CategoryUpdatesMap(computed, nil)
+		marker, ok := updates["CategorySyncDeactivatedOn"].(clause.Expr)
+		if !ok || marker.SQL != "CASE WHEN IsActive = 1 THEN ? ELSE CategorySyncDeactivatedOn END" || len(marker.Vars) != 1 {
+			t.Errorf("%s: expected a marker only when the sync turns an active template off: %#v", tc.category, marker)
+		}
+		if updates["IsActive"] != false || updates["Error"] != tc.reason {
+			t.Errorf("%s: expected deactivation with its provider reason: %#v", tc.category, updates)
+		}
+	}
+
+	config.Configs.WhatsappTemplateHealthEnabled = "false"
+	computed := templateCategorySync.ComputeCategoryUpdate("template_v1", "MARKETING", "PAUSED")
+	if _, ok := templateCategorySync.CategoryUpdatesMap(computed, nil)["CategorySyncDeactivatedOn"]; ok {
+		t.Fatal("expected no marker with template health disabled")
 	}
 }
 
