@@ -140,13 +140,21 @@ func TestTrustfinCsvSMSQueueRejectsOtherChannelAndUnidentifiedRows(t *testing.T)
 }
 
 func TestZapCashCsvFirstSlotChecksLegacyMorning(t *testing.T) {
-	stub := useCsvClaimRedis(t)
-	data := zapCashCsvRow("IVR")
-	legacy := data
-	legacy.CollectionSlot = "morning"
-	stub.hset(config.Configs.CommIdempotentKey, channelHelper.ZapCashNurtureEventID(legacy), `{"transactionId":"legacy-txn"}`)
-	skip, reason, err := services.GateZapCashCsvOnNurtureForTest(data)
-	if err != nil || !skip || reason != channelHelper.ZapCashNurtureDuplicateMessage {
-		t.Fatalf("legacy duplicate skip=%v reason=%q err=%v", skip, reason, err)
+	for _, legacySlot := range []string{"", "morning"} {
+		t.Run("nurture slot="+legacySlot, func(t *testing.T) {
+			stub := useCsvClaimRedis(t)
+			data := zapCashCsvRow("IVR")
+			legacy := data
+			legacy.CollectionSlot = legacySlot
+			stub.hset(config.Configs.CommIdempotentKey, channelHelper.ZapCashNurtureEventID(legacy), `{"transactionId":"legacy-txn"}`)
+			skip, reason, err := services.GateZapCashCsvOnNurtureForTest(data)
+			if err != nil || !skip || reason != channelHelper.ZapCashNurtureDuplicateMessage {
+				t.Fatalf("legacy duplicate skip=%v reason=%q err=%v", skip, reason, err)
+			}
+			data.CollectionSlot = "slot-2"
+			if skip, _, err := services.GateZapCashCsvOnNurtureForTest(data); err != nil || skip {
+				t.Fatalf("later slot skip=%v err=%v, want send", skip, err)
+			}
+		})
 	}
 }

@@ -86,8 +86,8 @@ func SendAttempt(ctx context.Context, data *sdkModels.CommApiRequestBody, inputA
 }
 
 // SendAttemptWithoutCoreAudits is SendAttempt for callers that persist their own
-// audit (CSV fallback). It never writes Core IVR tables and always returns the
-// audit maps with DeferredPersist set.
+// audit (CSV fallback). It never writes Core IVR tables. New outcomes return
+// audit maps with DeferredPersist set; AlreadyMarked tells the caller to replay.
 func SendAttemptWithoutCoreAudits(ctx context.Context, data *sdkModels.CommApiRequestBody, inputAudit map[string]interface{}) AttemptResult {
 	return sendAttempt(ctx, data, inputAudit, true)
 }

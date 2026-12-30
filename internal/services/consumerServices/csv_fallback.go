@@ -180,6 +180,39 @@ func finishCsvFallback(ctx context.Context, lane csvfallback.Lane, data sdkModel
 			return false, false
 		}
 	}
+	return deleteCsvFallback(ctx, lane, data, sqsClient, queueURL, msg)
+}
+
+// The async writer relies on a sealed Redis claim. Write the known provider
+// result directly to Tech when sealing fails, and keep SQS if that write fails.
+func finishCsvFallbackWithoutSeal(ctx context.Context, lane csvfallback.Lane, data sdkModels.CommApiRequestBody, output map[string]interface{}, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {
+	if err := database.InsertCsvFallbackAudit(database.DBtechWrite, lane.AuditTable(), data, output); err != nil {
+		utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback %s audit after seal failure: %w", data.Client, data.EventId, lane.ID, err))
+		return false, false
+	}
+	return deleteCsvFallback(ctx, lane, data, sqsClient, queueURL, msg)
+}
+
+// A successful SQL write can outlive a failed SQS delete or Redis seal.
+func csvFallbackAuditRecorded(ctx context.Context, lane csvfallback.Lane, data sdkModels.CommApiRequestBody) (bool, error) {
+	if database.DBtechWrite == nil {
+		return false, nil
+	}
+	return database.CsvFallbackAuditExists(database.DBtechWrite.WithContext(ctx), lane.AuditTable(), data.EventId)
+}
+
+func replayStampedCsvFallback(ctx context.Context, lane csvfallback.Lane, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {
+	recorded, err := csvFallbackAuditRecorded(ctx, lane, data)
+	if err != nil {
+		utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback %s audit lookup failed: %w", data.Client, data.EventId, lane.ID, err))
+	}
+	if !recorded {
+		return false, false
+	}
+	return deleteCsvFallback(ctx, lane, data, sqsClient, queueURL, msg)
+}
+
+func deleteCsvFallback(ctx context.Context, lane csvfallback.Lane, data sdkModels.CommApiRequestBody, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message) (bool, bool) {
 	deleted, delErr := deleteMessage(ctx, sqsClient, queueURL, msg, data)
 	if !deleted {
 		utils.Error(fmt.Errorf("failed to delete csvfallback %s message: %v", lane.ID, delErr))
@@ -227,6 +260,9 @@ func handleCsvFallbackRCS(ctx context.Context, data sdkModels.CommApiRequestBody
 		return false, false
 	}
 	if skipSend {
+		if redisErr == csvFallbackAttempted {
+			return replayStampedCsvFallback(ctx, lane, data, sqsClient, queueURL, msg)
+		}
 		if csvFallbackClaimInFlight(redisTxn, redisErr) {
 			return false, false
 		}
@@ -275,6 +311,9 @@ func handleCsvFallbackRCS(ctx context.Context, data sdkModels.CommApiRequestBody
 	}
 	if err := channelHelper.SealRedisTerminalResult(data, result.TransactionID, result.TransactionID, outcome, responseMessage, time.Now()); err != nil {
 		utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback RCS seal failed: %v", data.Client, data.EventId, err))
+		if attempted {
+			return finishCsvFallbackWithoutSeal(ctx, lane, data, output, sqsClient, queueURL, msg)
+		}
 		return false, false
 	}
 	return finishCsvFallback(ctx, lane, data, output, sqsClient, queueURL, msg, redriveMaxReceiveCount)
@@ -356,6 +395,17 @@ func handleCsvFallbackPush(ctx context.Context, data sdkModels.CommApiRequestBod
 	if !ok {
 		return false, false
 	}
+	if approximateReceiveCount(msg) > 1 {
+		recorded, err := csvFallbackAuditRecorded(ctx, lane, data)
+		if err != nil {
+			utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback PUSH audit lookup failed: %w", data.Client, data.EventId, err))
+			releaseOwnedEventClaim(ctx, data, queueURL)
+			return false, false
+		}
+		if recorded {
+			return deleteCsvFallback(ctx, lane, data, sqsClient, queueURL, msg)
+		}
+	}
 	ownsCampaign, err := claimCampaignSend(data)
 	if err != nil {
 		utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback PUSH campaign claim failed: %v", data.Client, data.EventId, err))
@@ -397,13 +447,18 @@ func handleCsvFallbackPush(ctx context.Context, data sdkModels.CommApiRequestBod
 	}
 
 	txn, errMsg := ZapCashPushClaimSeal(result)
+	output := CsvFallbackPushOutput(result, txn, errMsg)
 	if sealErr := sealZapCashPushClaim(data, queueURL, txn, errMsg); sealErr != nil {
 		utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback PUSH seal failed: %v", data.Client, data.EventId, sealErr))
-		_ = notePushFreshTerminals(data, result.FreshOutputAudits)
-		return false, false
+		noteErr := notePushFreshTerminals(data, result.FreshOutputAudits)
+		processed, deleted := finishCsvFallbackWithoutSeal(ctx, lane, data, output, sqsClient, queueURL, msg)
+		if !deleted && noteErr == nil {
+			releaseOwnedEventClaim(ctx, data, queueURL)
+		}
+		return processed, deleted
 	}
 	_ = notePushFreshTerminals(data, result.FreshOutputAudits)
-	return finishCsvFallback(ctx, lane, data, CsvFallbackPushOutput(result, txn, errMsg), sqsClient, queueURL, msg, redriveMaxReceiveCount)
+	return finishCsvFallback(ctx, lane, data, output, sqsClient, queueURL, msg, redriveMaxReceiveCount)
 }
 
 func rejectCsvFallbackPush(ctx context.Context, lane csvfallback.Lane, data sdkModels.CommApiRequestBody, reason string, sqsClient *sqs.SQS, queueURL string, msg *sqs.Message, redriveMaxReceiveCount int) (bool, bool) {

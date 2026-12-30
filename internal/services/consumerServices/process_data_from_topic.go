@@ -2333,6 +2333,9 @@ func handleCsvFallbackSMS(ctx context.Context, data sdkModels.CommApiRequestBody
 		return false, false
 	}
 	if skipSend {
+		if redisErr == csvFallbackAttempted {
+			return replayStampedCsvFallback(ctx, lane, data, sqsClient, queueURL, msg)
+		}
 		if csvFallbackClaimInFlight(redisTxn, redisErr) {
 			return false, false
 		}
@@ -2373,6 +2376,9 @@ func handleCsvFallbackSMS(ctx context.Context, data sdkModels.CommApiRequestBody
 		}
 		if sealErr := channelHelper.SealRedisTerminalResult(data, result.TransactionID, result.TransactionID, result.Outcome, reason, time.Now()); sealErr != nil {
 			utils.Error(fmt.Errorf("[Client:%s EventId:%s] csvfallback SMS terminal seal failed: %v", data.Client, data.EventId, sealErr))
+			if attempted {
+				return finishCsvFallbackWithoutSeal(ctx, lane, data, result.DBData, sqsClient, queueURL, msg)
+			}
 			return false, false
 		}
 	}
